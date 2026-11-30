@@ -20,29 +20,39 @@ const model = @import("model.zig");
 const util = @import("view_util.zig");
 const vst_host = @import("vst_host.zig");
 const view_vst_auto = @import("view_vst_auto.zig");
+const view_sf2 = @import("view_sf2.zig");
 const PluginSlotRef = @import("app.zig").PluginSlotRef;
 
 const win_title_h: i32 = 22;
 // 振荡器行高（一行一个：容纳旋钮 34 + 上下余量）
 const osc_row_h: i32 = 40;
-/// **弯音行程控件的 id**（合成器窗口号段 5000-5499 内；**避开**：
-/// 5100-5103 ADSR、5200/5201 滤波器、5300-5303 振荡器音量、5400-5411 合奏三件套）。
-const id_bend_range: u64 = 5420;
-comptime {
-    // 撞 id 会“串场”且 `mouse_capture` 清不掉（实测：光标卡隐藏）→ 编译期就拦住
-    std.debug.assert(id_bend_range != 5300 and id_bend_range > 5303);
-    std.debug.assert(id_bend_range < 5400 or id_bend_range > 5411);
-}
 const knob_size: i32 = 34;
 // 最小宽度需容纳振荡器一行：开关 + 序号 + 波形 + 旋钮 + 合奏/散布/功率
 // （估算：开关 22 + 序号 ≈ 40 + 波形 64 + 旋钮 34 + 三组“标签+数值”≈ 250 + 边距）
 const win_min_w: i32 = 500;
-const win_min_h: i32 = 380;
+
+/// **正文实际需要的高度**（与 `draw` 里的 `ry` 推进**同一串常数**——
+/// 以前手拍 200 算错了（漏了 ADSR 的 `knob_size+40` 与 4 个振荡器行），
+/// 结果“滤波器那一行悬在面板外面”。改这段布局就必须同步这里。
+const body_need_h: i32 = 6 + // 顶部余量
+    18 + // 「振荡器」标题
+    osc_row_h * @as(i32, @intCast(synth.osc_count)) + // 4 行振荡器
+    4 + 6 + 18 + // 分隔线 + 「ADSR」标题
+    (knob_size + 40) + // ADSR 旋钮 + 字母 + 数值
+    4 + 6 + 18 + // 分隔线 + 「滤波器」标题
+    (knob_size - 6); // 滤波器行（旋钮上提 6px 画）
+
+const win_min_h: i32 = win_title_h + body_need_h + 6; // 标题栏 + 正文 + 底部余量 (= 370)
 
 /// 返回 true = 鼠标被窗口消费
 pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     const sw = &app.synth_win;
-    if (!sw.open) return false;
+    if (!sw.open) {
+        // 面板关了：SF2 的下拉/旋钮菜单一并收起（否则残留的展开状态会一直吃输入）
+        app.sf2_lib_menu = false;
+        app.sf2_knob_ctx = 0;
+        return false;
+    }
 
     // 约束在屏幕内（VST3 嵌入：尺寸固定=插件尺寸，松约束；其余：常规最小尺寸）
     var vst3_pl: ?*vst_host.Plugin = null;
@@ -68,6 +78,11 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             const ly = app.kitLayerPtr(ref.instrument, ref.pitch, ref.layer) orelse break :blk false;
             break :blk ly.kind == .vst3;
         },
+    };
+    // 当前目标是 SF2 吗（SF2 没有预设保存 → 标题栏不显示预设/保存按钮）
+    const target_is_sf2 = switch (sw.target) {
+        .instrument => |ii| (ii >= 0 and ii < @as(i32, @intCast(app.instruments.items.len)) and app.instruments.items[@intCast(ii)].kind == .sf2),
+        .kit_layer_replace => false,
     };
     const min_w: i32 = if (expect_ui) 80 else win_min_w;
     const min_h: i32 = if (expect_ui) 80 else win_min_h;
@@ -103,7 +118,17 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             else
                 null;
             const iname: []const u8 = if (inst_ptr) |it| it.name else "（无乐器）";
-            const kind_label: []const u8 = if (inst_ptr != null and inst_ptr.?.kind == .vst3) "VST3 乐器" else "减法合成器";
+            const kind_label: []const u8 = blk_k: {
+                if (inst_ptr) |it| {
+                    break :blk_k switch (it.kind) {
+                        .vst3 => "VST3 乐器",
+                        .sf2 => "SF2 乐器",
+                        .drumkit => "鼓组",
+                        .synth => "减法合成器",
+                    };
+                }
+                break :blk_k "减法合成器";
+            };
             break :blk std.fmt.bufPrint(&tbuf, "{s} — {s}", .{ kind_label, iname }) catch "乐器";
         },
         .kit_layer_replace => |ref| blk: {
@@ -139,7 +164,12 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             .kit_layer_replace => target_is_vst3,
         };
     };
-    const plan = util.planChrome(ui, sw.x, sw.y, sw.w, win_title_h, title, .{ .auto = show_auto_btn });
+    const plan = util.planChrome(ui, sw.x, sw.y, sw.w, win_title_h, title, .{
+        .auto = show_auto_btn,
+        // SF2 乐器**没有预设保存**（面板只有音量/声像/音高，且随工程存档）→ 不显示预设/保存
+        .preset = !target_is_sf2,
+        .save = !target_is_sf2,
+    });
 
     // ── 窗口外壳（共享 `util.windowChrome`；右侧动作条的宽度/折叠由
     //    `util.planChrome` 算——VST3 嵌入时面板尺寸跟随插件，不提供手动缩放）──
@@ -185,6 +215,25 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     // 点窗口即置顶由 main.drawApp 统一处理（只提升最上层那个）：
     // 标题栏按钮“刚打开子窗口”的置顶已在上面直接 `bringToFront`（z 更大 → 仍在上面）。
+
+    // ── SF2 乐器：音色库 + program 列表 + 四个旋钮（须在振荡器/ADSR 之前分流）──
+    // SF2 只作为乐器本体（鼓组层暂不支持，见 `docs/sf2.md`）。
+    if (sw.target == .instrument) {
+        const ii = sw.target.instrument;
+        if (ii >= 0 and ii < @as(i32, @intCast(app.instruments.items.len)) and
+            app.instruments.items[@intCast(ii)].kind == .sf2)
+        {
+            const idx: usize = @intCast(ii);
+            view_sf2.drawBody(ui, app, idx, x, y + win_title_h, ww, hh - win_title_h);
+            const knob_h: i32 = 64;
+            view_sf2.drawKnobs(ui, app, idx, x, y + hh - knob_h - 2, ww);
+            // 菜单**最后画**（盖在列表/旋钮之上；否则会被它们遮住）
+            view_sf2.drawLibraryMenu(ui, app, idx, x, y + win_title_h, ww, hh - win_title_h);
+            view_sf2.drawKnobMenu(ui, app, idx);
+            drawChromeMenu(ui, app, sw.target, plan.acts[0..plan.n], plan.arrow != null, opened_now);
+            return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
+        }
+    }
 
     // ── VST3 乐器：插件界面嵌入（子窗口）或兜底参数列表（须在振荡器/ADSR 之前分流）──
     if (target_is_vst3) {
@@ -293,35 +342,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         }
     }
 
-    // ── 弯音行程区 ──
-    // 分段风格与上面三段（振荡器 / ADSR / 滤波器）一致：让开上一行 → 分隔线 → 段标题 → 控件。
-    // 滤波器的内容最高到 `ry + knob_size - 6`（旋钮下缘），所以先推 `knob_size + 2`。
-    // 这一段只影响**音高自动化/推弦**的满行程，不是音色参数；MIDI 导出时烘成 RPN 0。
-    ry += knob_size + 2;
-    ui.renderer.hline(x + 8, ry, ww - 16, ui.theme.panel_border);
-    ry += 6;
-    ui.label("弯音行程", x + 10, ry, ui.theme.text_dim);
-    ry += 18;
-    {
-        const row_h: i32 = 20;
-        var br: i32 = @intCast(p.bend_range.load(.monotonic));
-        const fmt_bend = struct {
-            fn f(v: i32, buf: []u8) []const u8 {
-                if (v == 0) return std.fmt.bufPrint(buf, "关闭", .{}) catch "0";
-                return std.fmt.bufPrint(buf, "±{d} 半音", .{v}) catch "";
-            }
-        }.f;
-        // **id 绝不能撞**（实测事故：曾用 5300 = 振荡器 1 音量旋钮的 id →
-        // 拖行程时旋钮先一步接管 `active_id` → `mouse_capture` 清不掉，
-        // 光标长期隐藏。合成器窗口的号段 = 5000-5499，见 ui.zig 的 id 分配表）
-        const ctrl_w: i32 = 86;
-        if (ui.dragNumberEx(id_bend_range, x + 10, ry + 1, ctrl_w, row_h - 2, &br, 0, @as(i32, synth.bend_range_max), 4, 0, fmt_bend)) {
-            p.bend_range.store(@intCast(std.math.clamp(br, 0, @as(i32, synth.bend_range_max))), .monotonic);
-            app.history_pending = "调整弯音行程"; // 松手 coalesce
-        }
-        ui.labelCentered("满行程 · 推弦/摇把", x + 10 + ctrl_w + 10, ry, row_h, ui.theme.text_dim);
-    }
-    ry += 24;
+    // ── 弯音行程：**面板不再放控件**（读数值会撞出面板边界，且它是“乐器级”参数而非音色参数；
+    // 入口统一在标题栏的「自动化…」→「乐器参数 · 弯音行程」）──
 
     // 折叠菜单（`▾`）——必须在内容**之后**画（盖住面板正文）。
     // `menuPanel` 会把矩形登记进 `ui.overlay_rects` → 插件子窗口被裁掉/禁用 → 点击不穿透。
@@ -539,4 +561,23 @@ fn drawOscRow(ui: *Ui, app: *App, p: *synth.SynthParams, oi: usize, x: i32, y: i
             app.history_pending = "调整散布功率"; // 松手时 coalesce
         }
     }
+}
+
+test "view_synth: 正文高度必须装得下（滤波器行不能悬在面板外）" {
+    // 回归：收紧高度时手拍“正文 200”算错（漏了 ADSR 的 knob_size+40，而且 osc_count 是 4 不是 3）
+    // → 滤波器那一行画到了面板外面。这里按 `draw` 里 `ry` 的真实推进重算一遍。
+    const ry_end: i32 = 6 +
+        18 +
+        osc_row_h * @as(i32, @intCast(synth.osc_count)) +
+        4 + 6 + 18 +
+        (knob_size + 40) +
+        4 + 6 + 18 +
+        (knob_size - 6);
+    try std.testing.expectEqual(body_need_h, ry_end); // 两处不许漂移
+    try std.testing.expect(body_need_h > 300); // 量级自检（当前 342）
+    try std.testing.expectEqual(win_title_h + body_need_h + 6, win_min_h);
+    // **默认窗口高度**必须装得下正文（`SynthWindow.h` 在 app.zig，同样按这个算式定的）
+    const default_h: i32 = 380;
+    try std.testing.expect(default_h - win_title_h >= body_need_h);
+    try std.testing.expect(win_min_h <= default_h);
 }

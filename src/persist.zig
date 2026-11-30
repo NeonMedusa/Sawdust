@@ -21,14 +21,15 @@ const synth = @import("synth.zig");
 ///   + **清格式**（删掉 `removed_fields` 那张表里的字段）。
 ///   **v9 已随正式版发布在外** → 除非只做“新增字段”（登记 `introducedVersion = 9`，
 ///   旧档填默认值），否则**下次改格式必须抬到 v10**（并写 v9→v10 迁移）。
-/// - **v10**（新增字段，无值迁移）：`SavedInstrument.pitch`（乐器弯音位置）
-///   + `SavedSynth.bend_range`（弯音行程）。两者都是**纯新增**，旧档读默认值。
-///   ⚠ 漏登这两个字段 → 读 v9 档时多读字节 → 整档错位报 `CorruptProject`（实测：v9 工程打不开）。
+/// - **v10**（新增字段，无值迁移）：`SavedInstrument.pitch`（乐器弯音位置）。
+///   ⚠ 漏登 → 读 v9 档时多读字节 → 整档错位报 `CorruptProject`（实测：v9 工程打不开）。
+/// - **v11**（新增字段）：`SavedInstrument.bend_range`（乐器级弯音行程）。
+///   注：它原在 `SavedSynth`（v10）里，本版**迁到乐器级**（旧档 → 默认 ±2）。
 ///
 /// **不变量**：任何 `Saved*`/`Project` 字段增删/调序**必须**跟上：
 /// 新增 → 登记 `introducedVersion`；删除 → 登记 `removed_fields`。
 /// v5 事故：改布局没登记 → 旧工程加载错位 → `integer does not fit…` 崩溃。
-pub const binary_version: u8 = 10;
+pub const binary_version: u8 = 11;
 /// v5（首版二进制，f4a7960）——兼容读取用
 const binary_version_legacy: u8 = 5;
 /// v6（鼓组 VST3 层 / 音频片段 / 音频样式字段）——引入版本**钉死为 6**，
@@ -41,8 +42,10 @@ const binary_version_v6: u8 = 6;
 const binary_version_v8: u8 = 8;
 /// **v9 引入的字段**（含自动化：曲线/绑定整个家族——v8 发布版根本没有这两个数组）。
 const binary_version_v9: u8 = 9;
-/// **v10 引入的字段**（纯新增：弯音位置 / 弯音行程）。
+/// **v10 引入的字段**（纯新增：乐器弯音位置 `Instrument.pitch`）。
 const binary_version_v10: u8 = 10;
+/// **v11 引入的字段**（纯新增）：`SavedInstrument.bend_range`（乐器级弯音行程）。
+const binary_version_v11: u8 = 11;
 
 /// **同名但类型变过**的字段：旧档按 `old_T` 读，再转成当前类型。
 ///
@@ -100,6 +103,9 @@ const removed_fields = [_]RemovedField{
     .{ .owner = "SavedClip", .name = "len_bars", .before = "", .T = ?i32, .removed_in = binary_version_v9 },
     // 5) SavedLane.curve_kind：占位常量（恒 1，无用）
     .{ .owner = "SavedLane", .name = "curve_kind", .before = "points", .T = u8, .removed_in = binary_version_v9 },
+    // 6) SavedSynth.bend_range：v11 迁到乐器级（`SavedInstrument.bend_range`）；它在 SavedSynth 末尾。
+    //    旧 v10 档里有它 → 读旧档时必须跳过，否则字节流错位（与 v5 事故同型）。
+    .{ .owner = "SavedSynth", .name = "bend_range", .before = "", .T = u8, .removed_in = binary_version_v11 },
 };
 
 /// 默认文件名
@@ -231,8 +237,6 @@ pub const SavedSynth = struct {
     release: f32 = 0.30,
     hpf: SavedFilter = .{},
     lpf: SavedFilter = .{},
-    /// 弯音行程（半音；0..24；旧存档缺失 → 2 = GM 惯例）
-    bend_range: u8 = synth.bend_range_default,
 };
 
 /// 存档中的鼓组层（每垫一份内嵌合成器参数；见 `docs/drumkit.md` §8）
@@ -301,6 +305,8 @@ pub const SavedInstrument = struct {
     pan: f32 = 0.5,
     /// 弯音位置（0..1；0.5 = 不弯；旧存档缺失 → 0.5）
     pitch: f32 = 0.5,
+    /// **弯音行程**（半音，0..127）：乐器级（跨引擎同一语义）；旧存档缺失 → 2 = MIDI 惯例
+    bend_range: f32 = @import("model.zig").bend_range_default,
     muted: bool = false,
     /// 混音通道（**0 起**；v3 起。v1/v2 存档是 1 起——加载时减 1）
     mixer: i32 = 0,
@@ -319,6 +325,10 @@ pub const SavedInstrument = struct {
     plugin_state_ctrl: []const u8 = "",
     /// 插件类 CID（32 hex；空 = 未知）——重绑定自愈的匹配身份
     plugin_cid: []const u8 = "",
+    // ── SF2 乐器（kind == 4；路径按**相对路径**存，与鼓组采样层一致）──
+    sf2_path: []const u8 = "",
+    sf2_bank: u32 = 0,
+    sf2_program: u32 = 0,
     /// 鼓组数据（`kind == 1` 时有效；空 = 无）
     kit: SavedDrumKit = .{},
     /// 合成器参数（减法合成器使用；鼓组类型的“本体”不使用）
@@ -414,7 +424,6 @@ pub fn exportSynth(p: *const synth.SynthParams) SavedSynth {
         .release = p.release.load(.monotonic),
         .hpf = .{ .enabled = p.hpf.enabled.load(.monotonic), .cutoff = p.hpf.cutoff.load(.monotonic) },
         .lpf = .{ .enabled = p.lpf.enabled.load(.monotonic), .cutoff = p.lpf.cutoff.load(.monotonic) },
-        .bend_range = p.bend_range.load(.monotonic),
     };
     for (0..synth.osc_count) |i| {
         s.osc[i] = .{
@@ -439,7 +448,6 @@ pub fn importSynth(s: *const SavedSynth, p: *synth.SynthParams) void {
     p.hpf.cutoff.store(s.hpf.cutoff, .monotonic);
     p.lpf.enabled.store(s.lpf.enabled, .monotonic);
     p.lpf.cutoff.store(s.lpf.cutoff, .monotonic);
-    p.bend_range.store(@min(s.bend_range, synth.bend_range_max), .monotonic);
     for (0..synth.osc_count) |i| {
         p.osc[i].enabled.store(s.osc[i].enabled, .monotonic);
         p.osc[i].volume.store(s.osc[i].volume, .monotonic);
@@ -574,6 +582,8 @@ pub const binary_magic = "SAWD";
 /// 不带鼓组的工程看不见，因为该结构只在鼓组层里才被读到。）
 /// 回归测试：`persist: 版本门控——v9 新字段在 v8 档里必须全部跳过`。
 fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
+    // 字段变多后 comptime 分支数会超默认的 1000（本函数是一长串 comptime if）
+    @setEvalBranchQuota(20000);
     const tn = @typeName(T);
     if (comptime std.mem.endsWith(u8, tn, "SavedDrumLayer")) {
         // **稳定 uid（v9）**；层 VST3 + 采样器字段（v6）
@@ -613,13 +623,12 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         // **稳定 uid**（v9）：自动化绑定按 uid 引用目标。不落盘的话读档/撤销后
         // uid 会重新编号 → 绑定“表面在、实际失效”（实测：读档后绑定指向不存在的通道）。
         if (comptime std.mem.eql(u8, name, "uid")) return binary_version_v9;
-        // 乐器弯音位置（v10；仅 SavedInstrument 有）
+        // 乐器弯音位置（v10）/ 弯音行程（v11）——都在 SavedInstrument，跨引擎共用
         if (comptime std.mem.eql(u8, name, "pitch")) return binary_version_v10;
+        if (comptime std.mem.eql(u8, name, "bend_range")) return binary_version_v11;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedSynth")) {
-        // 弯音行程（v10）
-        if (comptime std.mem.eql(u8, name, "bend_range")) return binary_version_v10;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "Project")) {
@@ -664,6 +673,7 @@ fn structByOwner(comptime owner: []const u8) type {
     if (comptime std.mem.eql(u8, owner, "SavedDrumLayer")) return SavedDrumLayer;
     if (comptime std.mem.eql(u8, owner, "SavedDrumPad")) return SavedDrumPad;
     if (comptime std.mem.eql(u8, owner, "SavedAudioStyle")) return SavedAudioStyle;
+    if (comptime std.mem.eql(u8, owner, "SavedSynth")) return SavedSynth;
     @compileError("removed_fields/changed_fields：未知 owner " ++ owner);
 }
 
@@ -1806,11 +1816,12 @@ test "persist: 版本门控——v9 新字段在 v8 档里必须全部跳过（�
     try std.testing.expect(!legacySkip(5, SavedOsc, "volume"));
     try std.testing.expect(!legacySkip(5, SavedDrumLayer, "kind"));
     try std.testing.expect(!legacySkip(5, SavedDrumLayer, "synth"));
-    // **v10 新字段**（弯音位置 / 弯音行程）：v9 档必须跳过（漏登 → v9 工程整档错位打不开）
+    // **v10/v11 新字段**（弯音位置 / 弯音行程）：旧档必须跳过（漏登 → 整档错位打不开）
     try std.testing.expect(legacySkip(9, SavedInstrument, "pitch"));
-    try std.testing.expect(legacySkip(9, SavedSynth, "bend_range"));
+    try std.testing.expect(legacySkip(9, SavedInstrument, "bend_range"));
     try std.testing.expect(!legacySkip(10, SavedInstrument, "pitch"));
-    try std.testing.expect(!legacySkip(10, SavedSynth, "bend_range"));
+    try std.testing.expect(legacySkip(10, SavedInstrument, "bend_range")); // v11 才有
+    try std.testing.expect(!legacySkip(11, SavedInstrument, "bend_range"));
 }
 
 test "persist: v9 档（v10 前）——弯音字段不得入档，读后取默认值" {
@@ -1819,7 +1830,7 @@ test "persist: v9 档（v10 前）——弯音字段不得入档，读后取默�
     // （用户反馈：“v9 存档打不开了”）。
     const a = std.testing.allocator;
     var insts = [_]SavedInstrument{.{ .uid = 3, .name = "Lead", .kind = 0, .pitch = 0.9 }};
-    insts[0].synth.bend_range = 12;
+    insts[0].bend_range = 12;
     const proj = Project{ .bpm = 112, .instruments = &insts };
 
     const bytes = try toBinaryAtVersion(a, proj, binary_version_v9);
@@ -1831,16 +1842,40 @@ test "persist: v9 档（v10 前）——弯音字段不得入档，读后取默�
     try std.testing.expectEqualStrings("Lead", inst.name);
     try std.testing.expectEqual(@as(u32, 3), inst.uid); // v9 字段照读
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), inst.pitch, 1e-6); // v10 字段 → 默认
-    try std.testing.expectEqual(synth.bend_range_default, inst.synth.bend_range);
+    try std.testing.expectApproxEqAbs(@import("model.zig").bend_range_default, inst.bend_range, 1e-6);
     // 当前版本能往返
     const cur = try toBinary(a, proj);
     defer a.free(cur);
     var p2 = try fromBinary(a, cur);
     defer p2.deinit();
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), p2.value.instruments[0].pitch, 1e-6);
-    try std.testing.expectEqual(@as(u8, 12), p2.value.instruments[0].synth.bend_range);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), p2.value.instruments[0].bend_range, 1e-6);
 }
 
+test "persist: v10 档——`SavedSynth.bend_range` 读旧档要跳过；v11 的乐器级字段取默认" {
+    // v11 把弯音行程从 `SavedSynth`（每乐器一份合成器参数）搬到 `SavedInstrument`（乐器级）。
+    // 旧 v10 档里 `SavedSynth` 末尾**有**这个 u8：不登记 `removed_fields` 就会整档错位。
+    const a = std.testing.allocator;
+    var insts = [_]SavedInstrument{.{ .uid = 5, .name = "Piano", .kind = 0, .pitch = 0.75, .bend_range = 12 }};
+    const proj = Project{ .bpm = 120, .instruments = &insts };
+
+    const bytes = try toBinaryAtVersion(a, proj, binary_version_v10);
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(u8, binary_version_v10), bytes[4]);
+    var parsed = try fromBinary(a, bytes);
+    defer parsed.deinit();
+    const inst = parsed.value.instruments[0];
+    try std.testing.expectEqualStrings("Piano", inst.name);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), inst.pitch, 1e-6); // v10 字段照读
+    // v11 字段：旧档没有 → 取默认（±2）
+    try std.testing.expectApproxEqAbs(@import("model.zig").bend_range_default, inst.bend_range, 1e-6);
+    // 当前版本（v11）往返
+    const cur = try toBinary(a, proj);
+    defer a.free(cur);
+    var p2 = try fromBinary(a, cur);
+    defer p2.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), p2.value.instruments[0].bend_range, 1e-6);
+}
 test "persist: v8 档带鼓组层——读写对称（v9 的 uid 不得进 v8）" {
     // 关键断言：v8 没有 `SavedDrumLayer.uid` → 读回来必须是 0（默认值）。
     // 万一 `introducedVersion` 漏登 uid（历史上真漏过）→ 写/读都算上它，

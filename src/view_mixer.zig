@@ -204,7 +204,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     }
     // 右侧滚动条（通道列表溢出时；与效果器链面板同款）
     if (scroll_max > 0) {
-        ui.drawScrollbar(left_x + left_w - 7, list_top, 5, list_view_h, mw.strips_scroll, content_h, list_view_h);
+        _ = ui.scrollbarV(Ui.idOf("mixer_strips", 0), left_x + left_w - 7, list_top, 5, list_view_h, &mw.strips_scroll, content_h, list_view_h);
     }
     // 底部固定：“+ 添加通道”
     {
@@ -445,7 +445,7 @@ fn drawEffectPanel(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
     }
     // 滚动条（内容超出时）
     if (scroll_max > 0) {
-        ui.drawScrollbar(x + w - 7, rows_top, 5, rows_area_h, app.mixer_win.fx_scroll, content_h, rows_area_h);
+        _ = ui.scrollbarV(Ui.idOf("mixer_fx_rows", 0), x + w - 7, rows_top, 5, rows_area_h, &app.mixer_win.fx_scroll, content_h, rows_area_h);
     }
 
     // 底部：「+ 效果器」（池化：无人工上限）

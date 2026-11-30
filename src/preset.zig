@@ -18,6 +18,26 @@ pub const extension = ".sawpreset";
 /// 当前唯一支持预设的插件类型（将来的内置合成器/第三方各有自己的）
 pub const plugin_subtractive = "subtractive";
 pub const plugin_drumkit = "drumkit";
+/// SF2 乐器：**没有"预设保存"**（SF2 面板只有音量/声像/音高三个宿主级参数，且它们随工程存档；
+/// 选音色由预设面板的"音色库行→音色行"完成，见 `docs/sf2.md` §9）。
+/// 这个 id 剩下两个用途：① 左栏的"通用 SF2 乐器（未选择音色库）"分类；
+/// ② 作为**音色库分类**（`sf2:<库路径>`）的家族前缀。
+pub const plugin_sf2 = "sf2";
+/// 音色库分类 id 前缀：`sf2:<库路径>`（每本 `.sf2` = 左栏一行）
+pub const sf2_cat_prefix = "sf2:";
+
+/// 分类 id 是否属于 SF2 家族（通用行 `sf2` 或库行 `sf2:<path>`）
+pub fn isSf2Category(id: []const u8) bool {
+    if (std.mem.eql(u8, id, plugin_sf2)) return true;
+    return std.mem.startsWith(u8, id, sf2_cat_prefix) and id.len > sf2_cat_prefix.len;
+}
+
+/// 从库行 id 里取库路径（`sf2:<path>` → `<path>`；非库行 → null）
+pub fn sf2FontPath(id: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, id, sf2_cat_prefix) and id.len > sf2_cat_prefix.len)
+        return id[sf2_cat_prefix.len..];
+    return null;
+}
 
 /// 内建效果器的预设分类 id（单效果预设；EQ/混响/延迟/压缩）
 pub const plugin_fx_eq = "fx_eq";
@@ -50,6 +70,7 @@ pub fn vst3CidFromCategory(id: []const u8) ?[]const u8 {
 pub fn pluginDisplayName(id: []const u8) []const u8 {
     if (std.mem.eql(u8, id, plugin_subtractive)) return "减法合成器";
     if (std.mem.eql(u8, id, plugin_drumkit)) return "鼓组";
+    if (std.mem.eql(u8, id, plugin_sf2)) return "SF2 乐器";
     if (std.mem.eql(u8, id, plugin_fx_eq)) return "EQ 参量均衡";
     if (std.mem.eql(u8, id, plugin_fx_reverb)) return "混响";
     if (std.mem.eql(u8, id, plugin_fx_delay)) return "延迟";
@@ -69,6 +90,7 @@ pub fn nameFromSource(src: []const u8) []const u8 {
 pub fn defaultPresetLabel(plugin: []const u8) []const u8 {
     if (std.mem.eql(u8, plugin, plugin_subtractive)) return "（默认音色）";
     if (std.mem.eql(u8, plugin, plugin_drumkit)) return "（默认套鼓）";
+    if (std.mem.eql(u8, plugin, plugin_sf2)) return "（未选择音色库）";
     if (std.mem.startsWith(u8, plugin, vst3_prefix)) return "（默认音色）";
     if (std.mem.eql(u8, plugin, plugin_fx_eq) or std.mem.eql(u8, plugin, plugin_fx_reverb) or
         std.mem.eql(u8, plugin, plugin_fx_delay) or std.mem.eql(u8, plugin, plugin_fx_compressor)) return "（默认参数）";
@@ -76,6 +98,10 @@ pub fn defaultPresetLabel(plugin: []const u8) []const u8 {
 }
 /// 首次运行创建的分类骨架（仅作提示；实际以扫描到的目录为准）
 /// 注：VST3 分类由扫描缓存合成（`vst3_<cid>`），不再建 "vst3" 占位目录
+/// 首次运行建骨架的预设分类目录。
+/// ⚠ SF2（`plugin_sf2`）**不在里面**：SF2 没有“预设文件”，选音色走
+/// “已扫描的音色库 → 音色”两级（见 `docs/sf2.md` §9）；因此它也不出现在预设面板的
+/// “插件类型”列里（用户拍板）。
 pub const skeleton_dirs = [_][]const u8{ plugin_subtractive, "drumkit", plugin_fx_eq, plugin_fx_reverb, plugin_fx_delay, plugin_fx_compressor };
 /// 名字长度上限（字节）
 pub const max_name_len = 64;
@@ -117,17 +143,21 @@ const MetaDisk = struct {
 /// 一个分类（一级子目录）。
 /// **身份与展示分离**：`name` = 逻辑 id（文件 `plugin` 字段值，校验/选择用它）；
 /// `dir` = 实际目录名（**纯展示层**：VST3 → `<插件名> (短CID)`；内置 → 等同 id）；
-/// `label` = 展示名回退（VST3 预设文件里的 `name`；插件未安装时仍可读）。
+/// `label` = 展示名回退（VST3 预设文件里的 `name`；插件未安装时仍可读）；
+/// `sf2_font` = **音色库行**（非 null = 这条分类代表一本已扫描的 `.sf2`，右栏列它里面的音色）。
 pub const Category = struct {
     name: []u8,
     dir: []u8 = &.{},
     label: ?[]u8 = null,
+    /// 音色库行：`.sf2` 路径（指向 `soundfont_db.Cache` 里的库）
+    sf2_font: ?[]u8 = null,
     presets: std.ArrayListUnmanaged([]u8) = .empty,
 
     fn deinit(self: *Category, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         if (self.dir.len > 0) allocator.free(self.dir);
         if (self.label) |lb| allocator.free(lb);
+        if (self.sf2_font) |f| allocator.free(f);
         for (self.presets.items) |p| allocator.free(p);
         self.presets.deinit(allocator);
     }

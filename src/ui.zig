@@ -655,6 +655,10 @@ pub const Ui = struct {
         return self.knobRangeTint(id, value, x, y, size, vmin, vmax, null);
     }
 
+    /// 旋钮拖满全程需要的像素数（`knobRangeTint` / `knobStepped` 共用——**手感必须一致**）。
+    /// 128 = 行程 0..127 的“一格一像素”量级（与旧值 120 几乎一致）。
+    pub const knob_drag_px: f32 = 128.0;
+
     /// 旋钮的完整版：`tint` 非 null = **自动化激活色**（进度弧 + 中心点都用它）
     pub fn knobRangeTint(self: *Ui, id: u64, value: *f32, x: i32, y: i32, size: i32, vmin: f32, vmax: f32, tint: ?Color) bool {
         const range = @max(1e-6, vmax - vmin);
@@ -670,7 +674,7 @@ pub const Ui = struct {
                 self.active_id = 0;
             } else {
                 const dy = self.drag_start - self.mouse_y; // 上拖增大
-                const nv = std.math.clamp(self.drag_anchor + @as(f32, @floatFromInt(dy)) / 120.0 * range, vmin, vmax);
+                const nv = std.math.clamp(self.drag_anchor + @as(f32, @floatFromInt(dy)) / knob_drag_px * range, vmin, vmax);
                 if (nv != value.*) {
                     value.* = nv;
                     changed = true;
@@ -678,7 +682,55 @@ pub const Ui = struct {
             }
         }
         const norm = std.math.clamp((value.* - vmin) / range, 0, 1);
+        self.paintKnob(x, y, size, norm, tint);
+        return changed;
+    }
 
+    /// **整数步进旋钮**（行程 0..127 这类）：**满行程 = 拖 `knob_drag_px`(128) px**（与 `knobRangeTint` 同一灵敏度），
+    /// 值始终取整；着色/绘制与 `knobRangeTint` 同一套。
+    ///
+    /// 不冻结光标、不抢 `mouse_capture`（以前借 `zoomStep` 的冻结位移路线 → 一拖就隐藏光标，
+    /// 且按“8px = 1 单位”算 → 0..127 要拖 1000px，手感与旁边旋钮完全不同）。
+    pub fn knobStepped(
+        self: *Ui,
+        id: u64,
+        value: *f32,
+        x: i32,
+        y: i32,
+        size: i32,
+        max_v: f32,
+        tint: ?Color,
+    ) bool {
+        const max_i: i32 = @intFromFloat(@round(max_v));
+        const hovered = self.hit(x, y, size, size);
+        var changed = false;
+        if (hovered and self.mouse_pressed) {
+            self.active_id = id;
+            self.drag_anchor = value.*;
+            self.drag_start = self.mouse_y;
+        }
+        if (self.active_id == id) {
+            if (!self.mouse_down) {
+                self.active_id = 0;
+            } else {
+                const dy = self.drag_start - self.mouse_y; // 上拖增大
+                const raw = self.drag_anchor + @as(f32, @floatFromInt(dy)) / knob_drag_px * @max(1e-6, max_v);
+                const iv = std.math.clamp(@as(i32, @intFromFloat(@round(raw))), 0, max_i);
+                const nv: f32 = @floatFromInt(iv);
+                if (nv != value.*) {
+                    value.* = nv;
+                    changed = true;
+                }
+            }
+        }
+        self.paintKnob(x, y, size, std.math.clamp(value.* / @max(1.0, max_v), 0, 1), tint);
+        return changed;
+    }
+
+    /// 旋钮绘制（底轨环 + 亮弧 + 中心点）——`knobRangeTint` / `knobStepped` 共用
+    fn paintKnob(self: *Ui, x: i32, y: i32, size: i32, norm_in: f32, tint: ?Color) void {
+        const norm = std.math.clamp(norm_in, 0, 1);
+        const hovered = self.hit(x, y, size, size);
         // 绘制：底部缺口圆环（底轨）+ 亮弧（从底部起往左长）
         const cx = x + @divTrunc(size, 2);
         const cy = y + @divTrunc(size, 2);
@@ -690,12 +742,11 @@ pub const Ui = struct {
         const a1: f32 = pi / 2 + 2 * pi - gap / 2;
         self.renderer.arcRing(cx, cy, r, ring_w, a0, a1, self.theme.slider_track);
         if (norm > 0.002) {
-            const base_col = if (hovered or self.active_id == id) self.theme.accent else self.theme.slider_fill;
+            const base_col = if (hovered or self.active_id != 0) self.theme.accent else self.theme.slider_fill;
             self.renderer.arcRing(cx, cy, r, ring_w, a0, a0 + (a1 - a0) * norm, tint orelse base_col);
         }
         // 中心小点：自动化激活时也是绿色（用户拍板：“弧度 + 中心点变绿”就够，不要外圈）
         self.renderer.fillRect(cx - 1, cy - 1, 2, 2, tint orelse self.theme.text_dim);
-        return changed;
     }
 
     /// 两段式切换（如 SONG/PAT）：`left_active` 为 true 表示选中左段。
@@ -1141,6 +1192,44 @@ pub const Ui = struct {
         return changed;
     }
 
+    /// **归一化 0..1 值的整数步进拖动**（参数表里的“弯音行程”这类 0..N 整数参数）：
+    /// 拖 `px_per_unit` 像素变 1 格（与 BPM 推子 / 行程旋钮同一手感），
+    /// 结果量化在 `k / steps` 上（0 和 steps 都能**精确**达到）。
+    ///
+    /// ⚠ **锚点式**：格数只由“按下时的值 + 从按下起的总位移”决定，**不叠跨帧余数**。
+    /// 余数（`zoom_rem`）是给 `zoomSquare`/`dragNumberBpm` 那种**增量式**控件用的；
+    /// 锚点式再把余数加回总数 = 每个位移相位多算 1 格 → 值在 k ↔ k+1 之间来回跳
+    /// （实测 bug：“推行程时在 0..1、1..2、2..3 之间快速来回跳”）。
+    pub fn dragNormStepped(self: *Ui, id: u64, x: i32, y: i32, w: i32, h: i32, value: *f64, steps: i32, px_per_unit: i32) bool {
+        const hovered = self.hit(x, y, w, h);
+        const n: i32 = @max(1, steps);
+        const k: i32 = @max(1, px_per_unit);
+        var changed = false;
+        if (self.active_id == id) {
+            self.cursor = .resize_v;
+            const total: i32 = self.drag_dy0 - self.frozen_dy; // 上拖为正
+            // 锚点 = 按下时的**整数格**（避免“拖一下先跳半格”）
+            const anchor: i32 = @intFromFloat(@round(self.drag_f0 * @as(f64, @floatFromInt(n))));
+            const iv = std.math.clamp(anchor + @divTrunc(total, k), 0, n);
+            const nv: f64 = @as(f64, @floatFromInt(iv)) / @as(f64, @floatFromInt(n));
+            if (@abs(nv - value.*) > 1e-9) {
+                value.* = nv;
+                changed = true;
+            }
+            if (!self.mouse_down) {
+                self.active_id = 0;
+                self.mouse_capture = false;
+            }
+        } else if (hovered and self.mouse_pressed) {
+            self.active_id = id;
+            self.mouse_capture = true;
+            self.drag_f0 = value.*;
+            self.drag_dy0 = self.frozen_dy;
+        }
+        if (hovered) self.cursor = .resize_v;
+        return changed;
+    }
+
     /// f32 → i32 **最近取整**（对负值也正确）。
     /// 坑：`@intFromFloat` 是**向零截断**，`@intFromFloat(v + 0.5)` 的“四舍五入”
     /// 只对非负数成立——负数下 -5.0 + 0.5 = -4.5 → 截成 -4（实测 bug：
@@ -1197,9 +1286,13 @@ pub const Ui = struct {
         min_v: f32,
         max_v: f32,
         pixels_per_unit: i32,
-        // 数值文字颜色（null = 默认）。BPM 推子用它做**“被自动化驱动 = 绿”**
-        // 的标记（与其它控件的 auto_active 绿同语义）。
+        /// 数值文字颜色（null = 默认）。BPM 推子用它做**“被自动化驱动 = 绿”**
+        /// 的标记（与其它控件的 auto_active 绿同语义）。
         value_color: ?Color,
+        /// 自定义文本（null = 默认“整数.三位小数”）；弯音行程等非 BPM 控件用它。
+        /// 参数是**当前值**（不是取整后的整数位）——行程允许 2.5 这种小数（右键输入值），
+        /// 读数必须跟表格行/自动化参数表同一口径（整数不带小数，有小数才显小数）
+        fmt: ?*const fn (v: f32, buf: []u8) []const u8,
     ) bool {
         const min_i: i32 = @intFromFloat(@round(min_v));
         const max_i: i32 = @intFromFloat(@round(max_v));
@@ -1237,11 +1330,11 @@ pub const Ui = struct {
         const bg = if (active) self.theme.accent else if (hovered) self.theme.item_hover else self.theme.toolbar;
         self.renderer.fillRect(x, y, w, h, bg);
         self.renderer.strokeRect(x, y, w, h, self.theme.panel_border);
-        var buf: [16]u8 = undefined;
+        var buf: [24]u8 = undefined;
         const v = value.*;
         const iv: i32 = @intFromFloat(@floor(v));
         const f3: i32 = @intFromFloat(@round((v - @as(f32, @floatFromInt(iv))) * 1000.0));
-        const t = std.fmt.bufPrint(&buf, "{d}.{d:0>3}", .{ iv, @abs(f3) }) catch "---";
+        const t: []const u8 = if (fmt) |f| f(v, &buf) else std.fmt.bufPrint(&buf, "{d}.{d:0>3}", .{ iv, @abs(f3) }) catch "---";
         const tw: i32 = @intFromFloat(self.font.measure(t));
         const tx = x + @divTrunc(w - tw, 2);
         self.font.draw(self.renderer, t, @floatFromInt(tx), @floatFromInt(self.centeredBaselineY(y, h)), value_color orelse self.theme.text);
@@ -1477,10 +1570,29 @@ pub const Ui = struct {
             }
         } else if (hovered and self.mouse_pressed) {
             self.active_id = id;
-            // drag_start = 鼠标相对滑块顶部的偏移（点滑块内部拖动时不跳变）
+            // **点滑块** = 抓住就拖（1:1，不跳变）；
+            // **点轨道空白** = 直接跳到那里（滑块**中心**对齐鼠标），然后可以继续拖——
+            // “点一下就能快速定位”是用户对滚动条的基本预期（以前点空白没反应）。
             const t0 = if (max_scroll > 0) @as(f32, @floatFromInt(scroll.*)) / @as(f32, @floatFromInt(max_scroll)) else 0;
             const thumb_y0 = y + @as(i32, @intFromFloat(t0 * @as(f32, @floatFromInt(travel))));
-            self.drag_start = self.mouse_y - thumb_y0;
+            if (self.mouse_y >= thumb_y0 and self.mouse_y < thumb_y0 + thumb_h) {
+                self.drag_start = self.mouse_y - thumb_y0;
+            } else {
+                const half = @divTrunc(thumb_h, 2);
+                self.drag_start = half;
+                if (travel > 0) {
+                    const rel = std.math.clamp(
+                        @as(f32, @floatFromInt(self.mouse_y - y - half)) / @as(f32, @floatFromInt(travel)),
+                        0,
+                        1,
+                    );
+                    const ns = std.math.clamp(@as(i32, @intFromFloat(rel * @as(f32, @floatFromInt(max_scroll)))), 0, max_scroll);
+                    if (ns != scroll.*) {
+                        scroll.* = ns;
+                        changed = true;
+                    }
+                }
+            }
         }
 
         // 绘制滑块
@@ -1963,19 +2075,6 @@ pub const Ui = struct {
         y: f32 = 0,
         color: r_mod.Color,
     };
-
-    /// 滚动条（垂直）：仅绘制（交互留给调用方）。
-    /// `scroll` / `content_h` / `view_h` 都是像素单位。
-    pub fn drawScrollbar(self: *Ui, x: i32, y: i32, w: i32, h: i32, scroll: i32, content_h: i32, view_h: i32) void {
-        if (content_h <= view_h) return;
-        self.renderer.fillRect(x, y, w, h, self.theme.panel);
-        const ratio = @as(f32, @floatFromInt(view_h)) / @as(f32, @floatFromInt(content_h));
-        const thumb_h = @max(20, @as(i32, @intFromFloat(ratio * @as(f32, @floatFromInt(h)))));
-        const max_scroll = content_h - view_h;
-        const t = if (max_scroll > 0) @as(f32, @floatFromInt(scroll)) / @as(f32, @floatFromInt(max_scroll)) else 0;
-        const thumb_y = y + @as(i32, @intFromFloat(t * @as(f32, @floatFromInt(h - thumb_h))));
-        self.renderer.fillRect(x, thumb_y, w, thumb_h, self.theme.scrollbar);
-    }
 
     // ── 内部：命中测试与拖动 ──
 

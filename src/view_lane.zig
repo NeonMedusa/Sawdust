@@ -96,10 +96,12 @@ pub const Target = struct {
         fx_param,
         kit_param,
         /// **乐器音高（MIDI 标准 pitch bend 语义）**：`uid` = 乐器 uid。
+        /// 音频侧：内置合成器 / SF2 → 频率倍率；VST3 → 插件弯音参数（`IMidiMapping`，查不到则不可用）。
         /// **必须永远追加在末尾**——存档 `SavedBinding.target_kind` 存的是枚举序号。
-        /// 本轮只做“可建链 / 可存盘 / UI 正确”，音频侧（cents 偏移 / pitch-bend 事件）下一轮接；
-        /// 未接时发声上等同 `none`，不得崩。
         pitch_bend,
+        /// **乐器弯音行程**（半音 0..127，乐器级）：`uid` = 乐器 uid。
+        /// 内置合成器 / SF2：**真实渲染行程**；VST3：仅读数换算（插件行程未知，UI 标灰）。
+        inst_bend_range,
     };
     /// **BPM 的归一化映射区间**（线性）：0 → 20，1 → 999
     pub const tempo_min: f32 = @import("model.zig").bpm_min;
@@ -138,6 +140,7 @@ pub const Target = struct {
             .master_vol, .mixer_vol, .inst_vol => 0.0,
             .mixer_pan, .inst_pan => 0.5,
             .pitch_bend => 0.5, // 中点 = 不弯（向两边弯 = 0..1 的偏移）
+            .inst_bend_range => 0.0, // 行程：曲线 0 → 0 半音、1 → 127 半音（同音量）
             .tempo => 0.0,
             .vst_param, .fx_param, .kit_param => 0.0, // 实际基值取插件自己报的默认值（`App.defaultBaseFor`）
             .none => 0.0,
@@ -960,6 +963,8 @@ pub const Unit = enum {
     /// **弯音**（半音，带符号；0 = 不弯）。换算 = (v−0.5)·2·`bend_range`（默认 ±2）。
     /// **必须永远追加在末尾**——lane 的显示单位存的是枚举序号。
     semitone,
+    /// **弯音行程**（0..127 半音，无符号，整数显示）：乐器级 `Instrument.bend_range`。
+    semitone_range,
 
     pub fn label(u: Unit) []const u8 {
         return switch (u) {
@@ -969,6 +974,7 @@ pub const Unit = enum {
             .bpm => "BPM",
             .pan => "PAN",
             .semitone => "半音",
+            .semitone_range => "行程（半音）",
         };
     }
 };
@@ -1014,8 +1020,16 @@ pub fn formatValue(u: Unit, v: f32, buf: []u8) []const u8 {
         },
         .semitone => blk: {
             // **带符号半音**（无上下文时按默认行程 ±2 换算；
-            // 参数表的音高行走 `formatSemitone(v, 乐器行程)`，内置合成器可向 24 半音）
-            break :blk formatSemitone(vc, @floatFromInt(@import("synth.zig").bend_range_default), buf);
+            // 参数表的音高行走 `formatSemitone(v, 乐器行程)`，行程 0..127）
+            break :blk formatSemitone(vc, @import("model.zig").bend_range_default, buf);
+        },
+        .semitone_range => blk: {
+            // 行程本身：0..127 半音。**整数就不带小数，有小数才显小数**（和 BPM 推子同款）：
+            // 拖是 8px/半音的整数步进，右键“输入值”可以给 2.5；存多少就显示多少。
+            const semis = vc * @import("model.zig").bend_range_max;
+            const q = @round(semis);
+            if (@abs(semis - q) < 0.05) break :blk std.fmt.bufPrint(buf, "{d}", .{@as(i32, @intFromFloat(q))}) catch "";
+            break :blk std.fmt.bufPrint(buf, "{d:.1}", .{semis}) catch "";
         },
     };
 }
@@ -1050,7 +1064,12 @@ pub fn parseValue(u: Unit, text_in: []const u8) ?f32 {
         },
         .semitone => {
             // 带符号半音（如 -1.5 / +2）；无上下文时按默认行程 ±2
-            return parseSemitone(text, @floatFromInt(@import("synth.zig").bend_range_default));
+            return parseSemitone(text, @import("model.zig").bend_range_default);
+        },
+        .semitone_range => {
+            // 行程：0..127 半音（接受小数，内部存 f32；UI 显示取整）
+            const x = std.fmt.parseFloat(f32, text) catch return null;
+            return std.math.clamp(x / @import("model.zig").bend_range_max, 0.0, 1.0);
         },
     }
 }
@@ -1077,6 +1096,11 @@ pub fn unitCycle(lane: *const Lane, out: *[4]Unit) []const Unit {
         .pitch_bend => {
             // 弯音类：**默认就是半音**（PAN/dB 对它没意义）
             out[n] = .semitone;
+            n += 1;
+        },
+        .inst_bend_range => {
+            // 行程类：默认显示为半音整数（0..127）
+            out[n] = .semitone_range;
             n += 1;
         },
     }
@@ -1263,11 +1287,13 @@ pub fn drawList(ui: *Ui, x: i32, y: i32, h: i32, header_w: i32, top_row: i32, sc
     scroll.* = std.math.clamp(scroll.*, 0, max_scroll);
 
     var hit = ListHit{};
+    // 滚动条占位：有滚动条时行命中/绘制都让出 7px（否则点滚动条会同时选中下面的行）
+    const row_w: i32 = bw + 1 - (if (max_scroll > 0) @as(i32, 7) else 0);
     var i: usize = @intCast(scroll.*);
     var by = list_y;
     while (i < entries.len and by + row_h <= list_y + list_h) : (i += 1) {
         const it = entries[i];
-        const hovered = util.inRect(ui.mouse_x, ui.mouse_y, bx - 1, by, bw + 1, row_h);
+        const hovered = util.inRect(ui.mouse_x, ui.mouse_y, bx - 1, by, row_w, row_h);
         if (it.active) ui.renderer.fillRect(bx - 1, by, bw + 1, row_h - 1, ui.theme.toolbar);
         const col: r_mod.Color = if (it.active) ui.theme.accent else if (it.dimmed) ui.theme.text_dim else ui.theme.text;
         // 曲线名**存得多、显不了那么多** → 中段省略（头…尾）
@@ -1281,9 +1307,10 @@ pub fn drawList(ui: *Ui, x: i32, y: i32, h: i32, header_w: i32, top_row: i32, sc
     }
     // 右侧细滚动条（与乐器/调音台同款 5px）
     if (content_rows > view_rows) {
-        // 注意：`drawScrollbar` 的 `scroll` 单位是**像素**（与 content/view 同单位）——
-        // 传行数会让 thumb 永远贴在顶端（实测）。
-        ui.drawScrollbar(x + header_w - 6, list_y, 5, list_h, scroll.* * row_h, content_rows * row_h, list_h);
+        // 滚动量存的是**行**，滚动条用像素 → 转一下（拖动/点轨道都能用）
+        var spx: i32 = scroll.* * row_h;
+        _ = ui.scrollbarV(Ui.idOf("param_list_scroll", 0), x + header_w - 6, list_y, 5, list_h, &spx, content_rows * row_h, list_h);
+        scroll.* = std.math.clamp(@divTrunc(spx, row_h), 0, content_rows - view_rows);
     }
     return hit;
 }

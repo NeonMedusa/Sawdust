@@ -16,6 +16,14 @@ const Ui = @import("ui.zig").Ui;
 const App = @import("app.zig").App;
 const util = @import("view_util.zig");
 const preset_mod = @import("preset.zig");
+const soundfont_db = @import("soundfont_db.zig");
+const sf2 = @import("sf2.zig");
+
+/// 音色过滤：**直接用 `sf2.programMatchName`**（与面板 `view_sf2` 同一份实现，
+/// 语义：空格分词全命中 AND、大小写不敏感；命中音色名或 `bank`/`program`/`bank:program` 文本）
+fn sf2ProgramMatches(p: soundfont_db.Program, q: []const u8) bool {
+    return sf2.programMatchName(p.name, p.bank, p.preset, q);
+}
 
 const panel_w: i32 = 500;
 const panel_h: i32 = 380;
@@ -78,18 +86,35 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
     // 右键菜单展开时：面板其它条目让位（防穿透；菜单在最后画并吞掉本帧点击）
     const ctx_open = app.preset_browser.ctx != null;
 
-    // ── 左栏：插件类型（分类；中文显示名）──
+    // ── 左栏：插件类型（分类；中文显示名）——**可滚动**（音色库行会越来越多）──
     ui.renderer.fillRect(px + 1, body_y, cat_w, body_h - 1, ui.theme.bg);
     ui.renderer.vline(px + 1 + cat_w, body_y, body_h - 1, ui.theme.panel_border);
     ui.label("插件类型", px + 8, body_y + 4, ui.theme.text_dim);
     {
-        var iy = body_y + 22;
+        // ① 数出可见行数 → 滚动量/内容高度
+        const cat_list_top = body_y + 22;
+        const cat_list_h = @max(1, py + panel_h - 1 - cat_list_top);
         var n_vis: usize = 0;
+        for (app.preset_lib.categories.items) |cat| {
+            if (!app.presetCategoryRelevant(app.preset_browser.intent, cat.name)) continue;
+            n_vis += 1;
+        }
+        const cat_content_h: i32 = @as(i32, @intCast(n_vis)) * row_h;
+        if (!ctx_open and util.hitUI(ui, px + 1, cat_list_top, cat_w - 2, cat_list_h)) {
+            app.preset_browser.cat_scroll = std.math.clamp(
+                app.preset_browser.cat_scroll - util.scrollDelta(ui),
+                0,
+                @max(0, cat_content_h - cat_list_h),
+            );
+        }
+        app.preset_browser.cat_scroll = std.math.clamp(app.preset_browser.cat_scroll, 0, @max(0, cat_content_h - cat_list_h));
+
+        const saved = ui.renderer.pushClip(px + 1, cat_list_top, cat_w - 2, cat_list_h);
+        defer ui.renderer.popClip(saved);
+        var iy = cat_list_top - app.preset_browser.cat_scroll;
         for (app.preset_lib.categories.items, 0..) |cat, i| {
             // 可见性由意图决定（用户拍板：乐器面板不见效果器/反之；未安装 VST3 隐藏）
             if (!app.presetCategoryRelevant(app.preset_browser.intent, cat.name)) continue;
-            if (iy + row_h > py + panel_h - 1) break;
-            n_vis += 1;
             const selected = i == app.preset_browser.cat;
             // 可选性由意图决定（非可选 → 置灰；点击只提示，教“预设不换插件”的模型）
             const selectable = app.presetCategorySelectable(app.preset_browser.intent, cat.name);
@@ -98,6 +123,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
                 ui.renderer.fillRect(px + 2, iy, cat_w - 4, row_h, if (selected) ui.theme.item_hover else ui.theme.slider_track);
             }
             const label_color = if (!selectable) ui.theme.key_label else if (selected) ui.theme.accent else ui.theme.text;
+            // 音色库行：直接用库名（**不加符号前缀**——很多字体没有 `♪` 字形，会渲染成方块/乱码）
             ui.labelClipped(app.presetCategoryLabel(cat.name), px + 8, iy + 3, cat_w - 16, label_color);
             if (!just and !ctx_open and util.hitUI(ui, px + 2, iy, cat_w - 4, row_h) and ui.mouse_pressed) {
                 if (selectable) {
@@ -117,7 +143,10 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
             iy += row_h;
         }
         if (n_vis == 0) {
-            ui.label("（无可用分类）", px + 8, body_y + 22, ui.theme.text_dim);
+            ui.label("（无可用分类）", px + 8, cat_list_top, ui.theme.text_dim);
+        }
+        if (cat_content_h > cat_list_h) {
+            _ = ui.scrollbarV(Ui.idOf("preset_cats", 0), px + cat_w - 6, cat_list_top, 4, cat_list_h, &app.preset_browser.cat_scroll, cat_content_h, cat_list_h);
         }
     }
 
@@ -156,7 +185,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
                     if (q.len > 0) {
                         ui.labelClipped(q, sx + 4, list_y + 6, sw - 8, ui.theme.text);
                     } else {
-                        ui.label("搜索预设…", sx + 4, list_y + 6, ui.theme.text_dim);
+                        // 音色库行搜的是“音色”，其它分类搜的是“预设”
+                        ui.label(if (cat.sf2_font != null) "搜索音色（名字 / bank:program）…" else "搜索预设…", sx + 4, list_y + 6, ui.theme.text_dim);
                     }
                 }
                 if (!just and !ctx_open and s_hovered and ui.mouse_pressed) {
@@ -165,6 +195,66 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
             }
             // 搜索框与列表的分割线
             ui.renderer.hline(rx + 4, list_y + row_h + 1, rw - 8, ui.theme.panel_border);
+
+            // ② 音色库行（`sf2:<路径>`）：**直接列该库的音色**。
+            //    单击一行 = 建/换乐器并加载该音色（一步到位）；没有“默认行/预设文件/右键菜单”。
+            if (cat.sf2_font) |font_path| {
+                const top = list_y + row_h + 2;
+                const area_h = @max(row_h, list_y + list_h - top);
+                const font = app.sf2LibFind(font_path);
+                if (font == null or font.?.programs.len == 0) {
+                    ui.label("（这本音色库不在扫描缓存里——请在插件管理中重新扫描）", rx + 8, top + 3, ui.theme.text_dim);
+                    return;
+                }
+                const progs = font.?.programs;
+                // 计数（过滤后）
+                var n_match: i32 = 0;
+                for (progs) |p| {
+                    if (!sf2ProgramMatches(p, q)) continue;
+                    n_match += 1;
+                }
+                const sf2_content_h: i32 = n_match * row_h;
+                if (!ctx_open and util.hitUI(ui, rx, top, rw, area_h)) {
+                    app.preset_browser.scroll = std.math.clamp(
+                        app.preset_browser.scroll - util.scrollDelta(ui),
+                        0,
+                        @max(0, sf2_content_h - area_h),
+                    );
+                }
+                app.preset_browser.scroll = std.math.clamp(app.preset_browser.scroll, 0, @max(0, sf2_content_h - area_h));
+                if (n_match > 0) {
+                    const saved2 = ui.renderer.pushClip(rx, top, rw, area_h);
+                    defer ui.renderer.popClip(saved2);
+                    var vi: i32 = 0;
+                    for (progs, 0..) |p, pi| {
+                        if (!sf2ProgramMatches(p, q)) continue;
+                        const iy = top + vi * row_h - app.preset_browser.scroll;
+                        vi += 1;
+                        if (iy + row_h <= top) continue;
+                        if (iy >= top + area_h) break;
+                        const hovered = !ctx_open and util.hitUI(ui, rx, iy, rw - 7, row_h);
+                        if (hovered) ui.renderer.fillRect(rx, iy, rw, row_h, ui.theme.item_hover);
+                        var nb2: [16]u8 = undefined;
+                        const tag = std.fmt.bufPrint(&nb2, "{d}:{d}", .{ p.bank, p.preset }) catch "";
+                        // **不按 bank 区分配色**：打击乐 bank（>= 128）也能正常加载出声，
+                        // 以前把它画成淡色 → 用户误以为“不可用/不支持”。
+                        ui.label(tag, rx + 8, iy + 3, ui.theme.text_dim);
+                        ui.labelClipped(if (p.name.len > 0) p.name else "（无名）", rx + 62, iy + 3, rw - 70, ui.theme.text);
+                        if (!just and !ctx_open and hovered and ui.mouse_pressed) {
+                            app.pending_preset = .{ .load = .{
+                                .intent = app.preset_browser.intent,
+                                .cat = cat_idx,
+                                .choice = .{ .sf2_program = pi },
+                            } };
+                            app.preset_browser.open = false;
+                        }
+                    }
+                } else if (q.len > 0) {
+                    ui.label("（无匹配音色）", rx + 8, top + 3, ui.theme.text_dim);
+                }
+                _ = ui.scrollbarV(Ui.idOf("preset_sf2_list", 0), rx + rw - 6, top, 5, area_h, &app.preset_browser.scroll, sf2_content_h, area_h);
+                return; // 本帧剩下的（默认行/预设文件/右键菜单）与本行无关
+            }
 
             // ② 置顶默认伪预设（**与普通预设同款**：白字；仅恒置顶）
             const def_y = list_y + row_h + 2;
@@ -209,7 +299,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
                     if (iy + row_h <= list_top) continue;
                     if (iy >= list_top + list_area_h) break;
                     // 悬停：ctx 展开时钉在右键行；否则跟鼠标
-                    const hovered = if (ctx_open) (ctx_row == i) else util.hitUI(ui, rx, iy, rw, row_h);
+                    const hovered = if (ctx_open) (ctx_row == i) else util.hitUI(ui, rx, iy, rw - 7, row_h);
                     if (hovered) ui.renderer.fillRect(rx, iy, rw, row_h, ui.theme.item_hover);
                     ui.labelClipped(name, rx + 8, iy + 3, rw - 16, ui.theme.text);
                     if (!just and !ctx_open and hovered and ui.mouse_pressed) {
@@ -231,7 +321,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
             } else if (q.len > 0) {
                 ui.label("（无匹配预设）", rx + 8, list_top + 3, ui.theme.text_dim);
             }
-            ui.drawScrollbar(rx + rw - 6, list_top, 5, list_area_h, app.preset_browser.scroll, content_h, list_area_h);
+            _ = ui.scrollbarV(Ui.idOf("preset_list", 0), rx + rw - 6, list_top, 5, list_area_h, &app.preset_browser.scroll, content_h, list_area_h);
 
             // ③ 右键菜单（重命名/删除…）——最后画：本帧吞掉其余点击
             if (app.preset_browser.ctx) |ci| {
