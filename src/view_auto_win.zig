@@ -130,6 +130,7 @@ pub fn draw(ui: *Ui, app: *App) void {
                 .fx_param => "效果器参数",
                 .kit_param => "鼓组层参数",
                 .pitch_bend => "音高（Pitch Bend）",
+                .inst_bend_range => "弯音行程",
                 .none => "未绑定",
             };
             const pol_txt: []const u8 = if (bipolar) "双向" else "单向";
@@ -202,6 +203,8 @@ pub fn draw(ui: *Ui, app: *App) void {
     }
     {
         var k: i32 = 0;
+        // 滚动条占位：有滚动条时行宽让出 5px（否则点滚动条会同时操作下面的行控件）
+        const row_w_eff: i32 = (w - 8) - (if (content_rows > view_rows) @as(i32, 5) else 0);
         var idx: usize = @intCast(win.rows_scroll);
         var ry = list_top;
         while (idx < binds.len and k < view_rows) : (idx += 1) {
@@ -211,18 +214,21 @@ pub fn draw(ui: *Ui, app: *App) void {
                 // 第 1 列 = **参数名**
                 var nb: [96]u8 = undefined;
                 const label = targetName(app, b.target, &nb);
-                drawRow(ui, app, bi, label, x + 4, ry, w - 8);
+                drawRow(ui, app, bi, label, x + 4, ry, row_w_eff);
             } else {
                 // 第 1 列 = **曲线名**
                 const lc = app.curveById(b.curve_id) orelse continue;
                 var nb: [48]u8 = undefined;
-                drawRow(ui, app, bi, lc.name(&nb), x + 4, ry, w - 8);
+                drawRow(ui, app, bi, lc.name(&nb), x + 4, ry, row_w_eff);
             }
             ry += row_h;
             k += 1;
         }
         if (content_rows > view_rows) {
-            ui.drawScrollbar(x + w - 8, list_top, 5, list_h, win.rows_scroll * row_h, content_rows * row_h, list_h);
+            // 滚动量存的是**行**，滚动条用像素 → 转一下（拖动/点轨道都能用）
+            var px: i32 = win.rows_scroll * row_h;
+            _ = ui.scrollbarV(Ui.idOf("auto_rows", 0), x + w - 8, list_top, 5, list_h, &px, content_rows * row_h, list_h);
+            win.rows_scroll = std.math.clamp(@divTrunc(px, row_h), 0, content_rows - view_rows);
         }
     }
 
@@ -557,7 +563,10 @@ fn drawPickList(ui: *Ui, app: *App, win_x: i32, above_y: i32, win_w: i32, btn: R
     }
 
     if (avail > @as(usize, @intCast(pick_rows_max))) {
-        ui.drawScrollbar(px + panel_w - 6, py + 2, 5, ph - 4, win.pick_scroll * row, @as(i32, @intCast(avail)) * row, ph - 4);
+        // 滚动量存的是**行**，滚动条用像素 → 转一下（`spx` 避开局部变量 `px` = 面板 x）
+        var spx: i32 = win.pick_scroll * row;
+        _ = ui.scrollbarV(Ui.idOf("auto_pick_list", 0), px + panel_w - 6, py + 2, 5, ph - 4, &spx, @as(i32, @intCast(avail)) * row, ph - 4);
+        win.pick_scroll = std.math.clamp(@divTrunc(spx, row), 0, @as(i32, @intCast(avail)) - pick_rows_max);
     }
     if (hit) |cid| {
         if (app.bindCurveTarget(cid, win.target)) {
@@ -597,6 +606,10 @@ fn targetName(app: *const App, t: view_lane.Target, buf: []u8) []const u8 {
             const idx = app.instrumentIndexByUid(t.uid) orelse return "乐器? · 音高";
             return std.fmt.bufPrint(buf, "{s} · 音高", .{app.instruments.items[idx].name}) catch "乐器 · 音高";
         },
+        .inst_bend_range => {
+            const idx = app.instrumentIndexByUid(t.uid) orelse return "乐器? · 弯音行程";
+            return std.fmt.bufPrint(buf, "{s} · 弯音行程", .{app.instruments.items[idx].name}) catch "乐器 · 弯音行程";
+        },
     }
 }
 
@@ -619,6 +632,11 @@ fn baseValueOf(app: *const App, t: view_lane.Target) f32 {
             // 静态基准 = 乐器的弯音位置（0.5 = 不弯；新乐器默认就是它）
             const idx = app.instrumentIndexByUid(t.uid) orelse return 0.5;
             return app.instruments.items[idx].pitch;
+        },
+        .inst_bend_range => {
+            // 静态基准 = 行程 / 127（归一化；0 → 0 半音、1 → 127 半音）
+            const idx = app.instrumentIndexByUid(t.uid) orelse return 0.0;
+            return std.math.clamp(app.instruments.items[idx].bend_range / @import("model.zig").bend_range_max, 0.0, 1.0);
         },
         .vst_param => {
             const r = app.vstParamResolve(t) orelse return 0.0;

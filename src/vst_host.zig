@@ -1083,6 +1083,8 @@ pub const Plugin = struct {
     pitch_pid: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// 当前 `pitch_pid` 是按哪个 MIDI 通道查的（仅 UI 线程用；-1 = 未查过）
     pitch_ch: i16 = -1,
+    /// 查不到时的**节流重试**计数（每帧递减；UI 线程）：插件晚加载/控制器晚就绪也能自己好
+    pitch_retry: u16 = 0,
     /// VSTi：本段输入事件（processInstrument 填充；段边界 = 事件时刻）
     in_events: EventList = .{},
     /// 每块填充的进程上下文（tempo/拍号/播放位置/ppq；复用同一实例）
@@ -1640,6 +1642,19 @@ pub const Plugin = struct {
     pub fn pitchParamId(self: *const Plugin) ?u32 {
         const p = self.pitch_pid.load(.monotonic);
         return if (p != 0) p else null;
+    }
+
+    /// **UI 线程**：按需重查弯音参数（通道变了 / 还没查到）。
+    /// 查不到时限流重试（约每 2 s 一次）——插件/控制器晚于宿主就绪时能自己恢复；
+    /// 插件确实不支持时也只是每 2 s 白查一次（Cheap）。
+    pub fn maybeQueryPitchParam(self: *Plugin, ch: u8) void {
+        if (self.pitch_ch == ch and self.pitchParamId() != null) return;
+        if (self.pitch_retry != 0) {
+            self.pitch_retry -= 1;
+            return;
+        }
+        self.pitch_retry = 120; // ≈2 s @60fps
+        self.queryPitchParam(ch);
     }
 
     /// 标记编辑器已隐藏（用户关掉时由上层调用；只改标志，不碰 X）

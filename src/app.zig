@@ -13,6 +13,8 @@ const sequencer = @import("sequencer.zig");
 const snapshot = @import("snapshot.zig");
 const view_lane = @import("view_lane.zig");
 const persist = @import("persist.zig");
+const sf2_mod = @import("sf2.zig");
+const sf2_loader = @import("sf2_loader.zig");
 const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
 const midi = @import("midi.zig");
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
@@ -24,6 +26,7 @@ const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @
 const eq = @import("eq.zig");
 const fx = @import("effects.zig");
 const plugin_db = @import("plugin_db.zig");
+const soundfont_db = @import("soundfont_db.zig");
 const vst_host = @import("vst_host.zig");
 const preset_mod = @import("preset.zig");
 const dpi_mod = @import("dpi.zig");
@@ -35,6 +38,9 @@ const audio_import = @import("audio_import.zig"); // P2：异步导入（单 wor
 pub const Clip = model.Clip;
 pub const Note = model.Note;
 pub const Instrument = model.Instrument;
+
+/// 分类 id 的最大长度（VST3 的 `vst3_<32hex>` 约 40；SF2 库行 = `sf2:` + 库路径）
+pub const mem_max_cat_id = model.sf2_path_cap + 8;
 
 pub const NoteHitMode = model.NoteHitMode;
 
@@ -343,6 +349,8 @@ pub const PresetBrowser = struct {
     open: bool = false,
     /// 选中分类序号（指向 `preset_lib.categories`；越界时锚 0）
     cat: usize = 0,
+    /// **左栏**滚动位置（px；音色库行多了要能滚）
+    cat_scroll: i32 = 0,
     /// 右栏滚动位置（px）
     scroll: i32 = 0,
     /// 本帧刚打开（打开的那一下点击不能马上关闭/选中条目——与菜单 `just_opened` 同一模式；
@@ -360,6 +368,26 @@ pub const PresetBrowser = struct {
     /// 与编辑中的 `text_input`（target = `.preset_search`）每帧同步。
     filter_buf: [40]u8 = @splat(0),
     filter_len: usize = 0,
+};
+
+/// **SF2 音色浏览状态**（面板用；全局一份——切乐器/切库都保留搜索词与排序）。
+pub const Sf2Browser = struct {
+    /// 搜索词（与 `text_input`（target = `.sf2_search`）每帧同步）
+    filter_buf: [64]u8 = @splat(0),
+    filter_len: usize = 0,
+    /// 排序方式（默认 bank：bank0 的 0..127 接着 bank1）
+    sort: sf2_mod.Sort = .{},
+    /// 过滤 + 排序后的 program 下标（缓存；键 = 库代 + 排序 + 搜索词）
+    idx: std.ArrayListUnmanaged(u32) = .empty,
+    cache_gen: u64 = 0,
+    cache_sort: sf2_mod.Sort = .{},
+    cache_filter: [64]u8 = @splat(0),
+    cache_len: usize = 0,
+    cache_valid: bool = false,
+
+    pub fn deinit(self: *Sf2Browser, a: std.mem.Allocator) void {
+        self.idx.deinit(a);
+    }
 };
 
 /// 预设面板的**意图**（同一面板服务四条路：选预设 / 新建 / 更换 / 加层）——
@@ -384,7 +412,12 @@ pub const PresetIntent = union(enum) {
 };
 
 /// 面板里选中的条目：置顶默认伪预设 / 第 N 个预设文件
-pub const PresetChoice = union(enum) { default, preset: usize };
+pub const PresetChoice = union(enum) {
+    default,
+    preset: usize,
+    /// SF2 **音色库行**：点的是库里第 i 个音色（preset）
+    sf2_program: usize,
+};
 
 /// 预设“保存为…”的**源**：参数槽（乐器本体/鼓组层）/ **整组套鼓** / 效果槽
 pub const PresetSaveSource = union(enum) {
@@ -827,7 +860,7 @@ pub const Playback = struct {
 /// 交互：字符追加；退格删末尾一个 code point；回车 = 提交；ESC = 取消；
 /// 点击输入框外 = 提交（吞掉该次点击）。
 pub const TextInput = struct {
-    pub const Target = enum { instrument, mixer_channel, pattern, track, preset_name, kit_pad_name, preset_rename, preset_search, audio_style, automation_value, automation_curve_name, automation_base, automation_depth, automation_smooth, channel_vol, channel_pan, inst_vol, inst_pan, inst_pitch, bpm, vst_param_search, vst_param_value };
+    pub const Target = enum { instrument, mixer_channel, pattern, track, preset_name, kit_pad_name, preset_rename, preset_search, audio_style, automation_value, automation_curve_name, automation_base, automation_depth, automation_smooth, channel_vol, channel_pan, inst_vol, inst_pan, inst_pitch, inst_bend_range, bpm, vst_param_search, vst_param_value, sf2_search };
 
     active: bool = false,
     target: Target = .instrument,
@@ -927,7 +960,9 @@ pub const SynthWindow = struct {
     x: i32 = 340,
     y: i32 = 150,
     w: i32 = 590,
-    h: i32 = 430,
+    /// 高度 = 标题栏 + 正文（振荡器 4 行 + ADSR + 滤波器 = 342）+ 余量 16。
+    /// 已无需为“弯音行程区”留位置（该段已从面板移除）——见 `view_synth.win_min_h`。
+    h: i32 = 380,
     /// Z 序（越大越靠上；点窗口即置顶）——见 `RackState.z` 注释
     z: i32 = 30,
     grab_dx: i32 = 0,
@@ -1198,6 +1233,8 @@ pub const PickUse = union(enum) {
     plugin_file,
     /// 鼓垫采样：给某层设采样（`layer = null` → 新增采样器层）
     load_sample: struct { instrument: i32, pitch: u8, layer: ?usize },
+    /// SF2 乐器：选一个音色库文件（`.sf2`）
+    sf2_file: struct { index: usize },
     relocate_instrument: struct { index: usize },
     relocate_effect: struct { ch: usize, slot: usize },
     /// 设置页：选一个字体文件（.ttf/.ttc/.otf）
@@ -1237,11 +1274,12 @@ pub fn cancelTextFor(use_: PickUse) []const u8 {
         .project_open => "已取消打开",
         .import_midi => "已取消导入",
         .export_midi, .export_wav => "已取消导出",
-        .plugin_folder, .plugin_file, .load_sample => "已取消选择",
+        .plugin_folder, .plugin_file, .load_sample, .sf2_file => "已取消选择",
         .font_file => "已取消选择字体",
         .relocate_instrument, .relocate_effect => "已取消重新定位",
     };
 }
+
 /// 导出日志开关（`SAWDUST_EXPORT_LOG=1`）：默认关闭——`.log` 是当初排障用的，
 /// 平时写它只会往用户目录里丢垃圾。
 var export_log_env: ?bool = null;
@@ -2088,6 +2126,8 @@ pub const App = struct {
     /// 浏览器锚插件 id 缓冲（`presetTargetPlugin` 动态生成 VST3 分类 id 用；
     /// 每次开面板前覆写——slice 生命周期与面板同步）
     preset_anchor_buf: [40]u8 = @splat(0),
+    /// 长分类 id 锚（SF2 库行 = `sf2:<库路径>`，40 字节装不下）
+    preset_anchor_long: [mem_max_cat_id]u8 = @splat(0),
     /// 预设浏览器弹窗（合成器窗口的“预设 ▾”）
     preset_browser: PresetBrowser = .{},
     /// 预设“保存为…”的源（`beginRenamePreset` 记录；提交时排队）。
@@ -2198,6 +2238,25 @@ pub const App = struct {
     /// 管理器「开始扫描 / 取消」待帧末执行
     pending_scan_start: bool = false,
     pending_scan_cancel: bool = false,
+
+    // ── 音色库（.sf2）：元数据缓存（`soundfont_db.zig`；扫描配置复用插件管理器那套）──
+    /// 元数据缓存（`soundfonts_cache.json`）：预设面板左栏的“音色库行”就来自这里
+    sf2_lib: ?soundfont_db.Cache = null,
+    /// SF2 面板：**音色库下拉菜单**（展开状态；列出其他已扫描的库）
+    sf2_lib_menu: bool = false,
+    /// 本次帧剥开（剥开那一帧不判定条目点击，同预设面板 `just_opened`）
+    sf2_lib_menu_just: bool = false,
+    /// 菜单锚（音色库那一行的矩形，由 `view_sf2.drawBody` 每帧写入）
+    sf2_lib_menu_anchor: [4]i32 = .{ 0, 0, 0, 0 },
+    /// SF2 面板**旋钮右键菜单**：0 = 无 / 1 = 音量 / 2 = 声像 / 3 = 音高
+    sf2_knob_ctx: u8 = 0,
+    sf2_knob_ctx_inst: usize = 0,
+    sf2_knob_ctx_x: i32 = 0,
+    sf2_knob_ctx_y: i32 = 0,
+    /// 增量扫描状态（main 每帧推一步；null = 未在扫描）
+    sf2_scan: ?soundfont_db.Scan = null,
+    /// 扫描收尾后需要刷新预设库分类（帧末一次性）
+    sf2_lib_dirty: bool = false,
     /// 应用设置（`settings.json`；IO 由 main 帧末执行）
     /// - `settings_open_last`：启动时打开上次工程（false = 新建空工程）
     /// - `fps_limit`：最高帧率（忙时：播放/拖拽/动画/进度；帧预算 = 1e9 / fps；30..360）
@@ -2239,6 +2298,25 @@ pub const App = struct {
     /// 面板窄到放不下 `自动化/预设/保存为…` 三个按钮时，它们折叠进这个菜单。
     /// 全局只允许一个（同一时刻只有一块面板在吃点击）。
     chrome_menu: ?struct { panel: WinKind, x: i32, y: i32 } = null,
+
+    // ── SF2 乐器（见 `docs/sf2.md`）──
+    /// 已解析音色库的引用计数缓存（同文件多乐器共一份）。
+    /// 默认用 page_allocator 兼容测试里的 `App{ .allocator = … }` 构造；
+    /// **生产路径由 main 换成 App 的分配器**。
+    sf2_cache: sf2_mod.Cache = .{},
+    /// 正在后台加载的 SF2（一次一个；完成由 `pollSf2Load` 收尾）
+    sf2_job: ?*sf2_loader.Job = null,
+    sf2_job_thread: ?std.Thread = null,
+    /// 已退役的播放表（帧倒计时后销毁）
+    sf2_retired: std.ArrayListUnmanaged(RetiredSf2Table) = .empty,
+    /// 库内容代（挂载/卸载就 +1）——面板的“过滤+排序”索引靠它失效
+    sf2_gen: u64 = 0,
+    /// SF2 音色列表的搜索词 / 排序 / 排序后下标缓存
+    sf2_browser: Sf2Browser = .{},
+    /// 待帧末执行：为某乐器选音色库文件（面板「浏览…」）
+    pending_sf2_pick: ?usize = null,
+    /// SF2 面板试听（全局单槽：切乐器/关窗/松手都要送 off，否则挂音）
+    sf2_audition: ?struct { inst: usize, pitch: u8 } = null,
 
     /// 待处理的文件对话框请求（null = 无；见 `PickRequest`）
     pick: ?PickRequest = null,
@@ -2460,6 +2538,11 @@ pub const App = struct {
         }
         self.synth_win.target = .{ .instrument = @intCast(idx) };
         self.synth_win.open = true;
+        // SF2 面板的正文是**音色列表**（越高越好）——默认高度按合成器收紧过了，
+        // 这里给它一个下限（用户改过的大小不被改回去）
+        if (self.instruments.items[idx].kind == .sf2) {
+            self.synth_win.h = @max(self.synth_win.h, 420);
+        }
         self.bringToFront(&self.synth_win.z); // 即时反馈：打开即置顶
     }
 
@@ -3122,6 +3205,7 @@ pub const App = struct {
             .volume = inst.volume,
             .pan = inst.pan,
             .pitch = inst.pitch,
+            .bend_range = inst.bend_range,
             .muted = inst.muted,
             .mixer = inst.mixer,
             .midi_channel = inst.midi_channel,
@@ -3183,6 +3267,16 @@ pub const App = struct {
             si.plugin_state_ctrl = ctrl_b64;
         }
         if (inst.kit) |kit| si.kit = try self.exportDrumKit(kit, pooled, self.instrumentIndexOf(inst));
+        // SF2：库路径（**相对路径存**，与鼓组采样器层同惯例）+ bank/program + 两个 tweak
+        if (inst.kind == .sf2) {
+            if (inst.sf2Path().len > 0) {
+                var rbuf: [512]u8 = undefined;
+                si.sf2_path = try self.allocator.dupe(u8, self.audioPathForSave(inst.sf2Path(), &rbuf));
+                errdefer self.allocator.free(si.sf2_path);
+            }
+            si.sf2_bank = inst.sf2_bank;
+            si.sf2_program = inst.sf2_program;
+        }
         return si;
     }
 
@@ -3285,6 +3379,9 @@ pub const App = struct {
         self.allocator.free(si.preset_name);
         if (si.plugin_path.len > 0) self.allocator.free(si.plugin_path);
         if (si.plugin_cid.len > 0) self.allocator.free(si.plugin_cid);
+        // SF2 路径（`exportInstrument` dupe 的）——漏了这行 = **每次 commitHistory 泄一份**
+        // （实测：拖一次滑杆就泄 84 字节 × 快照数；SafeAllocator 报的就是这里）
+        if (si.sf2_path.len > 0) self.allocator.free(si.sf2_path);
         if (si.plugin_state.len > 0) {
             if (pooled) self.state_pool.release(self.allocator, si.plugin_state) else self.allocator.free(si.plugin_state);
         }
@@ -3531,6 +3628,7 @@ pub const App = struct {
         target.volume = si.volume;
         target.pan = si.pan;
         target.pitch = si.pitch;
+        target.bend_range = std.math.clamp(si.bend_range, 0.0, model.bend_range_max);
         target.muted = si.muted;
         target.mixer = si.mixer;
         target.midi_channel = si.midi_channel;
@@ -3609,6 +3707,31 @@ pub const App = struct {
         target.clearPendingState(self.allocator);
         target.load_failed = false;
         target.fail_wait = 0;
+        // **离开/换出 SF2**：音色库引用与播放表释放（路径/参数由下面按存档重写）
+        if (si.kind != 4 and target.sf2_bank_ptr != null) {
+            if (self.instrumentIndexOf(target)) |ii| self.sf2Detach(ii);
+        }
+        if (si.kind == 4) {
+            // SF2 乐器：路径/bank/program/tweak 从存档恢复；实际加载由帧末（main）惰性做。
+            var rbuf: [640]u8 = undefined;
+            const resolved = self.resolveAudioPath(si.sf2_path, &rbuf) orelse si.sf2_path;
+            const changed = !std.mem.eql(u8, target.sf2Path(), resolved);
+            if (changed) {
+                if (self.instrumentIndexOf(target)) |ii| self.sf2Detach(ii);
+                target.setSf2Path(resolved);
+            }
+            target.sf2_bank = @intCast(@min(si.sf2_bank, std.math.maxInt(u16)));
+            target.sf2_program = @intCast(@min(si.sf2_program, std.math.maxInt(u16)));
+            if (target.sf2_bank_ptr) |_| {
+                if (self.instrumentIndexOf(target)) |ii| self.sf2RebuildTable(ii);
+            }
+            if (target.kit) |kit| {
+                self.deinitDrumKit(kit);
+                target.kit = null;
+            }
+            target.kind = .sf2;
+            return;
+        }
         if (si.kind == 1) {
             // 鼓组：确保 kit 存在并重建内容
             if (target.kit == null) {
@@ -3637,6 +3760,286 @@ pub const App = struct {
         inst.setPluginPath(path);
         self.commitHistory("添加 VST3 乐器");
         return idx;
+    }
+
+    /// 添加一个 **SF2 乐器**（kind = .sf2，路径为空——由面板选文件）。
+    /// 与“加一个插件乐器”同构：先有乐器槽，再由它自己加载内容。
+    pub fn addInstrumentSf2(self: *App) i32 {
+        const idx = self.addInstrument("SF2 乐器");
+        if (idx < 0) return idx;
+        const inst = &self.instruments.items[@intCast(idx)];
+        inst.kind = .sf2;
+        self.commitHistory("添加 SF2 乐器");
+        return idx;
+    }
+
+    // ── SF2 乐器：音色库缓存 / 播放表 / program 切换（见 `docs/sf2.md`）──
+
+    /// 已退役但音频线程可能仍在读的播放表（帧倒计时后释放）。
+    /// **同时持一个 Bank 引用**：表的 `samples` 指向 Bank 的采样区，
+    /// 若 Bank 先于表被释放 → 音频线程读到已释放内存（同类 UAF，必须先拖住它）。
+    pub const RetiredSf2Table = struct { table: *sf2_mod.Table, frames: u16, bank: ?*sf2_mod.Bank = null };
+
+    /// 把已解析的音色库挂到某乐器上（**接管一份引用**；之前的内容先卸）。
+    /// 选中的 program 不存在 → 落到第一个 program（保证能出声）。
+    pub fn sf2Attach(self: *App, idx: usize, bank: *sf2_mod.Bank, key: []const u8) void {
+        if (idx >= self.instruments.items.len) return;
+        const inst = &self.instruments.items[idx];
+        self.sf2Detach(idx);
+        inst.sf2_bank_ptr = bank;
+        inst.setSf2BankKey(key);
+        inst.sf2_loading = false;
+        inst.load_failed = false;
+        inst.fail_wait = 0;
+        inst.sf2_fail_count = 0;
+        if (bank.findProgram(inst.sf2_bank, inst.sf2_program) == null and bank.programs.len > 0) {
+            inst.sf2_bank = bank.programs[0].bank;
+            inst.sf2_program = bank.programs[0].preset;
+        }
+        // 打击乐 bank（128）→ 键列自动切“鼓组”（用户约定：选中时自动）
+        inst.key_mode = if (inst.sf2_bank >= 128) .drum else .piano;
+        inst.sf2_scroll_sel = true; // 列表滚到选中行
+        self.bumpSf2Gen();
+        self.sf2RebuildTable(idx);
+    }
+
+    /// 卸下音色库（释放引用 + 退役播放表）。乐器本身保留（路径也保留——重试/重定位用）。
+    pub fn sf2Detach(self: *App, idx: usize) void {
+        if (idx >= self.instruments.items.len) return;
+        const inst = &self.instruments.items[idx];
+        const bank = inst.sf2_bank_ptr;
+        if (inst.sf2_table) |t| {
+            inst.sf2_table = null;
+            self.sf2RetireTable(t, bank); // 表拷 Bank 引用（宽限期内不能释放采样）
+        }
+        if (bank) |b| {
+            inst.sf2_bank_ptr = null;
+            self.sf2_cache.unref(b);
+            self.bumpSf2Gen(); // 列表没了 → 搜索/排序索引作废
+        }
+        inst.setSf2BankKey("");
+        // 后台还在加载这本库时卸下（换库/换音色/删乐器）→ **结果作废**：
+        // 只当缓存（无人要就丢掉），不许挂到已经换了路径的乐器上（否则静默装了错库）
+        if (self.sf2_job) |job| {
+            if (job.inst_uid == inst.uid) job.inst_uid = 0;
+        }
+        inst.sf2_loading = false;
+    }
+
+    /// 加载失败：标红 + 节流重试（同 VST3 的 `fail_wait` 语义）
+    pub fn sf2Fail(self: *App, idx: usize) void {
+        if (idx >= self.instruments.items.len) return;
+        const inst = &self.instruments.items[idx];
+        inst.load_failed = true;
+        inst.sf2_loading = false;
+        // 指数退避（1s → 2s → 4s …，封顶 ~8s）：反复失败的文件不能每 2 秒重读一遍
+        // （一本 440MB 的字体重读一次就是 440MB 的 IO + 临时内存）
+        const tries: u5 = @intCast(@min(inst.sf2_fail_count, 3));
+        inst.fail_wait = @intCast(@as(u32, 120) << tries);
+        inst.sf2_fail_count +|= 1;
+    }
+
+    /// 按当前 (bank, program) 重建播放表（换 program / 换库 / 首次挂载）。
+    /// 旧表**退役**而非立即释放（音频线程可能正握着它在渲染一个块）。
+    pub fn sf2RebuildTable(self: *App, idx: usize) void {
+        if (idx >= self.instruments.items.len) return;
+        const inst = &self.instruments.items[idx];
+        const bank = inst.sf2_bank_ptr orelse return;
+        const pi = bank.findProgram(inst.sf2_bank, inst.sf2_program) orelse {
+            if (inst.sf2_table) |t| {
+                inst.sf2_table = null;
+                self.sf2RetireTable(t, bank);
+            }
+            return;
+        };
+        const nt = sf2_mod.buildTable(self.allocator, bank, pi) catch return;
+        if (inst.sf2_table) |old| self.sf2RetireTable(old, bank);
+        inst.sf2_table = nt;
+    }
+
+    /// 退役一份播放表（30 帧宽限；期间**拖住 Bank 引用**，防采样区被提前释放）
+    fn sf2RetireTable(self: *App, t: *sf2_mod.Table, bank: ?*sf2_mod.Bank) void {
+        if (bank) |b| self.sf2_cache.refPtr(b);
+        self.sf2_retired.append(self.allocator, .{ .table = t, .frames = 30, .bank = bank }) catch {
+            // OOM：宁可泄漏也不立刻释放（UAF 比泄漏严重）；引用也就不必还了
+        };
+    }
+
+    /// 每帧：回收已退役的播放表（音频线程宽限期 30 帧；到时才还 Bank 引用）
+    pub fn pollSf2Retired(self: *App) void {
+        var i: usize = 0;
+        while (i < self.sf2_retired.items.len) {
+            if (self.sf2_retired.items[i].frames == 0) {
+                const r = self.sf2_retired.swapRemove(i);
+                r.table.deinit();
+                self.allocator.destroy(r.table);
+                if (r.bank) |b| self.sf2_cache.unref(b); // 宽限期已过：Bank 可以放了
+                continue;
+            }
+            self.sf2_retired.items[i].frames -= 1;
+            i += 1;
+        }
+    }
+
+    /// 换 program（同一音色库内）：重建表 + 历史提交。返回是否变化。
+    pub fn sf2SetProgram(self: *App, idx: usize, bank: u16, program: u16) bool {
+        if (idx >= self.instruments.items.len) return false;
+        const inst = &self.instruments.items[idx];
+        if (inst.kind != .sf2) return false;
+        if (inst.sf2_bank == bank and inst.sf2_program == program) return false;
+        const bp = inst.sf2_bank_ptr orelse return false;
+        if (bp.findProgram(bank, program) == null) return false;
+        inst.sf2_bank = bank;
+        inst.sf2_program = program;
+        inst.key_mode = if (bank >= 128) .drum else .piano; // 打击乐 bank 自动切键列
+        inst.sf2_scroll_sel = true; // 列表滚到新选中行（换 preset / 撤销都可能跳出可视区）
+        self.sf2RebuildTable(idx);
+        self.commitHistory("切换 SF2 音色");
+        return true;
+    }
+
+    /// 某乐器眼下想加载什么（帧末由 main 做 IO）：
+    /// 返回第一个“有路径、未挂载、**不在后台加载中**、不在重试冷却”的乐器下标。
+    pub fn sf2NextWantingLoad(self: *const App) ?usize {
+        for (self.instruments.items, 0..) |inst, i| {
+            if (inst.kind != .sf2) continue;
+            if (inst.sf2_bank_ptr != null) continue;
+            if (inst.sf2_loading) continue;
+            if (inst.sf2Path().len == 0) continue;
+            if (inst.fail_wait > 0) continue;
+            return i;
+        }
+        return null;
+    }
+
+    // ── SF2 后台加载（读盘 + 解析在 worker 线程；见 `sf2_loader.zig`）──
+
+    /// 投一个后台加载任务（已是忙 / 分配失败 → false）。
+    /// 成功后 `pollSf2Load` 会把它挂到乐器上；期间 `inst.sf2_loading = true`。
+    pub fn sf2StartLoad(self: *App, idx: usize, io: std.Io, path: []const u8, key: []const u8) bool {
+        if (idx >= self.instruments.items.len) return false;
+        if (self.sf2_job != null) return false;
+        const job = self.allocator.create(sf2_loader.Job) catch return false;
+        const path_copy = self.allocator.dupe(u8, path) catch {
+            self.allocator.destroy(job);
+            return false;
+        };
+        const key_copy = self.allocator.dupe(u8, key) catch {
+            self.allocator.free(path_copy);
+            self.allocator.destroy(job);
+            return false;
+        };
+        job.* = .{
+            .allocator = self.allocator,
+            .io = io,
+            .path = path_copy,
+            .key = key_copy,
+            .inst_uid = self.instruments.items[idx].uid,
+        };
+        const th = job.spawn() orelse {
+            // 线程资源不可用：同步跑一次（绝不丢任务；此处只是罕见兜底）
+            job.run();
+            _ = self.finishSf2Load(job);
+            return true;
+        };
+        self.sf2_job = job;
+        self.sf2_job_thread = th;
+        self.instruments.items[idx].sf2_loading = true;
+        self.setToast("正在加载音色库…");
+        return true;
+    }
+
+    /// 每帧：后台任务完成 → 收尾（入缓存 + 挂载 + 提示）。
+    pub fn pollSf2Load(self: *App) void {
+        const job = self.sf2_job orelse return;
+        if (job.state.load(.acquire) != .done) return;
+        if (self.sf2_job_thread) |th| {
+            th.join();
+            self.sf2_job_thread = null;
+        }
+        self.sf2_job = null;
+        _ = self.finishSf2Load(job);
+    }
+
+    /// 收尾（含同步兜底路径）：把结果挂上乐器或按失败处理；总是释放 job。
+    fn finishSf2Load(self: *App, job: *sf2_loader.Job) bool {
+        defer {
+            job.deinit();
+            self.allocator.destroy(job);
+        }
+        // 目标乐器可能已被删除/换库/已挂上别的库 → 结果只当缓存（无人要就丢掉）
+        const idx = self.instrumentIndexByUid(job.inst_uid);
+        const want: ?usize = if (idx) |ii| blk: {
+            const inst = &self.instruments.items[ii];
+            if (inst.kind != .sf2 or inst.sf2_bank_ptr != null) break :blk null;
+            break :blk ii;
+        } else null;
+        if (idx) |ii| self.instruments.items[ii].sf2_loading = false;
+        switch (job.fail) {
+            .none => {
+                const raw = job.bank orelse return false;
+                // 缓存用的分配器必须是**同一个**（`Cache.allocator` 默认是 page_allocator，
+                // 而 Bank 的盒子是本 App 分配器建的 → 混用会在 `destroy` 时对齐 panic）
+                self.sf2_cache.allocator = self.allocator;
+                const bank = self.sf2_cache.keep(job.key, raw) catch {
+                    raw.deinit();
+                    self.allocator.destroy(raw);
+                    if (want) |ii| self.sf2Fail(ii);
+                    self.setToast("加载 SF2 失败：内存不足");
+                    return false;
+                };
+                if (want) |ii| {
+                    self.sf2Attach(ii, bank, job.key);
+                    self.setToastWith("已加载 SF2：{d} 个音色", .{bank.programs.len});
+                } else {
+                    self.sf2_cache.unref(bank); // 没人要：只留着世界干净
+                }
+                return true;
+            },
+            .cancelled => return false,
+            .read => {
+                if (want) |ii| self.sf2Fail(ii);
+                self.setToastWith("加载 SF2 失败：读取文件（{s}）", .{job.errName()});
+                return false;
+            },
+            .parse => {
+                if (want) |ii| self.sf2Fail(ii);
+                self.setToastWith("加载 SF2 失败：{s}", .{job.errName()});
+                return false;
+            },
+            .oom => {
+                if (want) |ii| self.sf2Fail(ii);
+                self.setToast("加载 SF2 失败：内存不足");
+                return false;
+            },
+        }
+    }
+
+    /// 退出/重置：等后台任务收尾并释放（不挂载）。
+    /// 注：读盘不可中断——`cancel` 只保证“读完后不再解析”，join 可能等一次读盘的时间。
+    pub fn sf2CancelLoad(self: *App) void {
+        const job = self.sf2_job orelse return;
+        job.cancel.store(true, .release);
+        if (self.sf2_job_thread) |th| {
+            th.join();
+            self.sf2_job_thread = null;
+        }
+        self.sf2_job = null;
+        if (job.state.load(.acquire) == .done) {
+            if (job.bank) |b| {
+                b.deinit();
+                self.allocator.destroy(b);
+            }
+        }
+        job.deinit();
+        self.allocator.destroy(job);
+    }
+
+    /// 每帧：重试冷却递减（失败后 ~2 秒再试，同 VST3）
+    pub fn tickSf2Retry(self: *App) void {
+        for (self.instruments.items) |*inst| {
+            if (inst.fail_wait > 0) inst.fail_wait -= 1;
+        }
     }
 
     /// VST3 乐器加载完成后：占位名（"VST3 乐器"/"VST3 乐器 #N"）→ 插件真名。
@@ -4717,6 +5120,7 @@ pub const App = struct {
         const inst = self.instruments.items[idx];
         var inst_rm = inst; // 可变副本（清 pending 后本体即将移除）
         if (inst.plugin) |pl| self.retirePlugin(pl); // VST3 乐器实例延迟销毁（音频线程安全）
+        if (inst.kind == .sf2) self.sf2Detach(idx); // SF2：音色库引用 + 播放表退役
         inst_rm.clearPendingState(self.allocator);
         self.allocator.free(inst.name); // 名字只被 UI 线程使用，可立即释放
         self.allocator.free(inst.preset_name);
@@ -4915,6 +5319,9 @@ pub const App = struct {
 
     /// 释放全部乐器（名字 + 合成器参数，含退役的）+ 保存相关字段——进程退出时调用
     pub fn deinitAll(self: *App) void {
+        // 后台 SF2 加载先收尾（join 线程 + 释放 Job/未挂载的 Bank）——
+        // 必须在 `sf2_cache.deinit` 与乐器释放之前
+        self.sf2CancelLoad();
         self.sched_log_pending.deinit(self.allocator); // 诊断缓冲（--sched-log 用）
         self.note_index.deinit(self.allocator); // 音符桶索引（hover 命中用）
         for (self.rack_preview.items) |*rp| rp.deinit(self.allocator);
@@ -5007,6 +5414,21 @@ pub const App = struct {
         self.deinitTracks();
         self.deinitPatStats();
         self.deinitInstruments();
+        // SF2：**必须在 deinitInstruments 之后**——乐器的 Bank 引用在它里面归还，
+        // 缓存若先 deinit，`unref` 会遍历已释放的 items（实测：关窗 segfault）
+        for (self.sf2_retired.items) |*r| {
+            r.table.deinit();
+            self.allocator.destroy(r.table);
+            if (r.bank) |b| self.sf2_cache.unref(b);
+        }
+        self.sf2_retired.deinit(self.allocator);
+        self.sf2_browser.deinit(self.allocator);
+        self.sf2_cache.deinit();
+        // 音色库元数据缓存 + 增量扫描状态（预设面板左栏的音色库行依赖它）
+        if (self.sf2_scan) |*s| s.deinit(self.allocator);
+        self.sf2_scan = null;
+        if (self.sf2_lib) |*c| c.deinit();
+        self.sf2_lib = null;
         self.preset_lib.deinit(self.allocator);
         if (self.instr_state_dirty.len > 0) self.allocator.free(self.instr_state_dirty);
         self.instr_state_dirty = &.{};
@@ -5143,6 +5565,69 @@ pub const App = struct {
         self.plugin_cache = null;
     }
 
+    /// 释放音色库数据（退出时调；`main` 的 defer）
+    pub fn deinitSf2Lib(self: *App) void {
+        if (self.sf2_scan) |*s| s.deinit(self.allocator);
+        self.sf2_scan = null;
+        if (self.sf2_lib) |*c| c.deinit();
+        self.sf2_lib = null;
+    }
+
+    // ── 音色库查询（预设面板 / 管理器用）──
+
+    /// 按路径查一本已扫描的音色库
+    pub fn sf2LibFind(self: *const App, path: []const u8) ?*const soundfont_db.Font {
+        const lib = if (self.sf2_lib) |*c| c else return null;
+        return lib.find(path);
+    }
+
+    /// 已扫描的库列表（排序后由绑定方遍历；空 = 未扫描）
+    pub fn sf2LibFonts(self: *const App) []const soundfont_db.Font {
+        const lib = if (self.sf2_lib) |*c| c else return &.{};
+        return lib.fonts;
+    }
+
+    /// 乐器对应的**音色库分类 id**（`sf2:<路径>` → `preset_anchor_buf`；
+    /// 本未扫描/路径为空 → 通用行 `sf2`）
+    pub fn sf2CategoryForInstrument(self: *App, inst: *const model.Instrument) []const u8 {
+        const p = inst.sf2Path();
+        if (p.len == 0 or self.sf2LibFind(p) == null) return preset_mod.plugin_sf2;
+        const s = std.fmt.bufPrint(&self.preset_anchor_long, "{s}{s}", .{ preset_mod.sf2_cat_prefix, p }) catch return preset_mod.plugin_sf2;
+        return s;
+    }
+
+    /// 把已扫描的音色库**追加成左栏分类**（每本一行；挂在常规预设扫描之后）。
+    /// 库行没有预设文件（`presets` 空）——右栏直接列该库的音色（`view_presets`）。
+    pub fn appendSf2LibraryCategories(self: *App) void {
+        const fonts = self.sf2LibFonts();
+        for (fonts) |*f| {
+            if (!f.ok or f.programs.len == 0) continue;
+            var nb: [mem_max_cat_id]u8 = undefined;
+            const id = std.fmt.bufPrint(&nb, "{s}{s}", .{ preset_mod.sf2_cat_prefix, f.path }) catch continue;
+            if (self.preset_lib.findCategory(id) != null) continue;
+            const name = self.allocator.dupe(u8, id) catch continue;
+            const path = self.allocator.dupe(u8, f.path) catch {
+                self.allocator.free(name);
+                continue;
+            };
+            const label = self.allocator.dupe(u8, f.name) catch {
+                self.allocator.free(name);
+                self.allocator.free(path);
+                continue;
+            };
+            self.preset_lib.categories.append(self.allocator, .{
+                .name = name,
+                .sf2_font = path,
+                .label = label,
+            }) catch {
+                self.allocator.free(name);
+                self.allocator.free(path);
+                self.allocator.free(label);
+                continue;
+            };
+        }
+    }
+
     /// 打开预设面板（统一入口）：`intent` 决定分类可选性与选中后的动作
     pub fn openPresetBrowser(self: *App, intent: PresetIntent) void {
         // 护栏：库不可用（数据目录未就绪/未建分类）→ 面板无从选择，不开
@@ -5166,6 +5651,7 @@ pub const App = struct {
                 break :blk switch (inst.kind) {
                     .drumkit => preset_mod.plugin_drumkit,
                     .vst3 => self.vst3InstrumentCategory(inst),
+                    .sf2 => preset_mod.plugin_sf2,
                     .synth => preset_mod.plugin_subtractive,
                 };
             },
@@ -5260,6 +5746,11 @@ pub const App = struct {
             else => false,
         };
         if (fxKindFromCategory(id) != null) return is_effect_intent;
+        // SF2 家族（通用行 + 音色库行）只作为乐器（效果意图/鼓组层上下文都不列）
+        if (preset_mod.isSf2Category(id)) {
+            if (is_effect_intent or is_layer_ctx) return false;
+            return true;
+        }
         if (preset_mod.vst3CidFromCategory(id) != null) {
             // 层上下文 = 乐器角色（VST3 乐器可入层；效果器分类由 role 拦下）
             return self.presetCategoryInstalledRole(id, !is_effect_intent);
@@ -5389,6 +5880,17 @@ pub const App = struct {
                 else => false,
             };
         }
+        // SF2（通用行 `sf2` 与库行 `sf2:<path>`）：只能作为乐器本体
+        if (preset_mod.isSf2Category(plugin)) {
+            return switch (intent) {
+                .create_instrument, .change_instrument => true,
+                .replace => |t| switch (t) {
+                    .instrument => true,
+                    .kit_layer_replace => false,
+                },
+                else => false,
+            };
+        }
         // VST3 分类：可选性看“插件可用”（缓存/活实例有 CID + 角色匹配）；特例：
         // 替换目标就是该插件（即使暂未安装）→ 可选——预设存 pending，
         // 插件回归后自动应用（B1 机制），不堵用户。
@@ -5462,6 +5964,7 @@ pub const App = struct {
                     const inst = &self.instruments.items[@intCast(i)];
                     if (inst.kind == .drumkit) return preset_mod.plugin_drumkit;
                     if (inst.kind == .vst3) return self.vst3InstrumentCategory(inst);
+                    if (inst.kind == .sf2) return self.sf2CategoryForInstrument(inst);
                 }
                 return preset_mod.plugin_subtractive;
             },
@@ -5509,6 +6012,13 @@ pub const App = struct {
     /// 分类显示名：内置走静态表；VST3 分类查缓存/活实例取插件名；
     /// 都没 → 提示串（插件未安装/未扫描）
     pub fn presetCategoryLabel(self: *const App, id: []const u8) []const u8 {
+        // 音色库行（`sf2:<路径>`）：展示名 = 库名（`INAM`/文件名）
+        if (preset_mod.sf2FontPath(id) != null) {
+            if (self.preset_lib.findCategory(id)) |ci| {
+                if (self.preset_lib.categories.items[ci].label) |lb| return lb;
+            }
+            return "音色库";
+        }
         const cid = preset_mod.vst3CidFromCategory(id) orelse return preset_mod.pluginDisplayName(id);
         if (self.plugin_cache) |*c| {
             if (c.findByCid(cid)) |e| {
@@ -5780,6 +6290,15 @@ pub const App = struct {
                 inst.key_mode = .drum;
             },
             .vst3 => return false, // 换入 VST3 走预设面板的插件分类（或插件管理加单文件）
+            .sf2 => {
+                // 换入 SF2：路径/音色库保留（用户旧值），面板里没有就显示“未选择”；
+                // 旧内容（鼓组/插件）释放
+                if (inst.kit) |kit| {
+                    self.deinitDrumKit(kit);
+                    inst.kit = null;
+                }
+                inst.kind = .sf2;
+            },
         }
         // 离开 VST3：旧实例退役、路径清空（沿用新类型）；待恢复状态作废
         if (inst.kind != .vst3 and (inst.plugin != null or inst.pluginPath().len > 0)) {
@@ -5792,6 +6311,8 @@ pub const App = struct {
             inst.load_failed = false;
             inst.fail_wait = 0;
         }
+        // 离开 SF2：音色库引用与播放表释放（路径留着，换回来时可直接重用）
+        if (inst.kind != .sf2 and inst.sf2_bank_ptr != null) self.sf2Detach(idx);
         self.dirty = true;
         if (commit) self.commitHistory("更换乐器");
         return true;
@@ -5865,6 +6386,86 @@ pub const App = struct {
     /// 当前预设搜索过滤串（空 = 不过滤）
     pub fn presetSearchQuery(self: *const App) []const u8 {
         return self.preset_browser.filter_buf[0..self.preset_browser.filter_len];
+    }
+
+    // ───────────────────── SF2 音色列表：搜索 / 排序 ─────────────────────
+
+    /// 打开 SF2 音色搜索框（复用同一套文本输入基建：IME/框选/光标）。
+    /// 框内文字每帧实时同步到 `sf2_browser.filter_*`（列表即时过滤）。
+    pub fn beginSf2Search(self: *App, x: i32, y: i32, w: i32) void {
+        const ti = &self.text_input;
+        const sb = &self.sf2_browser;
+        ti.active = true;
+        ti.target = .sf2_search;
+        ti.index = 0;
+        ti.len = sb.filter_len;
+        @memcpy(ti.buf[0..sb.filter_len], sb.filter_buf[0..sb.filter_len]);
+        ti.cursor = ti.len;
+        ti.sel_anchor = null;
+        ti.drag_active = false;
+        ti.x = x;
+        ti.y = y;
+        ti.w = w;
+        ti.view_off = 0;
+        ti.aux_len = 0;
+    }
+
+    /// SF2 音色搜索词（空 = 不过滤）
+    pub fn sf2SearchQuery(self: *const App) []const u8 {
+        return self.sf2_browser.filter_buf[0..self.sf2_browser.filter_len];
+    }
+
+    /// 改排序（面板表头点列）——下次取列表时重建索引
+    pub fn setSf2Sort(self: *App, s: sf2_mod.Sort) void {
+        const sb = &self.sf2_browser;
+        if (sb.sort.key == s.key and sb.sort.desc == s.desc) return;
+        sb.sort = s;
+        sb.cache_valid = false;
+    }
+
+    /// 点**表头列**（文件名管理器习惯）：同一列 → 切升降序；换列 → 该列升序
+    pub fn sf2ClickSortHeader(self: *App, key: sf2_mod.SortKey) void {
+        const sb = &self.sf2_browser;
+        if (sb.sort.key == key) {
+            self.setSf2Sort(.{ .key = key, .desc = !sb.sort.desc });
+        } else {
+            self.setSf2Sort(.{ .key = key, .desc = false });
+        }
+    }
+
+    /// 库内容换代（挂载/卸载/换 program 重建）——让排序/过滤索引失效
+    fn bumpSf2Gen(self: *App) void {
+        self.sf2_gen +%= 1;
+        self.sf2_browser.cache_valid = false;
+    }
+
+    /// **过滤 + 排序后的 program 下标**（面板每帧用）。
+    /// 缓存键 = 库代 + 排序 + 搜索词——三者都不变就复用上帧结果（不每帧白排 366 条）。
+    pub fn sf2OrderIndex(self: *App, bank: *const sf2_mod.Bank) []const u32 {
+        const sb = &self.sf2_browser;
+        const q = self.sf2SearchQuery();
+        const fresh = sb.cache_valid and sb.cache_gen == self.sf2_gen and
+            sb.cache_sort.key == sb.sort.key and sb.cache_sort.desc == sb.sort.desc and
+            sb.cache_len == q.len and std.mem.eql(u8, sb.cache_filter[0..q.len], q);
+        if (!fresh) {
+            // 缓冲增长不频繁（换更小的库也不会缩——容量微不足道）
+            if (sb.idx.items.len < bank.programs.len) {
+                sb.idx.resize(self.allocator, bank.programs.len) catch {
+                    sb.cache_valid = false;
+                    return sb.idx.items[0..0];
+                };
+            }
+            const n = sf2_mod.programOrder(bank, q, sb.sort, sb.idx.items);
+            sb.cache_gen = self.sf2_gen;
+            sb.cache_sort = sb.sort;
+            const qn = @min(q.len, sb.cache_filter.len);
+            @memcpy(sb.cache_filter[0..qn], q[0..qn]);
+            sb.cache_len = qn;
+            sb.cache_valid = true;
+            // 缓存命中段 = idx.items[0..n]（n 记在 cache_len 之外——用 idx 长度字段太重）
+            sb.idx.items.len = n; // 收缩视图（容量保留）
+        }
+        return sb.idx.items;
     }
 
     /// 打开 **VST 自动化窗口的参数搜索框**（复用文本输入基建；文字每帧实时同步到
@@ -5942,6 +6543,17 @@ pub const App = struct {
         return true;
     }
 
+    /// 设置乐器的**显示名**（机架/调音台可见；SF2 建乐器时用 `音色名（库名）`）
+    pub fn setInstrumentName(self: *App, idx: usize, name: []const u8) bool {
+        if (idx >= self.instruments.items.len) return false;
+        const inst = &self.instruments.items[idx];
+        if (std.mem.eql(u8, inst.name, name)) return false;
+        const dup = self.allocator.dupe(u8, name) catch return false;
+        self.allocator.free(inst.name);
+        inst.name = dup;
+        return true;
+    }
+
     /// 乐器的关联预设名（越界 → ""）
     pub fn instrumentPresetName(self: *const App, idx: i32) []const u8 {
         if (idx < 0 or idx >= @as(i32, @intCast(self.instruments.items.len))) return "";
@@ -5977,6 +6589,10 @@ pub const App = struct {
             self.allocator.destroy(inst.synth);
             // 鼓组内容（垫/层）：层参数进退役列表，由下面的统一释放处理
             if (inst.kit) |kit| self.deinitDrumKit(kit);
+            // SF2：播放表退役（它自己拖住 Bank 引用）+ 归还乐器这份引用
+            // （退役表在 deinitAll 里紧跟 deinitInstruments 之后销毁并归还引用）
+            if (inst.sf2_table) |t| self.sf2RetireTable(t, inst.sf2_bank_ptr);
+            if (inst.sf2_bank_ptr) |b| self.sf2_cache.unref(b);
         }
         self.instruments.deinit(self.allocator);
         for (self.retired_synths.items) |sp| self.allocator.destroy(sp);
@@ -6410,6 +7026,10 @@ pub const App = struct {
                     const idx = self.instrumentIndexByUid(target.uid) orelse break :blk "乐器? · 音高";
                     break :blk std.fmt.bufPrint(&tb, "{s} · 音高", .{self.instruments.items[idx].name}) catch "乐器 · 音高";
                 },
+                .inst_bend_range => {
+                    const idx = self.instrumentIndexByUid(target.uid) orelse break :blk "乐器? · 弯音行程";
+                    break :blk std.fmt.bufPrint(&tb, "{s} · 弯音行程", .{self.instruments.items[idx].name}) catch "乐器 · 弯音行程";
+                },
                 .mixer_vol, .mixer_pan => {
                     const suffix: []const u8 = if (target.kind == .mixer_vol) "音量" else "声像";
                     const idx = self.channelIndexByUid(target.uid) orelse
@@ -6524,6 +7144,10 @@ pub const App = struct {
     /// 乐器弯音（半音输入；0 = 不弯）：`idx` = 乐器下标
     pub fn beginEditInstPitch(self: *App, idx: usize, prefill: []const u8, x: i32, y: i32, w: i32) void {
         self.beginEditIndexedNum(.inst_pitch, idx, prefill, x, y, w);
+    }
+    /// 乐器弯音行程（**半音输入**，0..127）：`idx` = 乐器下标
+    pub fn beginEditInstBendRange(self: *App, idx: usize, prefill: []const u8, x: i32, y: i32, w: i32) void {
+        self.beginEditIndexedNum(.inst_bend_range, idx, prefill, x, y, w);
     }
 
     /// 混音台通道音量（0..1 小数）：`ch` = 通道下标（0 = 主通道）
@@ -6818,7 +7442,7 @@ pub const App = struct {
             const ch: usize = switch (b.target.kind) {
                 .master_vol => 0,
                 .mixer_vol, .mixer_pan => self.channelIndexByUid(b.target.uid) orelse continue,
-                .inst_vol, .inst_pan => self.instrumentIndexByUid(b.target.uid) orelse continue,
+                .inst_vol, .inst_pan, .inst_bend_range => self.instrumentIndexByUid(b.target.uid) orelse continue,
                 .tempo => continue, // 节奏在 UI 侧求值（不进音频 lane 快照；它是一全局量）
                 .vst_param => self.instrumentIndexByUid(b.target.uid) orelse continue, // v2：音频线程求值
                 .fx_param => self.channelIndexByUid(b.target.uid) orelse continue, // v3：效果器链
@@ -6832,6 +7456,7 @@ pub const App = struct {
             const is_fx = b.target.kind == .fx_param;
             const is_kit = b.target.kind == .kit_param;
             const is_pitch = b.target.kind == .pitch_bend;
+            const is_brange = b.target.kind == .inst_bend_range;
             const is_plugin = is_vst or is_fx or is_kit;
             // 插件参数类：把**子对象 uid** 换成当前槽位（槽位会被插入/删除/重排改变）
             var slot_now: usize = 0;
@@ -6841,7 +7466,7 @@ pub const App = struct {
                 const loc = self.kitLayerByUid(ch, b.target.slot) orelse continue;
                 slot_now = self.kitLayerSlot(ch, self.instruments.items[ch].kit.?.pads.items[loc.pad].pitch, loc.layer) orelse continue;
             }
-            const is_inst = is_vst or is_kit or is_pitch or b.target.kind == .inst_vol or b.target.kind == .inst_pan;
+            const is_inst = is_vst or is_kit or is_pitch or b.target.kind == .inst_vol or b.target.kind == .inst_pan or b.target.kind == .inst_bend_range;
             const is_pan = b.target.kind == .mixer_pan or b.target.kind == .inst_pan;
             const lc = self.curveById(b.curve_id) orelse continue;
             const n_pts = lc.points.items.len;
@@ -6865,7 +7490,7 @@ pub const App = struct {
             snap.ch = @intCast(@min(ch, 255));
             snap.inst = is_inst;
             snap.slot = @intCast(@min(slot_now, std.math.maxInt(u16)));
-            snap.kind = if (is_pitch) 5 else if (is_kit) 4 else if (is_fx) 3 else if (is_vst) 2 else if (is_pan) 1 else 0;
+            snap.kind = if (is_brange) 6 else if (is_pitch) 5 else if (is_kit) 4 else if (is_fx) 3 else if (is_vst) 2 else if (is_pan) 1 else 0;
             snap.param_id = if (is_plugin) b.target.param_id else 0;
             // **槽位指纹**：音频侧据此判断“这个槽是不是换绑定了” → 重新播种平滑状态。
             // 插件参数的同一容器上可能挂多个参数/多个子对象 → 必须把 param_id 与 slot 混进指纹。
@@ -6963,7 +7588,7 @@ pub const App = struct {
             const alive = switch (t.kind) {
                 .none, .master_vol, .tempo => true,
                 .mixer_vol, .mixer_pan => self.channelIndexByUid(t.uid) != null,
-                .inst_vol, .inst_pan => self.instrumentIndexByUid(t.uid) != null,
+                .inst_vol, .inst_pan, .inst_bend_range => self.instrumentIndexByUid(t.uid) != null,
                 .pitch_bend => self.instrumentIndexByUid(t.uid) != null,
                 .vst_param => blk: {
                     const ii = self.instrumentIndexByUid(t.uid) orelse break :blk false;
@@ -7533,16 +8158,15 @@ pub const App = struct {
         return view_lane.Target.defaultBase(t.kind);
     }
 
-    /// **弯音行程**（半音）——只对**内置合成器**有意义（`SynthParams.bend_range`，0..48）。
-    /// VST 乐器的行程由插件自己的参数决定（VST3 没有行程映射标准），这里返回默认 ±2：
-    /// 仅用于半音**读数**换算。
-    const bend_default: f32 = @floatFromInt(synth.bend_range_default);
+    /// **弯音行程**（半音，0..127）——乐器级（`Instrument.bend_range`，跨引擎同一语义）：
+    /// 内置合成器 / SF2 用它算实际弯音量（`audio.bendMul`），VST3 只用于半音读数换算
+    /// （插件真实行程由插件自己决定）。
+    const bend_default: f32 = model.bend_range_default;
 
     pub fn bendRangeOf(self: *const App, inst_idx: usize) f32 {
         if (inst_idx >= self.instruments.items.len) return bend_default;
         const inst = &self.instruments.items[inst_idx];
-        if (inst.kind != .synth) return bend_default;
-        return @floatFromInt(inst.synth.bend_range.load(.monotonic));
+        return std.math.clamp(inst.bend_range, 0.0, model.bend_range_max);
     }
 
     /// 目标 → 弯音行程（乐器目标用乐器设定；取不到 → 默认 ±2）
@@ -8098,10 +8722,16 @@ pub const App = struct {
         const old = pl.cacheGet(idx);
         const id: u32 = if (idx < pl.params.len) pl.params[idx].id else 0;
         pl.setParamHost(idx, norm);
+        // **回读插件自己的有效值**：量化/步进参数（Vital 之类）会把我们写的值四舍五入，
+        // 它回报的 `performEdit` 带着**它的值**——回声抑制如果按我们写的 `norm` 记账，
+        // 两者差了 1e-4 就匹配不上 → 每帧被当成“用户改了参数”（捶手势/重捕状态）→
+        // 自动化参数表拖动时**历史刷屏**（实测）。
+        const eff = pl.paramNorm(idx);
+        const written = if (@abs(eff - norm) <= 0.05) eff else norm;
         // 用户在我们自己的参数列表里拧了旋钮 → 同样算“刚动过”（自动化让路 + “最近改动”）
         if (self.targetForSlotParam(ref, id) != null) {
             self.noteVstParamTouched(ref, id);
-            self.noteVstAutoWritten(ref, id, norm); // 手动写入也抑制回声
+            self.noteVstAutoWritten(ref, id, written); // 手动写入也抑制回声
         }
         self.markSlotStateDirty(ref);
         self.markPluginEdited();
@@ -8220,8 +8850,13 @@ pub const App = struct {
 
     /// 新互动的 begin：若当前手势已经在编辑**别的参数**（或别的槽）→ 先钉住（切开历史）。
     /// 同参数 begin 续接（有的插件每次变动前都发 begin）。
+    ///
+    /// ⚠ **空手势不切**：没有任何增量记录的手势（例：插件把自己的回声回报成 perform，
+    /// 而每条都被回声抑制丢掉时）本来就没东西可切；这里再切一刀会让下一帧的
+    /// `touchGesture` 重新 `commitHistory` → **每帧一条历史**（实测：拖参数表时刷屏）。
     fn splitGestureOnBegin(self: *App, ref: PluginSlotRef, id: u32) void {
         const g = if (self.gesture) |*g| g else return;
+        if (g.param_edits.items.len == 0 and g.structural_refs.items.len == 0) return; // 空手势：无可切
         for (g.param_edits.items) |rec| {
             if (sameSlotRef(rec.ref, ref) and rec.param_id == id) return;
         }
@@ -9013,6 +9648,9 @@ pub const App = struct {
         for (st.instruments, self.instruments.items, 0..) |a, b, ii| {
             if (a.volume != b.volume or a.pan != b.pan or a.muted != b.muted or
                 a.mixer != b.mixer or a.midi_channel != b.midi_channel) return false;
+            // 音高 / 弯音行程（乐器级，跨引擎）：不比就会被判“无变化”，静默丢历史条目
+            if (@abs(a.pitch - b.pitch) > 1e-6) return false;
+            if (@abs(a.bend_range - b.bend_range) > 1e-6) return false;
             if (!std.mem.eql(u8, a.name, b.name)) return false;
             if (!std.mem.eql(u8, a.preset_name, b.preset_name)) return false; // 关联预设名（否则加载同名同参预设会被判“无变化”）
             // 乐器类型/鼓组内容也要比较（否则鼓组编辑被判“无变化”）
@@ -9053,6 +9691,13 @@ pub const App = struct {
             if (!std.mem.eql(u8, a.plugin_path, b.pluginPath())) return false;
             if (b.kind == .vst3 and ii < self.instr_state_dirty.len and self.instr_state_dirty[ii]) {
                 if (!self.instrumentStateMatchesLive(&b, a.plugin_state, a.plugin_state_ctrl)) return false;
+            }
+            // SF2 乐器：库路径 / bank / program——
+            // 不比的话“切 program”会被判“无变化”，静默丢历史条目
+            if (b.kind == .sf2) {
+                var pbuf: [512]u8 = undefined;
+                if (!std.mem.eql(u8, a.sf2_path, self.audioPathForSave(b.sf2Path(), &pbuf))) return false;
+                if (a.sf2_bank != b.sf2_bank or a.sf2_program != b.sf2_program) return false;
             }
         }
         // BPM 是 f32（支持小数）→ **容差比较**：否则 BPM 自动化每帧微调都会被当成“有变化”，
@@ -10123,13 +10768,20 @@ pub const App = struct {
             self.preset_browser.open or
             // VST 参数行内 `自动化` 菜单 / 播放列表曲线行菜单：不遮就变成“点菜单 = 同时点到下面的内容”
             self.vst_auto.menu_open or self.curve_menu.open or
+            // ⚠ **乐器参数行（音量/声像/音高/弯音行程）的右键菜单**：
+            // 不遮就变成“点「恢复默认值」= 同时把下面那行按下去进入拖动” →
+            // 下一帧起行拖动又把值写回去 → 表现为“**恢复默认值经常不生效，连点几次才行**”（实测）。
+            self.vst_auto.midi_menu != null or
             // 自动化链接窗口的**行内右键菜单**（参数行本身是拖动条，同推子）
             self.auto_win.ctx_row != null or
             // 链接窗口的「链接到曲线…」下拉（不遮就会“点下拉 = 同时点到下面的按钮”：
             // 实测事故——“恢复默认值”点到了下方「+ 新曲线并链接」，每点一次新增一条曲线）
             self.auto_win.pick_open or
             self.mixer_win.ctx_effect != null or self.mixer_win.ctx_channel != null or
-            self.mixer_win.ctx_pan != null or self.mixer_win.ctx_vol != null;
+            self.mixer_win.ctx_pan != null or self.mixer_win.ctx_vol != null or
+            // SF2 面板：四个旋钮的右键菜单 / 音色库下拉——**菜单会画出窗口矩形之外**，
+            // 而层矩形只盖窗口本身 → 不遮就穿透到下面的钢音卷帘（“点菜单 = 放了个音符”，实测）。
+            self.sf2_knob_ctx != 0 or self.sf2_lib_menu;
     }
 
     /// 设置状态栏提示（覆盖旧的；默认显示约 3 秒）
@@ -11391,8 +12043,18 @@ pub const App = struct {
 
     /// 用户在插件 GUI 里动了一个参数：推进“最近改动”列表（最新在前、去重）。
     /// 注：**自动化让路**不在这里做——那是音频侧的 `auto_skip_blocks`（见 `noteUserTakeover`）。
+    /// ⚠ **正在拖动参数表的行时不重排序**：否则“拖动中的行”每帧都在换位置，
+    /// 行序号一旦变化，`active_id` 就会落到**另一个参数**的行上 → 推 A 改了 B（实测 bug）。
     pub fn noteVstParamTouched(self: *App, ref: PluginSlotRef, param_id: u32) void {
         const key = slotRefKey(ref);
+        // 已存在则只“刷新位置”而不重排——拖动期间保持顺序稳定
+        if (self.auto_drag_target != null) {
+            var k2: usize = 0;
+            while (k2 < self.vst_recent_n) : (k2 += 1) {
+                if (self.vst_recent[k2].slot_key == key and self.vst_recent[k2].param_id == param_id) return;
+            }
+            // 新参数（拖动期间首次出现）→ 仍然插到最前（此时还没有“拖动中的行”依赖它的序号）
+        }
         // 最近列表：删同项 → 整体后移一格 → 插到最前
         var n = self.vst_recent_n;
         var k: usize = 0;
@@ -12271,6 +12933,18 @@ pub const App = struct {
                     }
                 }
             },
+            .inst_bend_range => {
+                // 弯音行程：**半音输入**（0..127）；行程 0 = 不弯
+                if (ti.index < self.instruments.items.len) {
+                    const x = std.fmt.parseFloat(f32, val) catch return;
+                    const v = std.math.clamp(x, 0.0, model.bend_range_max);
+                    const inst = &self.instruments.items[ti.index];
+                    if (@abs(v - inst.bend_range) > 0.0005) {
+                        inst.bend_range = v;
+                        self.commitHistory("设置弯音行程");
+                    }
+                }
+            },
             .automation_curve_name => {
                 if (ti.index < self.auto_curves.items.len and val.len > 0) {
                     var nb: [32]u8 = undefined;
@@ -12421,6 +13095,9 @@ pub const App = struct {
             },
             .vst_param_search => {
                 // VST 参数搜索：文字已实时同步到宿主状态（`vst_auto.t[宿主]`，见 `beginVstParamSearch`）
+            },
+            .sf2_search => {
+                // SF2 音色搜索：文字已实时同步到 `sf2_browser.filter_*`（见 `beginSf2Search`）
             },
             .vst_param_value => {
                 // VST 参数输入值…（**百分比**：50 = 参数区间的 50%；
@@ -16660,6 +17337,34 @@ test "app: 预设文件重命名/删除——文本输入排队 + 删除确认�
     try std.testing.expect(app.pending_preset == null);
 }
 
+test "app: 最近改动列表——拖动中不重排（否则行 id 会指向另一个参数）" {
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    defer app.deinitAll();
+    const ref: PluginSlotRef = .{ .kind = .instrument, .a = 0 };
+    // 先塞三个
+    app.noteVstParamTouched(ref, 11);
+    app.noteVstParamTouched(ref, 22);
+    app.noteVstParamTouched(ref, 33);
+    try std.testing.expectEqual(@as(usize, 3), app.vst_recent_n);
+    try std.testing.expectEqual(@as(u32, 33), app.vst_recent[0].param_id);
+    // 没在拖动 → 动 11 会把它提到最前（原有语义）
+    app.noteVstParamTouched(ref, 11);
+    try std.testing.expectEqual(@as(u32, 11), app.vst_recent[0].param_id);
+    // **拖动中**（`auto_drag_target != null`）→ 顺序保持不变
+    app.beginAutoDrag(.{ .kind = .inst_vol, .uid = 1 });
+    const before0 = app.vst_recent[0].param_id;
+    const before1 = app.vst_recent[1].param_id;
+    const before2 = app.vst_recent[2].param_id;
+    app.noteVstParamTouched(ref, 22); // 已有项：不许上浮
+    try std.testing.expectEqual(before0, app.vst_recent[0].param_id);
+    try std.testing.expectEqual(before1, app.vst_recent[1].param_id);
+    try std.testing.expectEqual(before2, app.vst_recent[2].param_id);
+    app.clearAutoDrag();
+    // 松手后恢复“最新在前”
+    app.noteVstParamTouched(ref, 22);
+    try std.testing.expectEqual(@as(u32, 22), app.vst_recent[0].param_id);
+}
 test "app: 键盘微调选中音符——半音/八度/网格/小节 + 整组钳制（复用拖动版语义）" {
     var app = App{ .allocator = std.testing.allocator };
     defer app.clips.deinit(app.allocator);
@@ -17052,6 +17757,159 @@ test "app: 插件槽——添加 / 存档往返（plugin_path）/ 无实例删�
     app.removeEffect(0, 0);
     try std.testing.expectEqual(@as(usize, 0), app.retired_plugins.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.mixer_channels_state.items[0].effects.items.len);
+}
+
+test "app: SF2——乐器路径进历史/撤销/退出都不泄漏（每次 commitHistory 不再泄一份）" {
+    // 回归：`exportInstrument` dupe 了 `sf2_path`，而 `freeSavedInstrument` 没释放 →
+    // 每 commitHistory 泄 84 字节（实测 SafeAllocator 报 4 条）。
+    // 用 testing allocator：只要 deinitAll 后还有未释放的，这个 test 就会失败。
+    var app = App{ .allocator = std.testing.allocator, .sf2_cache = .{ .allocator = std.testing.allocator } };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    const idx = app.addInstrumentSf2();
+    try std.testing.expectEqual(@as(i32, 0), idx);
+    app.resetHistory("初始");
+
+    app.instruments.items[0].setSf2Path("samples/piano.sf2");
+    app.instruments.items[0].sf2_bank = 1;
+    app.instruments.items[0].sf2_program = 7;
+    app.commitHistory("选音色库");
+
+    app.instruments.items[0].pitch = 0.62; // 乐器级音高（原“微调”）也进历史
+    app.commitHistory("音高");
+
+    _ = app.undo(); // 回放冻结快照（旧路径也要被释放）
+    _ = app.redo();
+    try std.testing.expectEqualStrings("samples/piano.sf2", app.instruments.items[0].sf2Path());
+    // 历史快照里**确实**带了库路径（否则这个 test 捕不到泄漏）
+    try std.testing.expect(app.history.items[app.history_current].instruments[0].sf2_path.len > 0);
+    try std.testing.expectEqualStrings("samples/piano.sf2", app.history.items[app.history_current].instruments[0].sf2_path);
+
+    // 换库路径 → 旧路径再次进入历史
+    app.instruments.items[0].setSf2Path("samples/strings.sf2");
+    app.commitHistory("换库");
+    try std.testing.expectEqualStrings("samples/strings.sf2", app.instruments.items[0].sf2Path());
+}
+
+test "app: SF2——attach/换 program/删乐器 的引用计数与退役表释放（无泄漏）" {
+    // 用 testing allocator：Bank（arena）/ Table（zones 副本）/ 退役表 任何一个漏掉都会报
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a, .sf2_cache = .{ .allocator = a } };
+    defer app.clips.deinit(a);
+    defer app.notes.deinit(a);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    try std.testing.expectEqual(@as(i32, 0), app.addInstrumentSf2());
+    app.resetHistory("初始");
+
+    // 造一个最小 bank（2 个 program，共享 1 个 zone）
+    const zones = [_]sf2_mod.Zone{.{ .start = 0, .end = 3, .sample_rate = 48000 }};
+    const programs = [_]sf2_mod.Program{
+        .{ .name = "p0", .bank = 0, .preset = 0, .zones = @constCast(&zones) },
+        .{ .name = "p1", .bank = 0, .preset = 1, .zones = @constCast(&zones) },
+    };
+    const samples = [_]i16{ 100, -100, 100, -100 };
+    const mkBank = struct {
+        fn f(al: std.mem.Allocator, pr: []const sf2_mod.Program, sm: []const i16) !*sf2_mod.Bank {
+            const b = try al.create(sf2_mod.Bank);
+            b.* = .{ .arena = std.heap.ArenaAllocator.init(al), .programs = pr, .samples = sm };
+            return b;
+        }
+    }.f;
+    const bank = try app.sf2_cache.keep("k.A", try mkBank(a, &programs, &samples));
+    app.sf2Attach(0, bank, "k.A");
+    try std.testing.expect(app.instruments.items[0].sf2_table != null);
+    try std.testing.expect(app.instruments.items[0].sf2_bank_ptr == bank);
+
+    // 换 program：旧表退役 → 宽限期过后全释放
+    app.instruments.items[0].sf2_program = 1;
+    app.sf2RebuildTable(0);
+    try std.testing.expectEqual(@as(usize, 1), app.sf2_retired.items.len);
+    for (0..32) |_| app.pollSf2Retired();
+    try std.testing.expectEqual(@as(usize, 0), app.sf2_retired.items.len);
+
+    // 同一个 bank 被两个乐器共享 → 只解析一份；删一个不释放，删完 + 退役表还完才释放
+    try std.testing.expectEqual(@as(i32, 1), app.addInstrumentSf2());
+    // `sf2Attach` 的约定：调用方先把引用拿好（loadSf2Bank 的缓存命中路径就是这么做的）
+    try std.testing.expectEqual(bank, app.sf2_cache.ref("k.A").?);
+    app.sf2Attach(1, bank, "k.A");
+    try std.testing.expectEqual(@as(u32, 2), app.sf2_cache.items.items[0].refs);
+    app.removeInstrument(1);
+    try std.testing.expectEqual(@as(usize, 1), app.sf2_cache.items.items.len); // 乐器 0 还持有 → 留着
+    app.removeInstrument(0);
+    // 此时还有“退役播放表”拖着的引用（音频线程宽限期）——不能立即释放
+    try std.testing.expectEqual(@as(usize, 1), app.sf2_cache.items.items.len);
+    for (0..32) |_| app.pollSf2Retired();
+    try std.testing.expectEqual(@as(usize, 0), app.sf2_cache.items.items.len); // 宽限期过 → 释放
+}
+
+test "app: SF2——列表搜索/排序索引（默认 bank 升序；点表头切升降序；搜索即时生效）" {
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a, .sf2_cache = .{ .allocator = a } };
+    defer app.clips.deinit(a);
+    defer app.notes.deinit(a);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    _ = app.addInstrumentSf2();
+
+    // 文件里的顺序故意乱：{b1,p0,aaa} {b0,p3,mmm} {b0,p0,zzz}
+    const programs = [_]sf2_mod.Program{
+        .{ .name = "aaa", .bank = 1, .preset = 0 },
+        .{ .name = "mmm", .bank = 0, .preset = 3 },
+        .{ .name = "zzz", .bank = 0, .preset = 0 },
+    };
+    const b = try a.create(sf2_mod.Bank);
+    b.* = .{ .arena = std.heap.ArenaAllocator.init(a), .programs = &programs };
+    const bank = try app.sf2_cache.keep("k.L", b);
+    app.sf2Attach(0, bank, "k.L");
+
+    const names = struct {
+        fn f(app_: *App, bank_: *const sf2_mod.Bank, out: [][]const u8) usize {
+            const o = app_.sf2OrderIndex(bank_);
+            for (o, 0..) |pi, i| out[i] = bank_.programs[pi].name;
+            return o.len;
+        }
+    }.f;
+    var got: [4][]const u8 = undefined;
+
+    // 默认：bank 升序（bank0 的 0/3 接着 bank1 的 0）
+    try std.testing.expectEqual(@as(usize, 3), names(&app, bank, &got));
+    try std.testing.expectEqualStrings("zzz", got[0]);
+    try std.testing.expectEqualStrings("mmm", got[1]);
+    try std.testing.expectEqualStrings("aaa", got[2]);
+
+    // 点 Name 表头 → 换列 = 升序
+    app.sf2ClickSortHeader(.name);
+    _ = names(&app, bank, &got);
+    try std.testing.expectEqualStrings("aaa", got[0]);
+    try std.testing.expectEqualStrings("zzz", got[2]);
+    // 再点 Name → 降序
+    app.sf2ClickSortHeader(.name);
+    try std.testing.expect(app.sf2_browser.sort.desc);
+    _ = names(&app, bank, &got);
+    try std.testing.expectEqualStrings("zzz", got[0]);
+    try std.testing.expectEqualStrings("aaa", got[2]);
+    // 点 Bank 表头 → 回 bank 升序（新列默认升序）
+    app.sf2ClickSortHeader(.bank);
+    try std.testing.expect(!app.sf2_browser.sort.desc);
+    try std.testing.expectEqual(sf2_mod.SortKey.bank, app.sf2_browser.sort.key);
+
+    // 搜索词（直接写过滤串，等价于输入框每帧同步）——缓存必须失效
+    @memcpy(app.sf2_browser.filter_buf[0..2], "mm");
+    app.sf2_browser.filter_len = 2;
+    try std.testing.expectEqual(@as(usize, 1), names(&app, bank, &got));
+    try std.testing.expectEqualStrings("mmm", got[0]);
+    // 数字搜索：bank:program
+    @memcpy(app.sf2_browser.filter_buf[0..3], "1:0");
+    app.sf2_browser.filter_len = 3;
+    try std.testing.expectEqual(@as(usize, 1), names(&app, bank, &got));
+    try std.testing.expectEqualStrings("aaa", got[0]);
 }
 
 test "插件实例：deinitAll 同步卸载链上实例与退役项（无泄漏）" {
@@ -20270,4 +21128,104 @@ test "app: 撤销“换成 VST3”后旧实例必须退役——参数表不得�
     try std.testing.expectEqual(@as(usize, 0), app.instruments.items[0].pluginPath().len);
     try std.testing.expect(app.slotPlugin(iref) == null);
     try std.testing.expect(app.instruments.items[0].pending_state == null);
+}
+
+test "app: 空手势不被 begin 切开——否则插件回声会让历史每帧一条" {
+    // 实测 bug：拖自动化参数表里的推子时历史刷屏。
+    // 链条：插件把我们的写入回报成 `performEdit` → 回声抑制没匹配上（量化插件报的值不同）
+    // → 当成用户编辑 → `touchGesture`（已有手势 → 续接，无条目）→ 紧接着的 `beginEdit`
+    // 又 `splitGestureOnBegin` 把这个**空手势**钉掉 → 下一帧 `touchGesture` 重新
+    // `commitHistory` → 一帧一条。
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    _ = app.commitHistory("基线");
+    try std.testing.expect(app.history.items.len > 0);
+
+    const ref: PluginSlotRef = .{ .kind = .instrument, .a = 0 };
+    // 空手势（没有任何增量/结构记录）→ begin 不得切开
+    app.gesture = .{ .label = "x", .last_change_frame = 0, .index = app.history_current };
+    app.splitGestureOnBegin(ref, 42);
+    try std.testing.expect(app.gesture != null);
+
+    // 有增量记录的手势 → begin（换参数）必须切开（换旋钮 = 换历史）
+    app.gesture.?.param_edits.append(a, .{ .ref = ref, .param_id = 7, .old = 0, .new = 1 }) catch {};
+    app.splitGestureOnBegin(ref, 42);
+    try std.testing.expect(app.gesture == null);
+}
+
+test "app: 所有弹层都必须进 menuIsOpen（否则点菜单 = 同帧点到下面的控件）" {
+    // 回归：乐器参数行右键菜单（`vst_auto.midi_menu`）曾漏登记 → 点「恢复默认值」
+    // 同时把下面那行按下去进入拖动 → 下一帧起行拖动把值写回去 →
+    // 用户看到“恢复默认值经常不生效，连点几次才行”。
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    defer app.deinitAll();
+    try std.testing.expect(!app.menuIsOpen());
+
+    app.vst_auto.midi_menu = .{ .kind = .inst_bend_range, .uid = 7, .x = 10, .y = 10 };
+    try std.testing.expect(app.menuIsOpen());
+    app.vst_auto.midi_menu = null;
+
+    // SF2 的两个弹层（旋钮右键菜单 / 音色库下拉）
+    app.sf2_knob_ctx = 3;
+    try std.testing.expect(app.menuIsOpen());
+    app.sf2_knob_ctx = 0;
+    app.sf2_lib_menu = true;
+    try std.testing.expect(app.menuIsOpen());
+    app.sf2_lib_menu = false;
+
+    // 参数行内的 `自动化` 菜单
+    app.vst_auto.menu_open = true;
+    try std.testing.expect(app.menuIsOpen());
+    app.vst_auto.menu_open = false;
+    try std.testing.expect(!app.menuIsOpen());
+}
+
+test "app: SF2 后台加载端到端——不阻塞、挂上后 program 可用、widget 状态复位" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 写一本最小的合法字体
+    const fixture = try @import("sf2.zig").testFixture(a);
+    defer a.free(fixture);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiny.sf2", .data = fixture });
+    const path = try tmp.dir.realPathFileAlloc(io, "tiny.sf2", a);
+    defer a.free(path);
+
+    var app = App{ .allocator = a, .sf2_cache = .{ .allocator = a } };
+    defer app.deinitAll();
+    app.attachIo(io);
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const ii: usize = @intCast(app.addInstrumentSf2());
+    app.ensureInstrumentUids();
+    app.instruments.items[ii].setSf2Path(path);
+
+    // 想加载 → 投后台
+    try std.testing.expectEqual(@as(?usize, ii), app.sf2NextWantingLoad());
+    var kb: [640]u8 = undefined;
+    const key = try std.fmt.bufPrint(&kb, "{s}|1|2", .{path});
+    try std.testing.expect(app.sf2StartLoad(ii, io, path, key));
+    try std.testing.expect(app.instruments.items[ii].sf2_loading);
+    // 加载中：不再被选中重复投递、也不接受第二个任务
+    try std.testing.expectEqual(@as(?usize, null), app.sf2NextWantingLoad());
+    try std.testing.expect(!app.sf2StartLoad(ii, io, path, key));
+
+    // 轮询到完成（文件很小，几十毫秒级；给足上限防跑挂）
+    var tries: usize = 0;
+    while (app.sf2_job != null and tries < 20_000) : (tries += 1) {
+        app.pollSf2Load();
+        if (app.sf2_job != null) std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+    }
+    try std.testing.expect(app.sf2_job == null); // 已收尾
+    const inst = &app.instruments.items[ii];
+    try std.testing.expect(!inst.sf2_loading);
+    try std.testing.expect(inst.sf2_bank_ptr != null); // 已挂上
+    try std.testing.expect(inst.sf2_table != null); // 播放表已建
+    try std.testing.expect(inst.sf2_bank_key_len > 0);
+    try std.testing.expect(!inst.load_failed);
 }

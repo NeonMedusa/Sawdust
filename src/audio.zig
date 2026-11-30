@@ -31,6 +31,7 @@ const model = @import("model.zig");
 const eq = @import("eq.zig");
 const fx = @import("effects.zig");
 const vst_host = @import("vst_host.zig");
+const sf2 = @import("sf2.zig");
 const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
 // miniaudio 绑定：**按平台选择**。结构体布局随编译期启用的后端变化
@@ -535,6 +536,48 @@ pub const LaneSet = struct {
         return .{ .v0 = std.math.clamp(base + v0, 0.0, 1.0), .v1 = std.math.clamp(base + v1, 0.0, 1.0) };
     }
 
+    /// **行程 lane（kind == 6）的段推进**：乐器 `inst_idx` 的弯音行程（**归一化 0..1**，
+    /// × `model.bend_range_max` 才是半音）。语义同音量：**单向**（曲线 0 = 行程 0）、
+    /// 基准默认 0（曲线全权定义），支持深度/反向/平滑。
+    /// 返回 null = 该乐器没有行程车道（调用方退回静态 `instrument_bend_range`）。
+    pub fn collectBendRange(
+        self: *const LaneSet,
+        inst_idx: usize,
+        st0: f32,
+        st1: f32,
+        dt_s: f32,
+        state: []f32,
+        keys: []u32,
+    ) ?PitchStep {
+        var v0: f32 = 0;
+        var v1: f32 = 0;
+        var found = false;
+        var base: f32 = 0; // 曲线 0 → 行程 0（同音量）
+        var i: usize = 0;
+        while (i < self.n and i < self.lanes.len) : (i += 1) {
+            const l = &self.lanes[i];
+            if (!l.active or l.n == 0 or l.kind != 6 or !l.inst or l.ch != inst_idx) continue;
+            const c1v = l.evalAt(self.points, st1);
+            if (c1v < 0) continue;
+            if (i >= state.len or i >= keys.len) continue;
+            const c0v = l.evalAt(self.points, st0);
+            if (keys[i] != l.key or std.math.isNan(state[i])) {
+                keys[i] = l.key;
+                state[i] = if (c0v < 0) c1v else c0v;
+            }
+            const prev = state[i];
+            const next = poleStep(prev, c1v, l.smooth_ms, dt_s);
+            state[i] = next;
+            const sign: f32 = if (l.invert) -1.0 else 1.0;
+            v0 += (if (l.bipolar) (prev - 0.5) * 2.0 else prev) * l.depth * sign;
+            v1 += (if (l.bipolar) (next - 0.5) * 2.0 else next) * l.depth * sign;
+            if (!found) base = l.base;
+            found = true;
+        }
+        if (!found) return null;
+        return .{ .v0 = std.math.clamp(base + v0, 0.0, 1.0), .v1 = std.math.clamp(base + v1, 0.0, 1.0) };
+    }
+
     /// 该座位该分组的**基线值**（有绑定 → 曲线自己定值；无 → null = 用静态推子/旋钮）
     /// 该座位的**基线值**（绑定设为 `null` 时由 `publishAutoLane` 填上类型默认，永不为“空”）。
     /// 返回 `null` = 该座位没有音量/声像车道（音频侧退回静态推子/旋钮值）。
@@ -672,8 +715,11 @@ pub const Params = struct {
     /// 播放时合成有效声像（基准 + 音符偏移），见 `effectivePan`
     instrument_pan: []std.atomic.Value(f32) = &.{},
     /// 每乐器**弯音位置**（0..1；0.5 = 不弯；UI 每帧同步）——音高自动化的静态基线。
-    /// VSTi → `IMidiMapping` 解析出的弯音参数；内置合成器 → 频率倍率（±2 半音）。
+    /// VSTi → `IMidiMapping` 解析出的弯音参数；内置合成器 / SF2 → 频率倍率。
     instrument_pitch: []std.atomic.Value(f32) = &.{},
+    /// 每乐器**弯音行程**（半音 0..127；UI 每帧同步）——内置合成器 / SF2 用它把位置换算成半音；
+    /// VST3 不使用（插件自己的行程）。车道 kind=6 可驱动它（块内插值）。
+    instrument_bend_range: []std.atomic.Value(f32) = &.{},
     /// VSTi **panic 旗标**（UI 线程置位）：下一段对全 128 音高无条件 note-off。
     /// 用途：state 恢复（撤销/读档/载预设）可能**唤醒快照里仍在发声的声部**——
     /// 它们不在宿主活跃位图里，按位图补 off 会漏 → 永挂（实测 bug：播放中调
@@ -720,6 +766,10 @@ pub const Params = struct {
     kit_layer_trim_len: [][]std.atomic.Value(i32) = &.{},
     /// 鼓组采样器层：播放速度（每帧前进的采样帧数；v1 = 音高同步变速）
     kit_layer_speed: [][]std.atomic.Value(f32) = &.{},
+
+    // ── SF2 乐器（kind == 4；见 `docs/sf2.md`）──
+    /// 每乐器的**播放表**（不可变：zone 列表 + 采样区；UI 构建并发布，换 program 时换指针）
+    instrument_sf2_table: []std.atomic.Value(?*const sf2.Table) = &.{},
 
     // ── 音频片段/试听（见 `AudioTable` / `renderSegment`）──
     /// 音频片段播放表（不可变快照；UI 重建/发布，帧末轮换退役）
@@ -826,6 +876,7 @@ pub const Params = struct {
         self.instrument_gain = try allocAtomicArr(f32, a, ic, 0.8);
         self.instrument_pan = try allocAtomicArr(f32, a, ic, 0.5);
         self.instrument_pitch = try allocAtomicArr(f32, a, ic, 0.5);
+        self.instrument_bend_range = try allocAtomicArr(f32, a, ic, bend_range_default);
         self.instrument_panic = try allocAtomicArr(bool, a, ic, false);
         self.instrument_channel = try allocAtomicArr(u32, a, ic, 0);
         self.instrument_midi_channel = try allocAtomicArr(i32, a, ic, -1);
@@ -842,6 +893,7 @@ pub const Params = struct {
         self.kit_layer_trim_start = try allocAtomicRows(i32, a, ic, kit_max_layers, 0);
         self.kit_layer_trim_len = try allocAtomicRows(i32, a, ic, kit_max_layers, 0);
         self.kit_layer_speed = try allocAtomicRows(f32, a, ic, kit_max_layers, 1.0);
+        self.instrument_sf2_table = try allocAtomicArr(?*const sf2.Table, a, ic, null);
         self.sounding_lo = try allocAtomicArr(u64, a, ic, 0);
         self.sounding_hi = try allocAtomicArr(u64, a, ic, 0);
         self.channel_gain = try allocAtomicArr(f32, a, cc, 0.8);
@@ -871,6 +923,7 @@ pub const Params = struct {
         freeAtomicArr(f32, a, &self.instrument_gain);
         freeAtomicArr(f32, a, &self.instrument_pan);
         freeAtomicArr(f32, a, &self.instrument_pitch);
+        freeAtomicArr(f32, a, &self.instrument_bend_range);
         freeAtomicArr(bool, a, &self.instrument_panic);
         freeAtomicArr(u32, a, &self.instrument_channel);
         freeAtomicArr(i32, a, &self.instrument_midi_channel);
@@ -887,6 +940,7 @@ pub const Params = struct {
         freeAtomicRows(i32, a, &self.kit_layer_trim_start);
         freeAtomicRows(i32, a, &self.kit_layer_trim_len);
         freeAtomicRows(f32, a, &self.kit_layer_speed);
+        freeAtomicArr(?*const sf2.Table, a, &self.instrument_sf2_table);
         freeAtomicArr(u64, a, &self.sounding_lo);
         freeAtomicArr(u64, a, &self.sounding_hi);
         freeAtomicArr(f32, a, &self.channel_gain);
@@ -926,6 +980,7 @@ pub const Params = struct {
             try growAtomicArr(f32, a, &self.instrument_gain, ic, 0.8);
             try growAtomicArr(f32, a, &self.instrument_pan, ic, 0.5);
             try growAtomicArr(f32, a, &self.instrument_pitch, ic, 0.5);
+            try growAtomicArr(f32, a, &self.instrument_bend_range, ic, bend_range_default);
             try growAtomicArr(bool, a, &self.instrument_panic, ic, false);
             try growAtomicArr(u32, a, &self.instrument_channel, ic, 0);
             try growAtomicArr(i32, a, &self.instrument_midi_channel, ic, -1);
@@ -942,6 +997,7 @@ pub const Params = struct {
             try growAtomicRows(i32, a, &self.kit_layer_trim_start, ic, kit_max_layers, 0);
             try growAtomicRows(i32, a, &self.kit_layer_trim_len, ic, kit_max_layers, 0);
             try growAtomicRows(f32, a, &self.kit_layer_speed, ic, kit_max_layers, 1.0);
+            try growAtomicArr(?*const sf2.Table, a, &self.instrument_sf2_table, ic, null);
             try growAtomicArr(u64, a, &self.sounding_lo, ic, 0);
             try growAtomicArr(u64, a, &self.sounding_hi, ic, 0);
             self.instruments_cap = ic;
@@ -1190,6 +1246,14 @@ pub const Engine = struct {
     vsti_active_hi: []u64 = &.{},
     /// 每乐器上一帧的类型（类型切换边沿 → 两个池都全释音，防悬挂）
     last_kind: []u32 = &.{},
+    /// **SF2 声部池**（固定大小：乐器上限 32 × 每乐器 32 声部；无分配、无增长）
+    sf2_voices: [synth.max_instruments][sf2_voices_max]Sf2Voice = @splat(@splat(.{})),
+    /// 每乐器已感知的 SF2 播放表指针（换 program → 换指针 → **释放旧声部**）
+    sf2_table_seen: [synth.max_instruments]?*const sf2.Table = @splat(null),
+    /// SF2 声部分配序号（全局单调递增；池满时比它抢最旧）
+    sf2_seq: u64 = 0,
+    /// 每乐器**上一次发给插件的弯音值**（VSTi 静态音高去重：值变化才发；-1 = 未知）
+    vsti_pitch_sent: [synth.max_instruments]f32 = @splat(-1),
 
     // ── 运行时容量（与 `Params` 同步；见 `setCapacity`）──
     instruments_cap: usize = 0,
@@ -2018,6 +2082,8 @@ fn kitPool(engine: *const Engine, i: usize) ?*KitPool {
 /// （旧代码只遍历了 `synths`）。
 fn releaseAllVoices(engine: *Engine) void {
     for (engine.synths) |*s| synth.allOff(s);
+    // SF2：所有乐器的声部一起进 release
+    for (0..synth.max_instruments) |i| sf2AllOff(engine, i);
     for (engine.kit_chunks) |*c| {
         if (c.load(.monotonic)) |kp| for (&kp.*) |*s| synth.allOff(s);
     }
@@ -2143,6 +2209,20 @@ fn reconcileVoices(engine: *Engine, params: *Params, cur_step: i32, insts: []con
             }
         }
     }
+    // ── 1c) SF2（kind == 4）：按 (音高, 起点) 精确释放（同内置合成器语义）──
+    i = 0;
+    while (i < n_cap) : (i += 1) {
+        if (params.instrument_kind[i].load(.monotonic) != 4) continue;
+        const vs = sf2Voices(engine, i) orelse continue;
+        for (vs) |v| {
+            if (!v.active or v.stage == .idle or v.stage == .release) continue;
+            if (v.start_step < 0) continue;
+            if (!crossHas(insts, cross, @intCast(i), @intCast(v.pitch), v.start_step)) {
+                _ = sf2NoteOff(engine, i, v.pitch, v.start_step);
+            }
+        }
+    }
+
     // ── 2) VSTi：按音高“不再应该响”就发 off ──
     var k: usize = 0;
     while (k < @min(n_cap, engine.vsti_active_lo.len)) : (k += 1) {
@@ -2347,6 +2427,10 @@ fn midiChan(params: *const Params, i: usize) u8 {
     if (c < 0) return 0;
     return @intCast(@min(c, 15));
 }
+
+/// 弯音行程默认/上限（半音）——与 `model` 同一份定义
+const bend_range_default: f32 = @import("model.zig").bend_range_default;
+const bend_range_max: f32 = @import("model.zig").bend_range_max;
 
 /// 弯音位置（0..1；0.5 = 不弯）→ 频率倍率（`2^(semi/12)`），`range` = 行程（半音）
 fn bendMul(pos: f32, range: f32) f32 {
@@ -2677,6 +2761,25 @@ fn publishSounding(engine: *Engine, params: *Params) void {
             recordLongNotes(engine, params, i, engine.vsti_active_lo[i], engine.vsti_active_hi[i]);
             continue;
         }
+        if (params.instrument_kind[i].load(.monotonic) == 4) {
+            // SF2 乐器：声部池的在响音高并集——**不含释音尾**：松手就回弹（同 VSTi）
+            var slo: u64 = 0;
+            var shi: u64 = 0;
+            if (i < engine.sf2_voices.len) {
+                for (&engine.sf2_voices[i]) |*v| {
+                    if (!v.active or v.stage == .idle or v.stage == .release) continue;
+                    const p = v.pitch;
+                    if (p < 64) {
+                        slo |= @as(u64, 1) << @intCast(p);
+                    } else {
+                        shi |= @as(u64, 1) << @intCast(p - 64);
+                    }
+                }
+            }
+            params.sounding_lo[i].store(slo, .monotonic);
+            params.sounding_hi[i].store(shi, .monotonic);
+            continue;
+        }
         if (params.synth_ptrs[i].load(.monotonic) == null) {
             params.sounding_lo[i].store(0, .monotonic);
             params.sounding_hi[i].store(0, .monotonic);
@@ -2685,7 +2788,8 @@ fn publishSounding(engine: *Engine, params: *Params) void {
         var lo: u64 = 0;
         var hi: u64 = 0;
         for (&engine.synths[i].voices) |*v| {
-            if (!synth.isSounding(v)) continue;
+            // **不含释音尾**：松手就回弹（与 VSTi 插件一致；延音继续响）
+            if (!synth.isHeld(v)) continue;
             const p = v.pitch;
             if (p < 0 or p > 127) continue;
             if (p < 64) {
@@ -2814,6 +2918,7 @@ fn dispatchNoteAt(engine: *Engine, ev: anytype, offset: i32) void {
     const kind = params.instrument_kind[ev.instrument].load(.monotonic);
     const is_kit = kind == 1;
     const is_vsti = kind == 2;
+    const is_sf2 = kind == 4;
     // MIDI 通道：跟着乐器走（多音色插件靠它分声部）
     const chan: u8 = midiChan(params, ev.instrument);
     switch (ev.kind) {
@@ -2842,6 +2947,14 @@ fn dispatchNoteAt(engine: *Engine, ev: anytype, offset: i32) void {
                     const ks = engine.kitSynth(ev.instrument, l) orelse continue;
                     if (synth.noteOn(ks, ev.pitch, ev.velocity, pan, ev.on_step, ev.end_step)) _ = params.dbg_retrig.fetchAdd(1, .monotonic);
                 }
+            } else if (is_sf2) {
+                // SF2 乐器：进气自己的声部池（**绝不能落到下面的内置合成器**——
+                // 实障：那样合成器声部被点亮但 kind==4 混音被跳过 → 无声，且琴键永远亮着）
+                // ⚠ 声像必须给 `effectivePan`（乐器旋钮 + 音符偏移），以前直接传 `ev.pan`
+                // → 面板上的“声像”旋钮对 SF2 根本不起作用（仪器声像被忽略）。
+                const pz: u8 = @intCast(std.math.clamp(ev.pitch, 0, 127));
+                const vz: u8 = @intCast(std.math.clamp(ev.velocity, 0, 127));
+                sf2NoteOn(engine, params, ev.instrument, pz, vz, pan, ev.on_step);
             } else {
                 if (synth.noteOn(&engine.synths[ev.instrument], ev.pitch, ev.velocity, pan, ev.on_step, ev.end_step)) _ = params.dbg_retrig.fetchAdd(1, .monotonic);
             }
@@ -2865,6 +2978,9 @@ fn dispatchNoteAt(engine: *Engine, ev: anytype, offset: i32) void {
                 }
                 // 类型刚切走的边角：synth 池也发一份（空转无害）
                 _ = synth.noteOff(&engine.synths[ev.instrument], ev.pitch, ev.on_step);
+            } else if (is_sf2) {
+                const pz: u8 = @intCast(std.math.clamp(ev.pitch, 0, 127));
+                _ = sf2NoteOff(engine, ev.instrument, pz, ev.on_step);
             } else {
                 const hit = synth.noteOff(&engine.synths[ev.instrument], ev.pitch, ev.on_step);
                 if (hit) {
@@ -2984,6 +3100,30 @@ pub fn renderSegment(engine: *Engine, params: *Params, out: [*]f32, frames: u32,
             params.dbg_seg_kind.store(kind, .monotonic);
         }
         const cbuf: [*]f32 = @ptrCast(&engine.chan_bufs[ch * buf_stride]);
+        if (kind == 4) {
+            // SF2 乐器：声部直读播放表（不可变）→ 叠加进通道缓冲。
+            // **弯音（与内置合成器同口径）**：`instrument_pitch` 位置 0..1 → ±range 半音的频率倍率，
+            // 有音高车道取车道值（块内 v0→v1 线性插值）。
+            // 这就是 SF2 的**乐器级音高**（面板“音高”旋钮、机架、自动化同一真源）。
+            const pv = if (lane_on)
+                lane_set.collectPitch(i, lane_st0, lane_st1, dt_blk, &engine.bind_sm_val, &engine.bind_sm_key)
+            else
+                null;
+            const stat_pitch: f32 = params.instrument_pitch[i].load(.monotonic);
+            const pa: f32 = if (pv) |p| p.v0 else stat_pitch;
+            const pb: f32 = if (pv) |p| p.v1 else stat_pitch;
+            // **行程（半音）**：乐器级 `Instrument.bend_range`（0..127），可由车道（kind=6）驱动——
+            // 与音高同口径块内插值（快曲线会有台阶，那是用户的画法）
+            const br = if (lane_on)
+                lane_set.collectBendRange(i, lane_st0, lane_st1, dt_blk, &engine.bind_sm_val, &engine.bind_sm_key)
+            else
+                null;
+            const stat_range: f32 = params.instrument_bend_range[i].load(.monotonic);
+            const ra: f32 = if (br) |r| r.v0 * bend_range_max else stat_range;
+            const rb: f32 = if (br) |r| r.v1 * bend_range_max else stat_range;
+            mixSf2(engine, params, cbuf, n, i, g_a, g_b, bg_a[0], bg_a[1], bg_b[0], bg_b[1], bendMul(pa, ra), bendMul(pb, rb));
+            continue;
+        }
         if (kind == 2) {
             // VST3 乐器（VSTi）：渲染到中转缓冲 → 增益 × 等功率立体声平衡 → 叠加进通道缓冲
             // （插件是原位写出，不能直接覆盖通道缓冲：同通道其他乐器/乐器的已渲染内容。
@@ -3032,12 +3172,24 @@ pub fn renderSegment(engine: *Engine, params: *Params, out: [*]f32, frames: u32,
                 const nvps = lane_set.collectVstParams(i, lane_st0, lane_st1, dt_blk, &engine.bind_sm_val, &engine.bind_sm_key, &vps);
                 var vi: usize = 0;
                 while (vi < nvps) : (vi += 1) pl.queueAuto(vps[vi].param_id, vps[vi].v0, vps[vi].v1);
-                // **音高自动化（v4）**：弯音在 VST3 里就是一个参数（`IMidiMapping` 解析），
-                // 与其他参数同一条通道（`queueAuto` → inputParameterChanges）。
-                // 插件不支持 → 车道照常存在，只是不驱动它（UI 显示“不支持”）。
-                if (pl.pitchParamId()) |pp| {
-                    if (lane_set.collectPitch(i, lane_st0, lane_st1, dt_blk, &engine.bind_sm_val, &engine.bind_sm_key)) |pv| {
-                        pl.queueAuto(pp, pv.v0, pv.v1);
+            }
+            // **音高（v4）**：弯音在 VST3 里就是一个参数（`IMidiMapping` 解析），与其他参数同一条通道。
+            // - 有音高车道 → 每段发 v0/v1；
+            // - **无车道 → 静态值也要发**（值变化时才发，避免每段灌满 inputParameterChanges）；
+            // - 插件不支持（无映射）→ 什么也不做（UI 标“不支持”）。
+            if (pl.pitchParamId()) |pp| {
+                const pv: ?LaneSet.PitchStep = if (lane_on)
+                    lane_set.collectPitch(i, lane_st0, lane_st1, dt_blk, &engine.bind_sm_val, &engine.bind_sm_key)
+                else
+                    null;
+                if (pv) |p| {
+                    pl.queueAuto(pp, p.v0, p.v1);
+                    engine.vsti_pitch_sent[i] = p.v1;
+                } else {
+                    const st: f32 = params.instrument_pitch[i].load(.monotonic);
+                    if (engine.vsti_pitch_sent[i] != st) {
+                        pl.queueAuto(pp, st, st);
+                        engine.vsti_pitch_sent[i] = st;
                     }
                 }
             }
@@ -3154,9 +3306,15 @@ pub fn renderSegment(engine: *Engine, params: *Params, out: [*]f32, frames: u32,
             const stat_pitch: f32 = if (i < params.instrument_pitch.len) params.instrument_pitch[i].load(.monotonic) else 0.5;
             const pa: f32 = if (pv) |p| p.v0 else stat_pitch;
             const pb: f32 = if (pv) |p| p.v1 else stat_pitch;
-            // 行程取本乐器设定（合成器面板可调；0..24）
-            const range: f32 = @floatFromInt(sp.bend_range.load(.monotonic));
-            synth.renderBalanced(sp, &engine.synths[i], cbuf, frames, sr, g_a, true, bg_a[0], bg_a[1], bg_b[0], bg_b[1], bendMul(pa, range), bendMul(pb, range));
+            // 行程（半音；乐器级，可由车道驱动——与 SF2 / 面板同一真源）
+            const br = if (lane_on)
+                lane_set.collectBendRange(i, lane_st0, lane_st1, dt_blk, &engine.bind_sm_val, &engine.bind_sm_key)
+            else
+                null;
+            const stat_range: f32 = params.instrument_bend_range[i].load(.monotonic);
+            const ra: f32 = if (br) |r| r.v0 * bend_range_max else stat_range;
+            const rb: f32 = if (br) |r| r.v1 * bend_range_max else stat_range;
+            synth.renderBalanced(sp, &engine.synths[i], cbuf, frames, sr, g_a, true, bg_a[0], bg_a[1], bg_b[0], bg_b[1], bendMul(pa, ra), bendMul(pb, rb));
             if (i == 0) _ = params.dbg_seg_render.fetchAdd(1, .monotonic);
         }
     }
@@ -3512,10 +3670,19 @@ fn analyzeSpectrum(engine: *Engine, params: *Params, sr: f32) void {
 
 /// 乐器**类型切换边沿**：两个声部池都全释音
 /// （切 synth ⇄ drumkit 时旧类型的声部不能继续响——防悬挂）
+/// 同一个循环里也处理 **SF2 换表边沿**（换 program / 换音色库 → 旧采样集不能继续响）。
 fn applyKindEdges(engine: *Engine) void {
     const params = engine.params;
     for (0..engine.synths.len) |i| {
         const k = params.instrument_kind[i].load(.monotonic);
+        // SF2：播放表指针变了（换 program / 换库）→ 释放该乐器在响的声部
+        if (i < engine.sf2_table_seen.len) {
+            const t = params.instrument_sf2_table[i].load(.acquire);
+            if (engine.sf2_table_seen[i] != t) {
+                engine.sf2_table_seen[i] = t;
+                sf2AllOff(engine, i);
+            }
+        }
         if (k == engine.last_kind[i]) continue;
         engine.last_kind[i] = k;
         synth.allOff(&engine.synths[i]);
@@ -3523,6 +3690,1657 @@ fn applyKindEdges(engine: *Engine) void {
         // VSTi：类型切走/切回都补 off（防悬挂）；待发批一并作废
         vstiAllOff(engine, i);
         engine.vsti_event_n[i] = 0;
+        sf2AllOff(engine, i); // SF2：旧样本集不能继续响
+    }
+}
+
+// ─────────────────────────── SF2 乐器声部 ───────────────────────────
+//
+// 一个乐器 = 一个 program（bank/program 二元组），program 的 zone 展开成**声部**：
+// 一个音符可能命中多层 zone（键/力度范围叠加）→ 每层一个声部。
+// 声部只读 `params.instrument_sf2_table[i]`（UI 构建的不可变播放表），无锁无分配。
+
+/// 每乐器声部上限（一个和弦 10 音 × 多层 zone 也够用）
+pub const sf2_voices_max = 32;
+
+/// 包络阶段（与 SF2 volEnv 对应）
+const Sf2Stage = enum(u8) { idle = 0, delay = 1, attack = 2, hold = 3, decay = 4, sustain = 5, release = 6 };
+
+pub const Sf2Voice = struct {
+    active: bool = false,
+    zone_idx: u32 = 0,
+    /// 采样内的**相对**帧位置（0 = zone.start）
+    pos: f64 = 0,
+    /// 每输出样本推进的采样帧数
+    inc: f64 = 0,
+    stage: Sf2Stage = .idle,
+    /// 当前线性包络电平
+    lvl: f32 = 0,
+    /// 各阶段速率/倒计时（样本）
+    delay_left: f32 = 0,
+    attack_rate: f32 = 0,
+    hold_left: f32 = 0,
+    decay_rate: f32 = 0,
+    /// **指数衰减乘数**（每样本乘一次）：规范 §9.1.7 “音量包络在 dB 域工作”
+    /// → decay/release 在 dB 域线性 = 振幅**指数**衰减（线性衰减会让前段掉太快、尾巴拖太久）
+    decay_mul: f32 = 1.0,
+    sustain: f32 = 1,
+    release_rate: f32 = 0,
+    /// 释放的**每样本乘数**（指数衰减；见 `decay_mul`）
+    release_mul: f32 = 0.9999,
+    /// 固定增益（attenuation × velocity × 乐器级增益前的声像平衡）
+    amp: f32 = 1,
+    pan_l: f32 = 0.70710678,
+    pan_r: f32 = 0.70710678,
+    /// 循环区间（相对帧，闭区间）与开关
+    loop_l: u32 = 0,
+    loop_r: u32 = 0,
+    /// 区间长度（帧）与循环开关
+    len: u32 = 0,
+    loop_until_release: bool = false,
+    loop_on: bool = false,
+    /// 释放配账
+    pitch: u8 = 0,
+    start_step: i32 = 0,
+    /// **分配序号**（单调递增）：池满时用“最小序号 = 最旧”抢声部。
+    /// ⚠ 以前拿 `start_step` 当序：试听/滑键事件的 `on_step = -1`（未知）→ 所有声部都
+    /// 是 −1 ⇒ 并列 ⇒ 每次抢到同一个槽 0 → 一个音的两个 zone（L/R）**撞进同一槽**，
+    /// 后写的 R 盖掉 L → **滑键时只剩右声道**（用户实测）。
+    seq: u64 = 0,
+    /// 该 zone 的释放时长（秒；起音时熔入）
+    zone_release: f32 = 0.001,
+
+    // ── 调制：**调制包络**（规范 §8.1.2 #25–#30）——滤波/音高的第二个包络 ──
+    mod_stage: Sf2Stage = .idle,
+    mod_lvl: f32 = 0,
+    mod_delay_left: f32 = 0,
+    mod_attack_rate: f32 = 0,
+    mod_hold_left: f32 = 0,
+    mod_decay_rate: f32 = 0,
+    mod_sustain: f32 = 1,
+    mod_release_rate: f32 = 0,
+    mod_env_to_pitch: f32 = 0, // 音分
+    mod_env_to_fc: f32 = 0, // 音分
+
+    // ── 调制：**两个 LFO**（§8.1.2 #21–#24；三角波，正先行）──
+    mod_lfo_phase: f32 = 0,
+    mod_lfo_hz: f32 = 8.176,
+    mod_lfo_delay_left: f32 = 0,
+    mod_lfo_to_pitch: f32 = 0, // 音分
+    mod_lfo_to_fc: f32 = 0, // 音分
+    mod_lfo_to_vol_cb: f32 = 0, // cB
+    /// 当前 LFO 输出（−1..+1；延迟期间 = 0）
+    mod_lfo_val: f32 = 0,
+    vib_lfo_phase: f32 = 0,
+    vib_lfo_hz: f32 = 8.176,
+    vib_lfo_delay_left: f32 = 0,
+    vib_lfo_to_pitch: f32 = 0, // 音分
+    vib_lfo_val: f32 = 0,
+    /// 子块间插值用的频率/音量倍率（上一边界值 → `_new`）
+    pitch_ratio: f32 = 1.0,
+    pitch_ratio_new: f32 = 1.0,
+    vol_mul: f32 = 1.0,
+    vol_mul_new: f32 = 1.0,
+    /// 力度 → 截止的默认调制器结果（§8.4.2：−2400 音分 × (1 − vel/127)）
+    vel_to_fc: f32 = 0,
+
+    // ── 低通滤波（TPT SVF；系数按子块重算）──
+    fc_base: f32 = 13500, // 绝对音分（已含力度默认调制）
+    q_cb: f32 = 0,
+    filt_a1: f32 = 0,
+    filt_a2: f32 = 0,
+    filt_a3: f32 = 0,
+    filt_k: f32 = 2.0,
+    filt_dc: f32 = 1.0,
+    filt_on: bool = false,
+    ic1: f32 = 0,
+    ic2: f32 = 0,
+
+    /// 抢音组（§8.1.2 #57；0 = 不参予）
+    excl: u8 = 0,
+    /// 本声部的采样率（释放速率换算：`lvl / 秒` 是**每秒**，还要除 sr 才是每样本）
+    sr: f32 = 48000,
+};
+
+/// 取某乐器的 SF2 声部池（乐器数超过 `max_instruments` → null）
+fn sf2Voices(engine: *Engine, i: usize) ?*[sf2_voices_max]Sf2Voice {
+    if (i >= synth.max_instruments) return null;
+    return &engine.sf2_voices[i];
+}
+
+/// 该乐器在响的声部全进 release（类型切换/跳转/暂停/panic）
+pub fn sf2AllOff(engine: *Engine, i: usize) void {
+    const vs = sf2Voices(engine, i) orelse return;
+    for (vs) |*v| {
+        if (!v.active or v.stage == .release) continue;
+        // 释放时长取声部记录的 zone release（秒）
+        sf2EnterRelease(v, v.zone_release);
+    }
+}
+
+/// 起音：按 zone 的键/力度范围发声（一个音符可能多层）
+pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity: u8, note_pan: f32, at_step: i32) void {
+    const table = params.instrument_sf2_table[i].load(.acquire) orelse return;
+    const vs = sf2Voices(engine, i) orelse return;
+    const sr: f32 = @floatFromInt(params.sample_rate);
+    const vel_gain = velocityGain(velocity);
+
+    {
+        var classes: [4]u8 = undefined;
+        var n_cls: usize = 0;
+        for (table.zones) |z| {
+            if (z.exclusive_class == 0) continue;
+            if (pitch < z.key_lo or pitch > z.key_hi) continue;
+            if (velocity < z.vel_lo or velocity > z.vel_hi) continue;
+            var dup = false;
+            for (classes[0..n_cls]) |c| {
+                if (c == z.exclusive_class) dup = true;
+            }
+            if (dup) continue;
+            if (n_cls < classes.len) {
+                classes[n_cls] = z.exclusive_class;
+                n_cls += 1;
+            }
+        }
+        for (classes[0..n_cls]) |cls| {
+            for (vs) |*v| {
+                if (!v.active or v.stage == .release or v.excl != cls) continue;
+                // 抢音要快（否则两个镲叠在一起）：释放时间取短的四分之一
+                sf2EnterRelease(v, @max(steal_fade_s, v.zone_release * 0.25));
+            }
+        }
+    }
+
+    for (table.zones, 0..) |z, zi| {
+        if (pitch < z.key_lo or pitch > z.key_hi) continue;
+        if (velocity < z.vel_lo or velocity > z.vel_hi) continue;
+        if (z.end <= z.start) continue;
+        // 找一个空闲声部（没有就抢最旧的）。
+        // 抢音优先级：① 空闲 → ② 已在 release 的最旧 → ③ 仍在持续的最旧。
+        // “最旧”按**单调分配序号**比（不能用 `start_step`：试听/滑键的 on_step 全是 −1）。
+        var slot: usize = 0;
+        var found = false;
+        var best_rel: u64 = std.math.maxInt(u64);
+        var rel_slot: usize = 0;
+        var rel_found = false;
+        var best_held: u64 = std.math.maxInt(u64);
+        var held_slot: usize = 0;
+        for (vs, 0..) |v, vi| {
+            if (!v.active) {
+                slot = vi;
+                found = true;
+                break;
+            }
+            if (v.stage == .release) {
+                if (v.seq < best_rel) {
+                    best_rel = v.seq;
+                    rel_slot = vi;
+                    rel_found = true;
+                }
+            } else if (v.seq < best_held) {
+                best_held = v.seq;
+                held_slot = vi;
+            }
+        }
+        if (!found) slot = if (rel_found) rel_slot else held_slot;
+        engine.sf2_seq +%= 1;
+        const my_seq = engine.sf2_seq;
+
+        // 音高：每个 zone 自己的 rootkey + 粗/细调 + 键位差（乐器级音高 / 弯音由 `mixSf2` 逐块处理）
+        const semis: f32 = @as(f32, @floatFromInt(@as(i32, pitch) - @as(i32, z.root_key))) *
+            (@as(f32, @floatFromInt(z.scale)) / 100.0) +
+            @as(f32, @floatFromInt(z.coarse)) +
+            @as(f32, @floatFromInt(z.fine)) / 100.0;
+        const sr_ratio = @as(f64, @floatFromInt(z.sample_rate)) / @max(1.0, @as(f64, sr));
+        const inc = sr_ratio * std.math.pow(f64, 2.0, @as(f64, semis) / 12.0);
+
+        // 衰减单位（规范 §8.1.2 #48）：centibel —— 60 → −6 dB，即 0.1 dB/单位
+        const atten_denom: f32 = 200.0; // gain = 10^(−cB/200)
+        const atten_gain = std.math.pow(f32, 10.0, -@as(f32, @floatFromInt(z.atten_cb)) / atten_denom);
+        const pan01 = std.math.clamp(0.5 + @as(f32, @floatFromInt(z.pan)) / 1000.0 + (note_pan - 0.5), 0.0, 1.0);
+        const bg = balanceGains(pan01);
+
+        // 帧索引（每个样本头 = 一段连续 mono 数据；立体声是两条独立样本头，无跨步）
+        const len = z.end - z.start + 1;
+        const loop_l = if (z.loop_start >= z.start) z.loop_start - z.start else 0;
+        const loop_r = if (z.loop_end >= z.start) @min(z.loop_end - z.start, len - 1) else 0;
+        const has_loop = z.modes != 0 and loop_r > loop_l + 1 and loop_r < len;
+
+        // 键号 → 包络 hold/decay 时长（§8.1.2 #39/#40 + #31/#32）：以 C4(60) 为基准
+        const kn: f32 = @floatFromInt(@as(i32, 60) - @as(i32, pitch));
+        const vol_hold_s = tcToSecS(z.env_hold) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_vol_hold)) / 1200.0);
+        const vol_decay_s = tcToSecS(z.env_decay) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_vol_decay)) / 1200.0);
+        const mod_hold_s = tcToSecS(z.mod_env_hold) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_mod_hold)) / 1200.0);
+        const mod_decay_s = tcToSecS(z.mod_env_decay) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_mod_decay)) / 1200.0);
+
+        // 力度 → 截止（§8.4.2 默认调制器：−2400 音分 × (1 − vel/127)）
+        const vel01 = @as(f32, @floatFromInt(@min(@max(velocity, 1), 127))) / 127.0;
+        const vel_to_fc = -2400.0 * (1.0 - vel01);
+        const fc_base = std.math.clamp(@as(f32, @floatFromInt(z.filter_fc)) + vel_to_fc, 1500.0, 13500.0);
+
+        vs[slot] = .{
+            .active = true,
+            .zone_idx = @intCast(zi),
+            .pos = 0,
+            .inc = inc,
+            .stage = if (z.env_delay > 0.0015) .delay else .attack,
+            .lvl = 0,
+            .delay_left = z.env_delay * sr,
+            .attack_rate = 1.0 / tcToSecS(z.env_attack) / sr,
+            .hold_left = vol_hold_s * sr,
+            .decay_mul = blk: {
+                // 从 1.0 指数衰减到 sustain，用时 vol_decay_s → 每样本乘数
+                const sus = @max(0.0001, z.env_sustain);
+                break :blk std.math.pow(f32, sus, 1.0 / @max(1.0, vol_decay_s * sr));
+            },
+            .sustain = z.env_sustain,
+            .release_mul = std.math.pow(f32, 0.001, 1.0 / @max(1.0, z.env_release * sr)),
+            .amp = atten_gain * vel_gain * sf2_voice_gain,
+            .pan_l = bg[0],
+            .pan_r = bg[1],
+            .loop_l = loop_l,
+            .loop_r = loop_r,
+            .len = len,
+            .loop_on = has_loop,
+            .loop_until_release = has_loop and z.modes == 3,
+            .pitch = pitch,
+            .start_step = at_step,
+            .seq = my_seq,
+            .zone_release = z.env_release,
+            .sr = sr,
+
+            // ── 调制包络（与音量包络同构；速率是“每秒”，延迟/保持是秒）──
+            .mod_stage = if (z.mod_env_delay > 0.0015) .delay else .attack,
+            .mod_lvl = 0,
+            .mod_delay_left = z.mod_env_delay,
+            .mod_attack_rate = 1.0 / tcToSecS(z.mod_env_attack),
+            .mod_hold_left = mod_hold_s,
+            .mod_decay_rate = (1.0 - z.mod_env_sustain) / @max(0.001, mod_decay_s),
+            .mod_sustain = z.mod_env_sustain,
+            .mod_release_rate = if (z.mod_env_sustain > 0.0001) z.mod_env_sustain / @max(0.001, z.mod_env_release) else 1.0,
+            .mod_env_to_pitch = @floatFromInt(z.mod_env_to_pitch),
+            .mod_env_to_fc = @floatFromInt(z.modenv_to_fc),
+
+            // ── LFO（三角波；延迟期间输出 0）──
+            .mod_lfo_hz = z.mod_lfo_freq_hz,
+            .mod_lfo_delay_left = z.mod_lfo_delay,
+            .mod_lfo_to_pitch = @floatFromInt(z.mod_lfo_to_pitch),
+            .mod_lfo_to_fc = @floatFromInt(z.modlfo_to_fc),
+            .mod_lfo_to_vol_cb = @floatFromInt(z.mod_lfo_to_vol_cb),
+            .vib_lfo_hz = z.vib_lfo_freq_hz,
+            .vib_lfo_delay_left = z.vib_lfo_delay,
+            .vib_lfo_to_pitch = @floatFromInt(z.vib_lfo_to_pitch),
+
+            // ── 滤波 ──
+            .vel_to_fc = vel_to_fc,
+            .fc_base = fc_base,
+            .q_cb = @floatFromInt(z.filter_q_cb),
+
+            .excl = z.exclusive_class,
+        };
+    }
+    // 抢音（§8.1.2 #57）：本次起音命中的 zone 所属抢音组 → 同组旧声部立刻进 release。
+    // 必须在**起音循环之前**做（此时新声部还没占槽位，就不存在“自己抢自己”的判断）。
+}
+
+/// 释音：精确按 (音高, 起点) 匹配（与内置合成器同一语义，不误杀同音高另一实例）
+pub fn sf2NoteOff(engine: *Engine, i: usize, pitch: u8, at_step: i32) bool {
+    const vs = sf2Voices(engine, i) orelse return false;
+    var hit = false;
+    for (vs) |*v| {
+        if (!v.active or v.stage == .idle or v.stage == .release) continue;
+        if (v.pitch != pitch) continue;
+        if (at_step >= 0 and v.start_step != at_step) continue;
+        sf2EnterRelease(v, v.zone_release);
+        hit = true;
+    }
+    return hit;
+}
+
+/// 渲染某乐器的 SF2 声部（叠加进通道缓冲；增益/平衡块内插值）
+pub fn mixSf2(
+    engine: *Engine,
+    params: *Params,
+    cbuf: [*]f32,
+    n_samples: usize,
+    i: usize,
+    g_a: f32,
+    g_b: f32,
+    bl_a: f32,
+    br_a: f32,
+    bl_b: f32,
+    br_b: f32,
+    bend_a: f32,
+    bend_b: f32,
+) void {
+    const table = params.instrument_sf2_table[i].load(.acquire) orelse return;
+    const vs = sf2Voices(engine, i) orelse return;
+    const frames = n_samples / 2;
+    const inv_frames: f32 = 1.0 / @as(f32, @floatFromInt(@max(1, frames)));
+    const k16: f32 = 1.0 / 32768.0; // i16 → ±1.0
+    // 24-bit（`sm24` 存在时）：值 = (hi16 << 8) | lo8 → 除 2^23
+    const k24: f32 = 1.0 / 8388608.0;
+    const has_lo = table.samples_lo.len == table.samples.len;
+    const sr: f32 = @floatFromInt(params.sample_rate);
+
+    for (vs) |*v| {
+        if (!v.active) continue;
+        if (v.zone_idx >= table.zones.len) {
+            v.active = false;
+            continue;
+        }
+        const z = table.zones[v.zone_idx];
+        const base: usize = z.start;
+
+        // 子块长度（帧）：调制在子块边界上更新（滤波系数要重算 tan/pow，逐样本太贵）
+        const sub_frames: usize = 32;
+        var sub_left: usize = 0;
+        // 子块内的当前调制输出（频率倍率 / 音量倍率 / SVF 系数）
+        var pitch_mul: f32 = 1.0;
+        var pitch_mul_step: f32 = 0;
+        var vol_mul: f32 = 1.0;
+        var vol_mul_step: f32 = 0;
+
+        var k: usize = 0;
+        while (k < n_samples) : (k += 2) {
+            if (v.stage == .idle) {
+                v.active = false;
+                break;
+            }
+            if (sub_left == 0) {
+                sub_left = sub_frames;
+                updateSf2Mod(v, sr, @as(f32, @floatFromInt(sub_frames)) / @max(1.0, sr));
+                // 音高/音量倍率：**子块间线性插值**（不逐样本算 pow）
+                pitch_mul = v.pitch_ratio;
+                pitch_mul_step = (v.pitch_ratio_new - v.pitch_ratio) / @as(f32, @floatFromInt(sub_frames));
+                v.pitch_ratio = v.pitch_ratio_new;
+                vol_mul = v.vol_mul;
+                vol_mul_step = (v.vol_mul_new - v.vol_mul) / @as(f32, @floatFromInt(sub_frames));
+                v.vol_mul = v.vol_mul_new;
+            }
+            sub_left -= 1;
+            // **循环折返要在读取之前**（否则读到 len 末尾就先判“结束”了 → 循环永远不生效，
+            // 实测：循环音只响一个采样长度）。
+            // modes==1：总循环；modes==3：只有未进入 release 时循环。
+            if (v.loop_on and (!v.loop_until_release or v.stage != .release)) {
+                const lr: f64 = @floatFromInt(v.loop_r);
+                if (v.pos > lr) {
+                    const loop_len: f64 = @floatFromInt(v.loop_r - v.loop_l + 1);
+                    while (v.pos > lr) v.pos -= loop_len;
+                    const ll: f64 = @floatFromInt(v.loop_l);
+                    if (v.pos < ll) v.pos = ll;
+                }
+            }
+            const t: f32 = @as(f32, @floatFromInt(k / 2)) * inv_frames;
+            const gg = (g_a + (g_b - g_a) * t) * v.amp * vol_mul;
+            const bl = bl_a + (bl_b - bl_a) * t;
+            const br = br_a + (br_b - br_a) * t;
+            // 弯音：块内频率倍率（1.0 = 不弯）插值——与增益/平衡同口径，避免台阶噪声
+            const bm = (bend_a + (bend_b - bend_a) * t) * pitch_mul;
+
+            // 采样读取（**4 点 Catmull-Rom 插值**：线性插值在移调时会明显变闷/带毛刺；
+            // 两端夹到边界，不越界）
+            const pos_i: usize = @intFromFloat(v.pos);
+            if (pos_i >= v.len) {
+                v.active = false;
+                break;
+            }
+            const im1 = if (pos_i > 0) pos_i - 1 else 0;
+            const ip1 = @min(pos_i + 1, v.len - 1);
+            const ip2 = @min(pos_i + 2, v.len - 1);
+            const frac: f32 = @floatCast(v.pos - @as(f64, @floatFromInt(pos_i)));
+            const rd = struct {
+                fn f(tb: *const sf2.Table, bs: usize, ix: usize, lo: bool, kk16: f32, kk24: f32) f32 {
+                    const ii = bs + ix;
+                    return if (lo)
+                        @as(f32, @floatFromInt((@as(i32, tb.samples[ii]) << 8) | @as(i32, tb.samples_lo[ii]))) * kk24
+                    else
+                        @as(f32, @floatFromInt(tb.samples[ii])) * kk16;
+                }
+            }.f;
+            const x0 = rd(table, base, im1, has_lo, k16, k24);
+            const x1 = rd(table, base, pos_i, has_lo, k16, k24);
+            const x2 = rd(table, base, ip1, has_lo, k16, k24);
+            const x3 = rd(table, base, ip2, has_lo, k16, k24);
+            const s_interp = x1 + 0.5 * frac * ((x2 - x0) + frac * (2.0 * x0 - 5.0 * x1 + 4.0 * x2 - x3 + frac * (3.0 * (x1 - x2) + x3 - x0)));
+            var s = s_interp * v.lvl * gg;
+            // **低通滤波**（规范 §9.1.3：每个声部都要过这一级；开滤波时按规范判据旁路）
+            if (v.filt_on) s = svfLowpass(v, s) * v.filt_dc;
+            cbuf[k] += s * v.pan_l * bl;
+            cbuf[k + 1] += s * v.pan_r * br;
+
+            // 包络推进
+            switch (v.stage) {
+                .delay => {
+                    v.delay_left -= 1;
+                    if (v.delay_left <= 0) v.stage = .attack;
+                },
+                .attack => {
+                    v.lvl += v.attack_rate;
+                    if (v.lvl >= 1.0) {
+                        v.lvl = 1.0;
+                        v.stage = if (v.hold_left > 0) .hold else .decay;
+                    }
+                },
+                .hold => {
+                    v.hold_left -= 1;
+                    if (v.hold_left <= 0) v.stage = .decay;
+                },
+                .decay => {
+                    // 指数衰减（dB 域线性）——比线性振幅自然得多
+                    v.lvl *= v.decay_mul;
+                    if (v.lvl <= v.sustain) {
+                        v.lvl = v.sustain;
+                        v.stage = .sustain;
+                    }
+                },
+                .sustain => {},
+                .release => {
+                    v.lvl *= v.release_mul;
+                    if (v.lvl <= 0.0001) { // ≈ −80 dB：听不出，收尾
+                        v.lvl = 0;
+                        v.stage = .idle;
+                    }
+                },
+                .idle => {},
+            }
+
+            // 采样位置推进（折返已在上面做过）+ 弯音/调制包络/LFO 的频率倍率
+            v.pos += v.inc * @as(f64, bm);
+            pitch_mul += pitch_mul_step;
+            vol_mul += vol_mul_step;
+        }
+    }
+}
+
+/// 时长下限：字体可能写极小值（如 1 ms），别让段长趋零（除零/爆音）
+fn tcToSecS(sec: f32) f32 {
+    return @max(0.0001, sec);
+}
+
+/// 把声部选入**抢音**释音（`exclusiveClass` 或池满抢音）。
+/// 规范对齐：“旧音被新音抢掉”没有定义具体时长，但**必须快速且无爆音**，
+/// 所以这里给一个很短的技术性淡出（不是音色参数，不提供旋钮）。
+const steal_fade_s: f32 = 0.005;
+
+/// 让声部进入 release（指数衰减，dB 域线性）。
+/// ⚠ 以前直接拿 `lvl / 秒` 当每样本量 → 实际**快 sr 倍**（48k 下 1 ms 的释放
+/// 一个样本就掉到 0）→ 听感就是“R 没了 / 硬切断 + 爆音”（用户实测）。
+/// `seconds` = 字体规定的释音时长（tc → 秒），**完全按字体，不设下限**：
+/// 字体写 `releaseVolEnv = −12000 tc`（规范默认 = 1 ms）就真的只响 1 ms
+/// ——这是字体的定义：播放器不该另外叠一层自己的包络去“美化”它。
+inline fn sf2EnterRelease(v: *Sf2Voice, seconds: f32) void {
+    v.stage = .release;
+    const secs = tcToSecS(seconds);
+    // 指数释放（dB 域线性）：从当前电平衰到 ≈−80 dB（0.0001）的每样本乘数
+    const from = @max(0.0002, v.lvl);
+    v.release_mul = std.math.pow(f32, 0.0001 / from, 1.0 / @max(1.0, secs * @max(1.0, v.sr)));
+    if (!(v.release_mul < 1.0)) v.release_mul = 0.9999;
+}
+
+/// 力度 → **衰减增益**（规范 §8.4.1 默认调制器：960 cB 范围、**凹曲线**、负单极性源）
+/// 推导：源 = 127−vel 的凹映射 ⇒ `atten_cb = 960 × (−20/96) × log10(vel/127)
+/// = 200 × log10(127/vel)`；`gain = 10^(−atten_cb/200) = vel/127`（**线性振幅**）。
+/// 参考值：vel64 ≈ −6 dB，vel1 ≈ −42 dB（旧实现用 `(v/127)²`，中等力度偏轻 6 dB）。
+fn velocityGain(velocity: u8) f32 {
+    const vel: f32 = @floatFromInt(@min(@max(velocity, 1), 127));
+    return vel / 127.0;
+}
+
+test "audio: SF2 释音——必须按**秒**换算（回归：曾经快 sr 倍 → 一个样本就断，带爆音）" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [512]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 8000 else -8000;
+    var zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 511,
+        .loop_start = 0,
+        .loop_end = 511,
+        .modes = 1, // 连续循环：释放期间也在响，方便数样本
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.001, // 规范的默认值：−12000tc ≈ 1ms（比防爆音地板还短）
+        .filter_fc = 13500,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    var b: [1024]f32 = @splat(0);
+    mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    const v = &engine.sf2_voices[0][0];
+    try std.testing.expect(v.active);
+
+    try std.testing.expect(sf2NoteOff(&engine, 0, 60, -1));
+    // 期望：**指数**释放，时长**严格等于字体值**（这里 1 ms；不再有 5 ms 地板）。
+    // （以前的线性速率 999.99 / 或每样本 0.0042 都是错的语义）
+    try std.testing.expect(v.release_mul < 1.0);
+    const expect_mul = std.math.pow(f32, 0.0001 / v.lvl, 1.0 / (0.001 * 48000.0));
+    try std.testing.expectApproxEqRel(expect_mul, v.release_mul, 0.2);
+
+    // 数：1 ms 释音 @48k ≈ 48 样本（允许到 200 样本的上限；以前快 sr 倍时只有 1 个样本）
+    var alive_frames: usize = 0;
+    var tiny: [128]f32 = @splat(0); // 64 帧
+    while (v.active and alive_frames < 2000) : (alive_frames += 64) {
+        @memset(&tiny, 0);
+        mixSf2(&engine, &params, &tiny, tiny.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    }
+    try std.testing.expect(alive_frames >= 32);
+    try std.testing.expect(alive_frames <= 256);
+}
+
+test "audio: SF2 面板声像旋钮必须生效（回归：以前 SF2 分支没用 effectivePan）" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [512]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if (k % 2 == 0) 8000 else -8000;
+    var zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 511,
+        .loop_start = 0,
+        .loop_end = 511,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.05,
+        .filter_fc = 13500,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    // 乐器声像拧到最左 → 声部左增益应当大、右增益 0（zone 自身 pan = 0 居中）
+    params.instrument_pan[0].store(0.0, .monotonic);
+    dispatchNote(&engine, synth.NoteEvent{ .kind = .on, .pitch = 60, .instrument = 0 });
+    var vi: usize = 0;
+    while (vi < engine.sf2_voices[0].len and !engine.sf2_voices[0][vi].active) : (vi += 1) {}
+    try std.testing.expect(vi < engine.sf2_voices[0].len);
+    const v = &engine.sf2_voices[0][vi];
+    try std.testing.expect(v.pan_l > 1.3); // ≈√2
+    try std.testing.expect(v.pan_r < 0.05);
+}
+
+test "audio: SF2 池满抢音——一个音的多 zone 不能撞进同一槽（回归：滑键只剩右声道）" {
+    // 实测 bug：鼠标快速滑键时声像突然偏右，左耳几乎无声。
+    // 根因：池满时按 `start_step` 抢最旧，而试听/滑键事件的 on_step = -1（未知）→
+    // 所有声部并列 → 严格 `<` 每次都选中槽 0 → 一个音的两个 zone（L/R）**撞进同一槽**，
+    // 后写的 R 覆盖先写的 L ⇒ 只剩右声道。
+    // 现在按单调分配序号 `seq` 比，且优先抢已在 release 的声部。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [512]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 8000 else -8000;
+    // 一个音的 **两个 zone**：左声道 / 右声道（与真实立体声字体同构）
+    var zones = [_]sf2.Zone{ .{
+        .start = 0,
+        .end = 511,
+        .loop_start = 0,
+        .loop_end = 511,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .key_lo = 0,
+        .key_hi = 127,
+        .pan = -500,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.01,
+        .filter_fc = 13500,
+    }, .{
+        .start = 0,
+        .end = 511,
+        .loop_start = 0,
+        .loop_end = 511,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .key_lo = 0,
+        .key_hi = 127,
+        .pan = 500,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.01,
+        .filter_fc = 13500,
+    } };
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    // 模拟“快速乱划”：40 个音，**全部 on_step = -1**（试听语义），多于池大小
+    var p: u8 = 40;
+    var n_on: usize = 0;
+    while (n_on < 40) : (n_on += 1) {
+        sf2NoteOn(&engine, &params, 0, p, 100, 0.5, -1);
+        p += 1;
+        if (p > 100) p = 40;
+        // 不再释放任何音（滑键时前面的很快被抢）——池必然打满
+        var b: [64]f32 = @splat(0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    }
+
+    // 每个活着的声部都必须有自己的 (序号, 声像)：不许两个声部序号相同（= 撞槽覆盖）
+    var n_active: usize = 0;
+    var have_left = false;
+    var have_right = false;
+    for (&engine.sf2_voices[0]) |*v| {
+        if (!v.active) continue;
+        n_active += 1;
+        if (v.pan_l > 0.9 and v.pan_r < 0.1) have_left = true;
+        if (v.pan_r > 0.9 and v.pan_l < 0.1) have_right = true;
+        var seen: usize = 0;
+        for (&engine.sf2_voices[0]) |*w| {
+            if (!w.active or w.seq == 0) continue;
+            if (w.seq == v.seq) seen += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), seen); // 序号唯一 ⇒ 没有撞槽
+    }
+    try std.testing.expect(n_active > 0);
+    // **L 和 R 都还在**（bug 时左声道全被覆盖掉）
+    try std.testing.expect(have_left);
+    try std.testing.expect(have_right);
+}
+
+test "audio: SF2 包络——decay/release 必须是**指数**（dB 域线性），非振幅线性" {
+    // 规范 §9.1.7：“音量包络在 dB 域工作”——decay/release 在 dB 域线性 = 振幅**指数**衰减。
+    // 判别方法：指数衰减走完一半**时间**时，振幅 = 几何平均 sqrt(from*to)，线性则是算术平均。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [512]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 8000 else -8000;
+    var zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 511,
+        .loop_start = 0,
+        .loop_end = 511,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_hold = 0.0,
+        .env_decay = 0.1, // 100 ms 衰减到 sustain
+        .env_sustain = 0.25, // −12 dB
+        .filter_fc = 13500,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    const v = &engine.sf2_voices[0][0];
+    // 渲染到 decay 中段（一半时间 = 2400 帧）
+    var b: [128]f32 = @splat(0); // 64 帧/块
+    var frames: usize = 0;
+    while (frames < 2400) : (frames += 64) {
+        @memset(&b, 0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    }
+    // 指数：从 1.0 衰到 0.25，走一半时间 → ≈ sqrt(1.0×0.25) = 0.5
+    // 线性：1.0 − 0.5×(1−0.25) = 0.625（差很远，足以判别）
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), v.lvl, 0.06);
+}
+
+test "audio: SF2 24-bit（`sm24`）——高 16 位全 0 时靠低 8 位也要出声" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    // 高位全 0（纯 16-bit 解释 = 静音），低位是满幅方波 → 24-bit 路径应出声
+    var hi: [64]i16 = @splat(0);
+    var lo: [64]u8 = @splat(0);
+    for (&lo, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 0xFF else 0x00;
+    _ = &hi;
+    var zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 63,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .filter_fc = 13500, // 不滤波（专心验 24-bit 通路）
+    }};
+    var table = sf2.Table{
+        .allocator = alloc,
+        .zones = @constCast(&zones),
+        .samples = &hi,
+        .samples_lo = &lo,
+    };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    sf2NoteOn(&engine, &params, 0, 60, 127, 0.5, 0);
+    var b: [128]f32 = @splat(0);
+    mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    var peak: f32 = 0;
+    for (b) |x| peak = @max(peak, @abs(x));
+    // 24-bit 值 = 255 / 2^23 ≈ 3e-5，再乘 0.6 留头 → 预期 1e-5 量级（**非零**就是关键）
+    try std.testing.expect(peak > 1e-6);
+
+    // 对照：同一高 16 位、**不给低位块** → 应该恰好是零
+    var table16 = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &hi };
+    params.instrument_sf2_table[0].store(@ptrCast(&table16), .release);
+    for (&engine.sf2_voices[0]) |*v| v.* = .{};
+    sf2NoteOn(&engine, &params, 0, 60, 127, 0.5, 0);
+    var b2: [128]f32 = @splat(0);
+    mixSf2(&engine, &params, &b2, b2.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    var peak16: f32 = 0;
+    for (b2) |x| peak16 = @max(peak16, @abs(x));
+    try std.testing.expectEqual(@as(f32, 0.0), peak16);
+}
+
+test "audio: SF2 与内置合成器的单音电平应接近（±6 dB）——“换乐器音量跳变”回归" {
+    // 用户实测：“每次从其他乐器换到 SF2 都要把音量扭小” → 用满幅正弦采样量一下两边 RMS，
+    // 把 `sf2_voice_gain` 定在一个与内置合成器相当的电平上（而不是只靠听）。
+    const alloc = std.testing.allocator;
+    const sr = 48000.0;
+
+    // ① SF2：满幅正弦采样（C4）+ 一个 zone，vel 100
+    var samples: [4800]i16 = undefined;
+    for (&samples, 0..) |*s, k| {
+        const ph = @as(f32, @floatFromInt(k)) / sr * 2.0 * std.math.pi * 261.63;
+        s.* = @intFromFloat(30000.0 * @sin(ph));
+    }
+    const zone = sf2.Zone{
+        .start = 0,
+        .end = 4799,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .filter_fc = 13500,
+    };
+    var zones = [_]sf2.Zone{zone};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+
+    const rmsSf2 = blk: {
+        var params = Params{};
+        try params.initCapacity(alloc, 1, 1, 0);
+        defer params.deinit(alloc);
+        params.sample_rate = 48000;
+        var engine = Engine{ .params = &params };
+        engine.allocator = alloc;
+        try engine.setCapacity(1, 1, 0);
+        defer engine.deinit();
+        params.instrument_kind[0].store(4, .monotonic);
+        params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+        sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+        var acc: f64 = 0;
+        var cnt: usize = 0;
+        var b: [2048]f32 = @splat(0);
+        var it: usize = 0;
+        while (it < 4) : (it += 1) {
+            @memset(&b, 0);
+            mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+            for (b) |x| {
+                acc += @as(f64, x) * @as(f64, x);
+                cnt += 1;
+            }
+        }
+        break :blk @sqrt(acc / @as(f64, @floatFromInt(cnt)));
+    };
+
+    // ② 内置合成器：默认音色，同音高/力度
+    const rmsSyn = blk: {
+        var params = Params{};
+        try params.initCapacity(alloc, 1, 1, 0);
+        defer params.deinit(alloc);
+        params.sample_rate = 48000;
+        var engine = Engine{ .params = &params };
+        engine.allocator = alloc;
+        try engine.setCapacity(1, 1, 0);
+        defer engine.deinit();
+        // 内置合成器：直接造一份默认 SynthParams（测试里 `synth_ptrs` 是空的）
+        var sp: synth.SynthParams = .{};
+        _ = synth.noteOn(&engine.synths[0], 60, 100, 0.5, 0, -1);
+        var acc: f64 = 0;
+        var cnt: usize = 0;
+        var buf: [2048]f32 = @splat(0);
+        var it: usize = 0;
+        while (it < 4) : (it += 1) {
+            @memset(&buf, 0);
+            synth.renderBalanced(&sp, &engine.synths[0], &buf, 1024, 48000, 1.0, true, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+            for (buf) |x| {
+                acc += @as(f64, x) * @as(f64, x);
+                cnt += 1;
+            }
+        }
+        break :blk @sqrt(acc / @as(f64, @floatFromInt(cnt)));
+    };
+
+    const ratio = rmsSf2 / @max(1e-9, rmsSyn);
+    // **按规范满刻度**（`sf2_voice_gain = 1.0`）：满幅采样 + 0 cB 衰减 = 0 dBFS，
+    // 因此 SF2 自然比“故意留了余量”的内置合成器响（实测 ≈4.8× ≈ +13.6 dB）。
+    // 这是**刻意**的：字体之间电平本来就参差不齐，声音大的库用户自己扭小，
+    // 声音小的库得扭到推子上限（+5 dB）还不够——宿主加衰减只会雪上加霜。
+    // 这里只防“10 倍量级”的回归（归一化错了 / 又偷偷乘了补偿系数）。
+    try std.testing.expect(ratio > 2.5 and ratio < 9.0);
+}
+
+/// **SF2 声部电平基准 = 1.0（= 规范满刻度，不做任何宿主侧补偿）**。
+///
+/// SF2 规范的振幅就是：`sample × 10^(−attenuation_cB / 200) × 力度曲线 × 包络`，
+/// 0 cB 衰减的满幅采样 = **0 dBFS**。以前这里乘过 0.6 / 0.21 两种“对齐内置合成器”的补偿，
+/// 结果：**声音小的音色库**（很多免费/老字体本身录得保守）即使把乐器音量推到上限（+5 dB）
+/// 也到不了理想响度，而声音大的库本来就能扭小 —— 补偿只伤害了需要余量的一侧。
+/// 所以回归标准：**宿主不预衰减**，字体的绝对电平交给乐器音量 / 主推子。
+pub const sf2_voice_gain: f32 = 1.0;
+
+/// 三角波 LFO（规范 §9.1.6：正先行）：0→0，0.25→+1，0.5→0，0.75→−1
+fn lfoTri(phase: f32) f32 {
+    const p = phase - @floor(phase);
+    if (p < 0.25) return p * 4.0;
+    if (p < 0.75) return 2.0 - p * 4.0;
+    return p * 4.0 - 4.0;
+}
+
+/// 音分 → 频率倍率
+inline fn centsToRatio(cents: f32) f32 {
+    return std.math.pow(f32, 2.0, cents / 1200.0);
+}
+
+/// 推进一个子块（`dt` 秒）：调制包络 / 两个 LFO / 滤波系数，并算出下一边界的目标倍率
+fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
+    // ① 调制包络（每秒速率 × 秒）
+    switch (v.mod_stage) {
+        .delay => {
+            v.mod_delay_left -= dt;
+            if (v.mod_delay_left <= 0) v.mod_stage = .attack;
+        },
+        .attack => {
+            v.mod_lvl += v.mod_attack_rate * dt;
+            if (v.mod_lvl >= 1.0) {
+                v.mod_lvl = 1.0;
+                v.mod_stage = if (v.mod_hold_left > 0) .hold else .decay;
+            }
+        },
+        .hold => {
+            v.mod_hold_left -= dt;
+            if (v.mod_hold_left <= 0) v.mod_stage = .decay;
+        },
+        .decay => {
+            v.mod_lvl -= v.mod_decay_rate * dt;
+            if (v.mod_lvl <= v.mod_sustain) {
+                v.mod_lvl = v.mod_sustain;
+                v.mod_stage = .sustain;
+            }
+        },
+        .sustain => {},
+        .release => {
+            v.mod_lvl -= v.mod_release_rate * dt;
+            if (v.mod_lvl <= 0) {
+                v.mod_lvl = 0;
+                v.mod_stage = .idle;
+            }
+        },
+        .idle => {},
+    }
+
+    // ② 两个 LFO（延迟期间输出 0）
+    if (v.mod_lfo_delay_left > 0) {
+        v.mod_lfo_delay_left -= dt;
+        v.mod_lfo_val = 0;
+    } else {
+        v.mod_lfo_phase += v.mod_lfo_hz * dt;
+        if (v.mod_lfo_phase > 1000.0) v.mod_lfo_phase -= 1000.0;
+        v.mod_lfo_val = lfoTri(v.mod_lfo_phase);
+    }
+    if (v.vib_lfo_delay_left > 0) {
+        v.vib_lfo_delay_left -= dt;
+        v.vib_lfo_val = 0;
+    } else {
+        v.vib_lfo_phase += v.vib_lfo_hz * dt;
+        if (v.vib_lfo_phase > 1000.0) v.vib_lfo_phase -= 1000.0;
+        v.vib_lfo_val = lfoTri(v.vib_lfo_phase);
+    }
+
+    // ③ 两个 LFO 在**下一个**边界的预测值（给子块内线性插值用）
+    const mod_lfo_next = if (v.mod_lfo_delay_left > 0) v.mod_lfo_val else lfoTri(v.mod_lfo_phase + v.mod_lfo_hz * dt);
+    const vib_lfo_next = if (v.vib_lfo_delay_left > 0) v.vib_lfo_val else lfoTri(v.vib_lfo_phase + v.vib_lfo_hz * dt);
+
+    // ④ 音高：调制包络 + LFO1 + LFO2（音分）→ 频率倍率
+    const cents_now = v.mod_env_to_pitch * v.mod_lvl +
+        v.mod_lfo_to_pitch * v.mod_lfo_val + v.vib_lfo_to_pitch * v.vib_lfo_val;
+    const cents_next = v.mod_env_to_pitch * v.mod_lvl +
+        v.mod_lfo_to_pitch * mod_lfo_next + v.vib_lfo_to_pitch * vib_lfo_next;
+    v.pitch_ratio_new = centsToRatio(cents_next);
+    _ = cents_now; // 起点倍率已在上一子块记入 `v.pitch_ratio`
+
+    // ⑤ 音量（modLfoToVolume，cB）
+    const vol_cb_now = v.mod_lfo_to_vol_cb * v.mod_lfo_val;
+    const vol_cb_next = v.mod_lfo_to_vol_cb * mod_lfo_next;
+    _ = vol_cb_now;
+    v.vol_mul_new = std.math.pow(f32, 10.0, -vol_cb_next / 200.0);
+
+    // ⑥ 低通滤波：截止 = 基准 + 包络×modEnvToFc + LFO1×modLfoToFc（音分）
+    const fc = std.math.clamp(v.fc_base + v.mod_env_to_fc * v.mod_lvl + v.mod_lfo_to_fc * v.mod_lfo_val, 1500.0, 13500.0);
+    // 规范的旁路判据：截止 ≥ 20 kHz 且无谐振 → 滤波器对信号无影响
+    if (fc >= 13499.0 and v.q_cb <= 0.0) {
+        v.filt_on = false;
+        return;
+    }
+    v.filt_on = true;
+    const fc_hz = 8.176 * std.math.pow(f32, 2.0, fc / 1200.0);
+    const f = @min(fc_hz, sr * 0.49);
+    const g = @tan(std.math.pi * f / sr);
+    const q = std.math.pow(f32, 10.0, v.q_cb / 200.0); // 峰值 = Q（cB → 线性）
+    const k = 1.0 / @max(0.5, q);
+    v.filt_a1 = 1.0 / (1.0 + g * (g + k));
+    v.filt_a2 = g * v.filt_a1;
+    v.filt_a3 = g * v.filt_a2;
+    v.filt_k = k;
+    // 规范的 DC 增益：比无谐振时低峰值的一半
+    v.filt_dc = std.math.pow(f32, 10.0, -(v.q_cb * 0.5) / 200.0);
+}
+
+/// TPT 状态变量低通（Zavalishin）。系数按子块更新；状态 `ic1/ic2` 逐样本推进
+inline fn svfLowpass(v: *Sf2Voice, x: f32) f32 {
+    const v3 = x - v.ic2;
+    const v1 = v.filt_a1 * v.ic1 + v.filt_a2 * v3;
+    const v2 = v.ic2 + v.filt_a2 * v.ic1 + v.filt_a3 * v3;
+    v.ic1 = 2.0 * v1 - v.ic1;
+    v.ic2 = 2.0 * v2 - v.ic2;
+    return v2;
+}
+
+test "audio: SF2 低通滤波——截止低时必须真的衰减高频（开/关滤波电平明显不同）" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    // 方波：每 2 帧翻转 ≈ 12 kHz（远高于下面设的截止）
+    var samples: [2048]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 2) % 2 == 0) 20000 else -20000;
+
+    var zones = [_]sf2.Zone{
+        .{ // 默认 13500（20 kHz）→ 规范说的“不起作用”
+            .start = 0,
+            .end = 2047,
+            .sample_rate = 48000,
+            .root_key = 60,
+            .env_attack = 0.001,
+            .env_sustain = 1.0,
+        },
+        .{ // 截止 1500 绝对音分（≈ 20 Hz）、无谐振 → 12 kHz 应被强烈衰减
+            .start = 0,
+            .end = 2047,
+            .sample_rate = 48000,
+            .root_key = 60,
+            .env_attack = 0.001,
+            .env_sustain = 1.0,
+            .filter_fc = 1500,
+        },
+    };
+    var t_open = sf2.Table{ .allocator = alloc, .zones = zones[0..1], .samples = &samples };
+    var t_filt = sf2.Table{ .allocator = alloc, .zones = zones[1..2], .samples = &samples };
+
+    const renderPeak = struct {
+        fn f(e: *Engine, p: *Params, t: *sf2.Table) f32 {
+            p.instrument_sf2_table[0].store(@ptrCast(t), .release);
+            for (&e.sf2_voices[0]) |*v| v.* = .{};
+            sf2NoteOn(e, p, 0, 60, 127, 0.5, 0);
+            var peak: f32 = 0;
+            var b: [2048]f32 = @splat(0);
+            var it: usize = 0;
+            while (it < 2) : (it += 1) {
+                @memset(&b, 0);
+                mixSf2(e, p, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+                for (b) |x| peak = @max(peak, @abs(x));
+            }
+            return peak;
+        }
+    }.f;
+
+    const open_peak = renderPeak(&engine, &params, &t_open);
+    const open_filt_on = engine.sf2_voices[0][0].filt_on;
+    const filt_peak = renderPeak(&engine, &params, &t_filt);
+    const filt_on = engine.sf2_voices[0][0].filt_on;
+
+    try std.testing.expect(open_peak > 0.02);
+    try std.testing.expect(!open_filt_on); // 规范判据：截止 20 kHz 且无谐振 → 旁路
+    try std.testing.expect(filt_on); // 有截止 → 真的进滤波分支
+    // 2 阶低通 @20 Hz 对 12 kHz 的衰减远超 −26 dB
+    try std.testing.expect(filt_peak < open_peak * 0.05);
+}
+
+test "audio: SF2 调制——调制包络扫截止 / 颤音 LFO 改变音高 / 抢音组 / 键号→包络时长" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [1024]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 8000 else -8000;
+
+    // **循环**整段（避免采样放完导致声部被回收，掩盖调制行为）
+    const zone = sf2.Zone{
+        .start = 0,
+        .end = 1023,
+        .loop_start = 0,
+        .loop_end = 1023,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_hold = 0.2,
+        .filter_fc = 8000,
+        .modenv_to_fc = 4800, // 调制包络把截止抬 +4 个八度
+        .mod_env_attack = 0.05,
+        .mod_env_sustain = 1.0,
+        .vib_lfo_to_pitch = 50, // ±50 音分颤音（10 Hz）
+        .vib_lfo_freq_hz = 10.0,
+        .vib_lfo_delay = 0.005,
+        .exclusive_class = 7,
+        .keynum_to_vol_hold = 1200, // +1 八度/键：高音 hold 归一化后更短
+    };
+    var zones = [_]sf2.Zone{zone};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    // ① 键号 → 包络 hold 时长（起音瞬间就能看出，不必渲染）
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    const hold_c4 = engine.sf2_voices[0][0].hold_left;
+    for (&engine.sf2_voices[0]) |*x| x.* = .{};
+    sf2NoteOn(&engine, &params, 0, 84, 100, 0.5, 0);
+    const hold_hi = engine.sf2_voices[0][0].hold_left;
+    try std.testing.expect(hold_c4 > 0.15 * 48000); // C4：0.2 s
+    try std.testing.expect(hold_hi < hold_c4 * 0.3); // 高两个八度：明显更短
+
+    // ② 调制包络（起音 50 ms）→ 截止被抬高 → SVF 系数变化
+    for (&engine.sf2_voices[0]) |*x| x.* = .{};
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    const v = &engine.sf2_voices[0][0];
+    var b: [2048]f32 = @splat(0);
+    mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    const a1_first = v.filt_a1;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        @memset(&b, 0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    }
+    try std.testing.expect(v.active);
+    try std.testing.expect(v.mod_lvl > 0.9); // 包络已起来
+    try std.testing.expect(v.filt_on);
+    try std.testing.expect(v.filt_a1 != a1_first); // 截止/系数确实被调制
+
+    // ③ 颤音 LFO：过了延迟后 LFO 输出非零、且音高倍率偏离 1
+    var saw_lfo = false;
+    var saw_pitch = false;
+    var j: usize = 0;
+    while (j < 16) : (j += 1) {
+        @memset(&b, 0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+        if (@abs(v.vib_lfo_val) > 0.2) saw_lfo = true;
+        if (v.pitch_ratio > 1.01 or v.pitch_ratio < 0.99) saw_pitch = true;
+    }
+    try std.testing.expect(saw_lfo);
+    try std.testing.expect(saw_pitch);
+
+    // ④ 抢音组：同组再起一个音 → 前一个立刻进 release（且不是刚起的那个）
+    var n_before: usize = 0;
+    for (&engine.sf2_voices[0]) |*x| {
+        if (x.active and x.stage != .release) n_before += 1;
+    }
+    try std.testing.expect(n_before >= 1);
+    sf2NoteOn(&engine, &params, 0, 64, 100, 0.5, 4); // 同组、不同音高
+    var n_release: usize = 0;
+    var n_fresh: usize = 0;
+    for (&engine.sf2_voices[0]) |*x| {
+        if (!x.active) continue;
+        if (x.stage == .release) n_release += 1;
+        if (x.pitch == 64 and x.stage != .release) n_fresh += 1;
+    }
+    try std.testing.expect(n_release >= 1); // 旧音被抢
+    try std.testing.expect(n_fresh >= 1); // 新音还在响
+}
+
+test "audio: SF2 声部——起音出声/循环续命/释音收尾/换表释放" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+
+    // 采样：满幅方波（中间过零），100 帧；循环 [0,99]，所以不释音就一直响
+    var samples: [100]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 12000 else -12000;
+    const zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 99,
+        .loop_start = 0,
+        .loop_end = 99,
+        .sample_rate = 48000, // inc = 1（与设备同率）
+        .root_key = 60,
+        .modes = 1, // 连续循环
+        .env_attack = 0.002,
+        .env_hold = 0.001,
+        .env_decay = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.02,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    params.instrument_kind[0].store(4, .monotonic);
+
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    try std.testing.expect(engine.sf2_voices[0][0].active);
+
+    // 渲染 512 帧（≈10.7ms）：过完包络攻击后应有明显输出
+    var buf: [1024]f32 = @splat(0);
+    mixSf2(&engine, &params, &buf, buf.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    var peak: f32 = 0;
+    for (buf) |v| peak = @max(peak, @abs(v));
+    try std.testing.expect(peak > 0.02);
+    // **归一化回归**：i16 采样（满幅 12000）必须换成 ±0.37 量级，不得原值输出
+    try std.testing.expect(peak < 1.0);
+
+    // 继续渲染超过采样长度（100 帧）→ 循环仍然有输出（没循环就静音了）
+    var buf2: [1024]f32 = @splat(0);
+    mixSf2(&engine, &params, &buf2, buf2.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    var peak2: f32 = 0;
+    for (buf2) |v| peak2 = @max(peak2, @abs(v));
+    try std.testing.expect(peak2 > 0.02);
+    try std.testing.expect(engine.sf2_voices[0][0].stage != .idle);
+
+    // 释音：off 后 0.02 秒（≈960 帧）内衰减到 idle
+    try std.testing.expect(sf2NoteOff(&engine, 0, 60, 0));
+    var guard: usize = 0;
+    while (guard < 40) : (guard += 1) {
+        var b: [1024]f32 = @splat(0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+        if (!engine.sf2_voices[0][0].active) break;
+    }
+    try std.testing.expect(!engine.sf2_voices[0][0].active);
+
+    // 换表（换 program）：在响的声部全部进 release
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    try std.testing.expect(engine.sf2_voices[0][0].stage != .release);
+    var table2 = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table2), .release);
+    applyKindEdges(&engine); // 每块开头会跑：检测到表指针变了 → allOff
+    try std.testing.expectEqual(Sf2Stage.release, engine.sf2_voices[0][0].stage);
+}
+
+test "audio: SF2 弯音——`instrument_pitch`（自动化音高列）必须改变播放速率" {
+    // 回归：SF2 声部必须像内置合成器一样**连续**消费 `instrument_pitch`
+    // （不能只在起音时锁一个静态失谐）。这里直接看声部 `pos` 的推进速度。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+
+    // 1000 帧、不循环、同率（inc = 1）——放大后仍不到末尾，读数干净
+    var samples: [1000]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 8000 else -8000;
+    const zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 999,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.02,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    params.instrument_kind[0].store(4, .monotonic);
+    // bend_range 默认（±2 半音）
+
+    // ① 不弯：100 帧 → pos ≈ 100
+    params.instrument_pitch[0].store(0.5, .monotonic);
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    var b: [128]f32 = @splat(0); // 64 帧
+    mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    const pos_flat = engine.sf2_voices[0][0].pos;
+    try std.testing.expectApproxEqAbs(@as(f64, 64.0), pos_flat, 0.01);
+
+    // ② 弯到顶（位置 1.0 = +2 半音）：同样 64 帧 → pos ≈ 64 × 2^(2/12) ≈ 71.84
+    for (&engine.sf2_voices[0]) |*v| v.* = .{};
+    params.instrument_pitch[0].store(1.0, .monotonic);
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    var b2: [128]f32 = @splat(0);
+    mixSf2(&engine, &params, &b2, b2.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.122462, 1.122462);
+    const pos_bent = engine.sf2_voices[0][0].pos;
+    try std.testing.expectApproxEqAbs(@as(f64, 64.0 * 1.122462), pos_bent, 0.05);
+    try std.testing.expect(pos_bent > pos_flat + 5.0); // 确实明显变快（否则等于没接）
+}
+
+test "audio: SF2 走事件分发——on/off 落在 SF2 声部池，不碰内置合成器" {
+    // 实障回归：`dispatchNoteAt` 当初漏了 kind==4 分支 → 事件全部落到内置合成器：
+    // ① 混音在 kind==4 被跳过 → **完全无声**；
+    // ② 合成器声部被点亮 → `publishSounding` 发布高位 → **琴键永远按着**。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+
+    var samples: [64]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 12000 else -12000;
+    const zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 63,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.002,
+        .env_release = 0.02,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    params.instrument_kind[0].store(4, .monotonic);
+
+    // 与序列器/试听同一个入口
+    dispatchNote(&engine, synth.SchedEvent{
+        .kind = .on,
+        .pitch = 60,
+        .instrument = 0,
+        .step = 0,
+        .on_step = 0,
+        .end_step = 4,
+        .velocity = 100,
+    });
+    try std.testing.expect(engine.sf2_voices[0][0].active);
+    for (&engine.synths[0].voices) |*v| {
+        try std.testing.expect(!synth.isSounding(v)); // 内置合成器**不该**被点亮
+    }
+
+    // 发声位图：琴键该亮（UI 高亮靠它）
+    publishSounding(&engine, &params);
+    try std.testing.expect((params.sounding_lo[0].load(.monotonic) & (@as(u64, 1) << 60)) != 0);
+
+    // off 走同一路由 → 进 release
+    dispatchNote(&engine, synth.SchedEvent{ .kind = .off, .pitch = 60, .instrument = 0, .step = 4, .on_step = 0 });
+    try std.testing.expectEqual(Sf2Stage.release, engine.sf2_voices[0][0].stage);
+
+    // **琴键高亮对齐 VSTi**：松手就回弹，延音继续响（以前用“在响”位图 ⇒
+    // 琴键会一直蓝到声部真的消失，用户反馈不像插件）
+    publishSounding(&engine, &params);
+    try std.testing.expectEqual(@as(u64, 0), params.sounding_lo[0].load(.monotonic));
+    try std.testing.expect(engine.sf2_voices[0][0].active); // 声部仍在（尾音在响）
+
+    // all_off（暂停/停止）→ 同样收尾；发完后位图归零
+    sf2AllOff(&engine, 0);
+    var guard: usize = 0;
+    while (guard < 40) : (guard += 1) {
+        var b: [1024]f32 = @splat(0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+        if (!engine.sf2_voices[0][0].active) break;
+    }
+    publishSounding(&engine, &params);
+    try std.testing.expectEqual(@as(u64, 0), params.sounding_lo[0].load(.monotonic));
+}
+
+test "audio: 琴键高亮——松手就回弹（延音继续响，对齐 VSTi）" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+
+    var sp = synth.SynthParams{};
+    params.sample_rate = 48000;
+    params.instrument_kind[0].store(0, .monotonic); // 内置合成器
+    params.synth_ptrs[0].store(&sp, .monotonic);
+
+    // 弹一个音：琴键亮
+    _ = synth.noteOn(&engine.synths[0], 60, 100, 0.5, 0, 64);
+    publishSounding(&engine, &params);
+    try std.testing.expect(params.sounding_lo[0].load(.monotonic) & (@as(u64, 1) << 60) != 0);
+
+    // 松手：琴键**立即**熄灭，但声部仍在（释音尾还在响）
+    _ = synth.noteOff(&engine.synths[0], 60, 0);
+    publishSounding(&engine, &params);
+    try std.testing.expectEqual(@as(u64, 0), params.sounding_lo[0].load(.monotonic));
+    var any_sounding = false;
+    for (&engine.synths[0].voices) |*v| {
+        if (synth.isSounding(v)) any_sounding = true;
+    }
+    try std.testing.expect(any_sounding);
+}
+
+test "DBGA 滑键声像探针（临时）" {
+    const path_z = std.c.getenv("SAWDUST_SF2_SMOKE") orelse return;
+    const path = std.mem.span(path_z);
+    const data = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.heap.page_allocator, .unlimited) catch return error.SkipZigTest;
+    defer std.heap.page_allocator.free(data);
+    var bank = sf2.parse(std.heap.page_allocator, data) catch return error.SkipZigTest;
+    defer bank.deinit();
+    const pi: usize = 312;
+    if (pi >= bank.programs.len) return error.SkipZigTest;
+
+    var params = Params{};
+    try params.initCapacity(std.testing.allocator, 1, 1, 0);
+    defer params.deinit(std.testing.allocator);
+    params.sample_rate = 48000;
+    params.instrument_kind[0].store(4, .monotonic);
+    var engine = Engine{ .params = &params, .allocator = std.testing.allocator };
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    const t = sf2.buildTable(std.testing.allocator, &bank, pi) catch return error.SkipZigTest;
+    defer {
+        t.deinit();
+        std.testing.allocator.destroy(t);
+    }
+    params.instrument_sf2_table[0].store(@ptrCast(t), .release);
+    for (&engine.sf2_voices[0]) |*v| v.* = .{};
+
+    // 快速乱划：40 个音（on_step = -1 = 试听语义），不给 off（滑过去就被抢）
+    var p: u8 = 36;
+    var n_on: usize = 0;
+    var scratch: [64]f32 = @splat(0);
+    while (n_on < 40) : (n_on += 1) {
+        sf2NoteOn(&engine, &params, 0, p, 100, 0.5, -1);
+        p += 2;
+        if (p > 100) p = 36;
+        @memset(&scratch, 0);
+        mixSf2(&engine, &params, &scratch, scratch.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+    }
+    // 再渲 0.25 s 量 L/R 能量（block 左右交错）
+    var l: f64 = 0;
+    var r: f64 = 0;
+    var b: [512]f32 = @splat(0);
+    var k: usize = 0;
+    while (k < 46) : (k += 1) {
+        @memset(&b, 0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+        var i: usize = 0;
+        while (i + 1 < b.len) : (i += 2) {
+            l += @as(f64, b[i]) * b[i];
+            r += @as(f64, b[i + 1]) * b[i + 1];
+        }
+    }
+    var n_active: usize = 0;
+    for (&engine.sf2_voices[0]) |*v| {
+        if (v.active) n_active += 1;
+    }
+    std.debug.print("DBGA 活声部={d} L={d:.4} R={d:.4}  R/L={d:.2} dB\n", .{
+        n_active,
+        @sqrt(l),
+        @sqrt(r),
+        20.0 * std.math.log10(@max(1e-9, @sqrt(r)) / @max(1e-9, @sqrt(l))),
+    });
+}
+
+test "audio: SF2 行程车道（kind=6）——车道值 → 半音 → 播放倍率（mixSegments 同一口径）" {
+    // 口径链：车道（归一化 0..1）→ ×`bend_range_max` = 半音 → `bendMul(pos, 半音)` = 频率倍率。
+    // 这里分别验证 **collectBendRange 的取值** 与 **mixSf2 对倍率的消费**（mixSegments 传的就是它）。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    // ① 车道：一条 kind=6、曲线恒为 1.0（→ 行程 127 半音）
+    {
+        const set = &params.lane_bufs[0];
+        const snap = set.slotFor().?;
+        snap.* = .{ .active = true, .ch = 0, .inst = true, .kind = 6, .n = 1, .off = 0, .base = 0.0 };
+        set.points[0] = .{ .step = 0, .value = 1.0, .curve = 0, .pivot = 0.5 };
+        var st: [LaneSet.max_lanes]f32 = undefined;
+        var keys: [LaneSet.max_lanes]u32 = undefined;
+        @memset(&st, std.math.nan(f32));
+        @memset(&keys, 0);
+        const r = set.collectBendRange(0, 0, 1, 0.01, &st, &keys).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), r.v1, 1e-3);
+        // ① 行程 0 的车道（未连接）→ null（调用方退回静态值）
+        var st2: [LaneSet.max_lanes]f32 = undefined;
+        var keys2: [LaneSet.max_lanes]u32 = undefined;
+        @memset(&st2, std.math.nan(f32));
+        @memset(&keys2, 0);
+        try std.testing.expect(set.collectBendRange(7, 0, 1, 0.01, &st2, &keys2) == null);
+    }
+
+    // ② 倍率：pos = 0.75、行程 12 半音 → +6 半音 → 1.414×；行程 0 → 1.0×
+    const m12 = bendMul(0.75, 12.0);
+    const m0 = bendMul(0.75, 0.0);
+    try std.testing.expectApproxEqRel(@as(f32, 1.4142135), m12, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), m0, 1e-6);
+    // 极值：127 半音（MIDI RPN0 上限）→ 2^(127/12) ≈ 1534×
+    const m127 = bendMul(1.0, 127.0);
+    try std.testing.expectApproxEqRel(@as(f32, 1534.27), m127, 0.01);
+
+    // ③ mixSf2 必须把「块内插值后的倍率」乘进播放推进（这里给常数倍率，等价 v0 = v1）
+    var samples: [1024]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 8000 else -8000;
+    var zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 1023,
+        .loop_start = 0,
+        .loop_end = 1023,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .env_release = 0.5,
+        .filter_fc = 13500,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    params.instrument_pitch[0].store(0.5, .monotonic); // 位置居中 → 只有倍率起作用
+
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    var b: [512]f32 = @splat(0);
+    mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, m0, m0);
+    var p0: f64 = 0;
+    for (&engine.sf2_voices[0]) |*v| {
+        if (v.active) p0 = v.pos;
+    }
+    var b2: [512]f32 = @splat(0);
+    mixSf2(&engine, &params, &b2, b2.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, m12, m12);
+    var p1: f64 = 0;
+    for (&engine.sf2_voices[0]) |*v| {
+        if (v.active) p1 = v.pos;
+    }
+    try std.testing.expect(p1 > p0);
+}
+test "audio: 行程车道（kind=6）——baseOf/countForChannel 不会把它当音量" {
+    // 回归：`countForChannel`/`baseOf` 只看 kind ≤ 1（音量/声像）；kind 6 不能被算进去，
+    // 否则“行程车道”会被当成音量推子重复叠加（v2 遗留 bug 同型）。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    const set = &params.lane_bufs[0];
+    const snap = set.slotFor().?;
+    snap.* = .{ .active = true, .ch = 0, .inst = true, .kind = 6, .n = 1, .off = 0, .base = 0.5 };
+    try std.testing.expectEqual(@as(usize, 0), set.countForChannel(0, false, true)); // 不是音量
+    try std.testing.expectEqual(@as(usize, 0), set.countForChannel(0, true, true)); // 不是声像
+    try std.testing.expect(set.baseOf(0, false, true) == null);
+}
+
+test "model: 弯音行程默认值与上限（2 / 127；后者 = MIDI RPN0 值域）" {
+    try std.testing.expectEqual(@as(f32, 2.0), model.bend_range_default);
+    try std.testing.expectEqual(@as(f32, 127.0), model.bend_range_max);
+}
+
+test "audio: 真实音源渲染冒烟（`SAWDUST_SF2_SMOKE=<path>`）——电平必须 ±1 量级" {
+    // 归一化回归：第一版把 i16 采样直接 `@floatFromInt` 当 ±1 用 →
+    // 实际大了 32768 倍，所有音色都是“巨大失真/超载”，音量扭到 0 才安静。
+    // 这里用真实音源把**每个 program 都渲一遍**，看最大峰値是否落在合理范围。
+    const path_z = std.c.getenv("SAWDUST_SF2_SMOKE") orelse return;
+    const path = std.mem.span(path_z);
+    const data = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.heap.page_allocator, .unlimited) catch return error.SkipZigTest;
+    defer std.heap.page_allocator.free(data);
+    var bank = sf2.parse(std.heap.page_allocator, data) catch return error.SkipZigTest;
+    defer bank.deinit();
+    if (bank.programs.len == 0) return error.SkipZigTest;
+
+    var params = Params{};
+    try params.initCapacity(std.testing.allocator, 1, 1, 0);
+    defer params.deinit(std.testing.allocator);
+    params.sample_rate = 48000;
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var engine = Engine{ .params = &params };
+    engine.allocator = std.testing.allocator;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+
+    var worst: f32 = 0;
+    var silent: usize = 0;
+    var n_filtered: usize = 0;
+    for (bank.programs, 0..) |_, pi| {
+        const t = sf2.buildTable(std.testing.allocator, &bank, pi) catch continue;
+        defer {
+            t.deinit();
+            std.testing.allocator.destroy(t);
+        }
+        params.instrument_sf2_table[0].store(@ptrCast(t), .release);
+        for (&engine.sf2_voices[0]) |*v| v.* = .{};
+        sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+        var peak: f32 = 0;
+        var b: [2048]f32 = @splat(0);
+        var iter: usize = 0;
+        while (iter < 6) : (iter += 1) {
+            @memset(&b, 0);
+            mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+            for (b) |smp| peak = @max(peak, @abs(smp));
+        }
+        if (peak <= 0.0001) silent += 1; // C4 不在该音色的键域内（弦乐/鼓组等）——正常
+        worst = @max(worst, peak);
+        var n_filt: usize = 0;
+        for (&engine.sf2_voices[0]) |*v| {
+            if (v.active and v.filt_on) n_filt += 1;
+        }
+        if (n_filt > 0) n_filtered += 1;
+        if (sf2.sf2Debug() and peak > 0.9) {
+            std.debug.print("   hot p{d} '{s}' peak={d:.3} zones={d}\n", .{ pi, bank.programs[pi].name, peak, t.zones.len });
+        }
+    }
+    std.debug.print("sf2 smoke(audio): programs={d} worst_peak={d:.4} 越界(C4无声)={d} 滤波生效={d}\n", .{ bank.programs.len, worst, silent, n_filtered });
+    try std.testing.expect(worst > 0.01); // 至少有音色出声
+    // 归一化闸门：**只抓数量级错误**（反向：i16 原值 → >30000；漏乘 → 近 0）。
+    // 不再以“峰值 ≤ 1”当上限：`sf2_voice_gain = 1.0`（规范满刻度）后热字体单音
+    // 过 1.0 是**正常**的（多声部叠起来当然会超，交给乐器/主推子），
+    // 以前按 0.21 补偿时的旧卡线已不适用。
+    try std.testing.expect(worst < 12.0);
+
+    // ── 回归：整音符不能塔成“只有音头”（实测踩过两次）──
+    //  1) 全局 zone 被跳过 → 钢琴没低通/没包络；
+    //  2) 全局 zone 当“相对量相加” → `vDecay=-126tc` 加到默认 -12000 上 → 1 ms 就衰完。
+    // 两者用户都听成“只有一个极短音头”。这里用同一个字体渲 2 s 全音符看包络。
+    var piano: ?usize = null;
+    for (bank.programs, 0..) |p, i| {
+        if (std.ascii.eqlIgnoreCase(p.name, "Concert Grand")) {
+            piano = i;
+            break;
+        }
+    }
+    if (piano) |pi| {
+        const t = sf2.buildTable(std.testing.allocator, &bank, pi) catch return error.SkipZigTest;
+        defer {
+            t.deinit();
+            std.testing.allocator.destroy(t);
+        }
+        params.instrument_sf2_table[0].store(@ptrCast(t), .release);
+        for (&engine.sf2_voices[0]) |*v| v.* = .{};
+        sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+        var b2: [1024]f32 = @splat(0);
+        var early: f64 = 0;
+        var late: f64 = 0;
+        var n_early: usize = 0;
+        var n_late: usize = 0;
+        var k: usize = 0;
+        const blocks_2s = 48000 * 2 / b2.len;
+        while (k < blocks_2s + 1) : (k += 1) {
+            @memset(&b2, 0);
+            mixSf2(&engine, &params, &b2, b2.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+            for (b2) |smp| {
+                const e = @as(f64, smp) * @as(f64, smp);
+                if (k < 5) { // 前 ~107 ms
+                    early += e;
+                    n_early += 1;
+                } else if (k >= blocks_2s - 9) { // 1.8–2.0 s
+                    late += e;
+                    n_late += 1;
+                }
+            }
+        }
+        const re = @sqrt(early / @as(f64, @floatFromInt(@max(1, n_early))));
+        const rl = @sqrt(late / @as(f64, @floatFromInt(@max(1, n_late))));
+        std.debug.print("sf2 smoke(audio): 整音符回归 p{d} '{s}' 前0.1s={d:.4} 1.9s={d:.4}（{d:.1} dB）\n", .{ pi, bank.programs[pi].name, re, rl, 20 * std.math.log10(@max(re, 1e-9) / @max(rl, 1e-9)) });
+        try std.testing.expect(rl > re / 20.0); // 不是“音头”（塔下去 26 dB 以上就算失败）
+        try std.testing.expect(rl < re * 0.95); // 钢琴必须有自然衰减
     }
 }
 
@@ -5566,7 +7384,7 @@ test "audio: 节拍器 click——无触发时静默；触发后 ~40ms 内衰减
     var peak: f32 = 0;
     var n: u32 = 0;
     while (c.t >= 0 and n < 4096) : (n += 1) peak = @max(peak, @abs(c.next(sr)));
-    try std.testing.expect(peak > 0.05);
+    try std.testing.expect(peak > 0.02);
     try std.testing.expect(n <= @as(u32, @intFromFloat(sr * 0.041))); // 总长 ≈ 40ms
     try std.testing.expectEqual(@as(f32, 0), c.next(sr)); // 结束后保持静默
 

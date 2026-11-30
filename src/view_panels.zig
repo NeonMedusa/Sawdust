@@ -13,6 +13,9 @@ pub fn drawHistory(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     const list_y = y + util.title_h;
     const list_h = h - util.title_h;
     const n: usize = app.history.items.len;
+    // 滚动条占位：有滚动条时行命中/绘制都让出 7px（否则点滚动条会同时选中下面的行）
+    const hist_content_h: i32 = @intCast(n * @as(usize, @intCast(item_h)));
+    const sb_w: i32 = if (hist_content_h > list_h) 7 else 0;
 
     // 裁剪（列表滚动时不画出边界）
     {
@@ -32,7 +35,7 @@ pub fn drawHistory(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     i + 1,
                     app.history.items[i].label,
                 }) catch app.history.items[i].label;
-                if (ui.listItem(1000 + i, label, x + 1, iy, w - 2, item_h, is_current, i % 2 == 1, null, null)) {
+                if (ui.listItem(1000 + i, label, x + 1, iy, w - 2 - sb_w, item_h, is_current, i % 2 == 1, null, null)) {
                     // 点击条目 = 跳转到该状态（等价于连续撤销/重做）
                     if (app.jumpHistory(i)) {
                         app.setToastWith("历史：{s}", .{app.historyLabel()});
@@ -44,11 +47,11 @@ pub fn drawHistory(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
         }
 
         // 滚动（滚轮）
-        const content_h: i32 = @intCast(n * @as(usize, @intCast(item_h)));
+        const content_h: i32 = hist_content_h;
         if (ui.hitRect(x, list_y, w, list_h)) {
             app.panels.history_scroll = std.math.clamp(app.panels.history_scroll - util.scrollDelta(ui), 0, @max(0, content_h - list_h));
         }
-        ui.drawScrollbar(x + w - 6, list_y, 5, list_h, app.panels.history_scroll, content_h, list_h);
+        _ = ui.scrollbarV(Ui.idOf("history_list", 0), x + w - 6, list_y, 5, list_h, &app.panels.history_scroll, content_h, list_h);
     }
 
     // 自动跟随：**当前条目变化时**滚到它（新操作/撤销后立即可见）。
@@ -88,6 +91,9 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     const pat_count: usize = app.pattern_items.items.len;
     const n_items: usize = if (audio_tab) app.audio_styles.items.len else pat_count;
     const scroll: *i32 = if (audio_tab) &app.panels.audio_scroll else &app.panels.pattern_scroll;
+    // 滚动条占位（有滚动条时行让出 7px；否则点滚动条会同时选中行）
+    const pat_content_h: i32 = @intCast(n_items * @as(usize, @intCast(item_h)));
+    const sb_w: i32 = if (pat_content_h > list_h) 7 else 0;
 
     // 列表 + 滚动条：**作用域块内** pushClip/popClip——
     // defer 是函数级作用域，若挂到函数末尾会把“添加样式”按钮也裁掉（实测 bug：按钮不可见，
@@ -117,12 +123,12 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                         const prev_my = ui.mouse_y;
                         if (in_add_row) ui.mouse_y = -100000;
                         defer ui.mouse_y = prev_my;
-                        if (ui.listItem(3000 + i, txt, x + 1, iy, w - 2, item_h, asel, false, null, null) and !in_add_row) {
+                        if (ui.listItem(3000 + i, txt, x + 1, iy, w - 2 - sb_w, item_h, asel, false, null, null) and !in_add_row) {
                             app.audio_style_sel = @intCast(i); // 单击选中待放置
                         }
-                        if (util.hitUI(ui, x + 1, iy, w - 2, item_h) and ui.mouse_double and !in_add_row) app.openWaveForStyle(i);
+                        if (util.hitUI(ui, x + 1, iy, w - 2 - sb_w, item_h) and ui.mouse_double and !in_add_row) app.openWaveForStyle(i);
                         // 右键 → 重命名/删除菜单（与音符样式同款）
-                        if (util.hitUI(ui, x + 1, iy, w - 2, item_h) and ui.mouse_right_pressed and !in_add_row) {
+                        if (util.hitUI(ui, x + 1, iy, w - 2 - sb_w, item_h) and ui.mouse_right_pressed and !in_add_row) {
                             app.panels.ctx_audio_style = i;
                             app.panels.ctx_aud_x = ui.mouse_x;
                             app.panels.ctx_aud_y = ui.mouse_y;
@@ -140,7 +146,7 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     const prev_my = ui.mouse_y;
                     if (in_add_row) ui.mouse_y = -100000;
                     defer ui.mouse_y = prev_my;
-                    if (ui.listItem(2000 + i, app.pattern_items.items[i], x + 1, iy, w - 2, item_h, selected, i % 2 == 1, null, null) and !in_add_row) {
+                    if (ui.listItem(2000 + i, app.pattern_items.items[i], x + 1, iy, w - 2 - sb_w, item_h, selected, i % 2 == 1, null, null) and !in_add_row) {
                         app.sel.pattern = @intCast(i);
                         // 钢琴卷帘开着时，点击样式 = 切换编辑对象（与“点片段→选样式”闭环）
                         // 换样式 = 规则 2 v2：锚 = 离游标最近（窗随游标）；点同一样式不动锚
@@ -154,13 +160,13 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     }
                 }
                 // 双击样式 → 打开钢琴卷帘（按钮行内不响应）
-                if (!in_add_row and ui.mouse_double and ui.hitRect(x + 1, iy, w - 2, item_h)) {
+                if (!in_add_row and ui.mouse_double and ui.hitRect(x + 1, iy, w - 2 - sb_w, item_h)) {
                     app.sel.pattern = @intCast(i);
                     // 锚：换样式 → 离游标最近；同一样式 → 保留（openPiano 内部）
                     app.openPiano(@intCast(i));
                 }
                 // 右键样式 → 重命名/删除菜单（位置快照；与机架右键同一模式）
-                if (!in_add_row and ui.mouse_right_pressed and ui.hitRect(x + 1, iy, w - 2, item_h)) {
+                if (!in_add_row and ui.mouse_right_pressed and ui.hitRect(x + 1, iy, w - 2 - sb_w, item_h)) {
                     app.panels.ctx_pattern = i;
                     app.panels.ctx_pat_x = ui.mouse_x;
                     app.panels.ctx_pat_y = ui.mouse_y;
@@ -170,11 +176,11 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             if (iy > list_y + list_h) break;
         }
 
-        const content_h: i32 = @intCast(n_items * @as(usize, @intCast(item_h)));
+        const content_h: i32 = pat_content_h;
         if (ui.hitRect(x, list_y, w, list_h)) {
             scroll.* = std.math.clamp(scroll.* - util.scrollDelta(ui), 0, @max(0, content_h - list_h));
         }
-        ui.drawScrollbar(x + w - 6, list_y, 5, list_h, scroll.*, content_h, list_h);
+        _ = ui.scrollbarV(Ui.idOf("pattern_list", 0), x + w - 6, list_y, 5, list_h, scroll, content_h, list_h);
     }
 
     // 底部：“＋ 添加样式”按钮（仅音符页；下/左/右贴边；列表满时显示提示文本）

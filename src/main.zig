@@ -45,6 +45,7 @@ const font_info = @import("font_info.zig");
 const audio_pref = @import("audio_pref.zig");
 const view_plugins = @import("view_plugins.zig");
 const plugin_db = @import("plugin_db.zig");
+const soundfont_db = @import("soundfont_db.zig");
 const vst_scan_mod = @import("vst_scan.zig");
 const app_mod = @import("app.zig");
 const fx = @import("effects.zig");
@@ -131,7 +132,7 @@ pub fn main(init: std.process.Init) !u8 {
     // 建窗前还不知道真实 DPI，所以先开一个“物理 1280×760”，拿到 scale 后再校正。
     win.setClientSizeLogical(1280, 760, dpi_res.scale);
 
-    var app = App{ .allocator = allocator };
+    var app = App{ .allocator = allocator, .sf2_cache = .{ .allocator = allocator } };
     app.attachIo(io); // 0.17：异步导入的 worker 用 futex 等活，需要进程 Io
     app.initQueues(); // 队列缓冲清零（`Ring.buf` 用 `undefined` 默认值省 .rodata 体积）
     app.initAudioCapacity() catch {}; // 音频容量数组（池化：乐器/通道/效果槽动态容量）
@@ -153,8 +154,13 @@ pub fn main(init: std.process.Init) !u8 {
     if (pluginDataRoot(&app)) |pdr| {
         app.plugin_cfg = plugin_db.Config.load(io, allocator, pdr);
         app.plugin_cache = plugin_db.Cache.load(io, allocator, pdr);
+        // 音色库（.sf2）：只加载元数据缓存（扫描配置复用插件管理器那份）。
+        // ⚠ 缓存文件不存在时也要给一个**空缓存**——否则首次扫描的结果无处可写（踩过）。
+        app.sf2_lib = soundfont_db.Cache.load(io, allocator, pdr) orelse
+            soundfont_db.Cache{ .arena = std.heap.ArenaAllocator.init(allocator) };
     }
     defer app.deinitPluginDb();
+    defer app.deinitSf2Lib();
     // 隐藏开关 `--scan-plugins`：启动后立刻跑一次插件扫描（无需点 UI；用于修缓存/自动化验证）
     if (hasCliArg(init, "--scan-plugins")) {
         app.plugin_mgr.open = true;
@@ -845,6 +851,10 @@ pub fn main(init: std.process.Init) !u8 {
             app.params.instrument_pan[i].store(if (has) app.instruments.items[i].pan else 0.5, .monotonic);
             // 乐器弯音位置（0..1；0.5 = 不弯）——音高自动化的静态基线
             app.params.instrument_pitch[i].store(if (has) app.instruments.items[i].pitch else 0.5, .monotonic);
+            app.params.instrument_bend_range[i].store(
+                if (has) std.math.clamp(app.instruments.items[i].bend_range, 0.0, model.bend_range_max) else model.bend_range_default,
+                .monotonic,
+            );
             // 混音通道路由（`mixer` 已是 0 起；**按实际通道数**钳制——
             // 否则通道数减少后旧值会指向不存在的通道，实测 bug）
             const n_ch: u32 = @intCast(app.mixer_channels_state.items.len);
@@ -855,18 +865,20 @@ pub fn main(init: std.process.Init) !u8 {
             app.params.instrument_channel[i].store(ch, .monotonic);
             // MIDI 通道（-1 = 无）：VSTi 事件按它写进 `channel`（多通道插件必需）
             app.params.instrument_midi_channel[i].store(if (inst) |it| it.midi_channel else -1, .monotonic);
-            // **弯音参数解析**（UI 线程；通道变化时重查）：VST3 的 pitch bend = 参数，
+            // **弯音参数解析**（UI 线程；通道变化 / 还没查到 → 节流重试）：VST3 的 pitch bend = 参数，
             // `IMidiMapping(kPitchBend)` 给出参数 id；查不到 → 0（不支持，车道保留但不驱动）。
             if (inst) |it| {
                 if (it.kind == .vst3) {
                     if (it.plugin) |pl| {
                         const ch_now: u8 = @intCast(std.math.clamp(@max(it.midi_channel, 0), 0, 15));
-                        if (pl.pitch_ch != ch_now) pl.queryPitchParam(ch_now);
+                        pl.maybeQueryPitchParam(ch_now);
                     }
                 }
             }
             // 乐器类型 + 鼓组层槽位（kind 边沿会在音频侧触发全释音）
             app.params.instrument_kind[i].store(if (inst) |it| @backingInt(it.kind) else 0, .monotonic);
+            // SF2：播放表指针（表由 App 在换库/换 program 时重建）
+            app.params.instrument_sf2_table[i].store(if (inst) |it| it.sf2_table else null, .monotonic);
             // VST3 乐器实例（kind == 2；帧末 syncInstrumentPlugins 惰性加载/发布）
             app.params.instrument_plugin[i].store(if (inst) |it| it.plugin else null, .monotonic);
             // 鼓组池惰性分配 / 清理挂起（池随乐器生存；删除/装载由帧末回收）
@@ -1343,6 +1355,9 @@ pub fn main(init: std.process.Init) !u8 {
             app.pending_plugin_file_pick = false;
             pickPluginFile(&app, &win);
         }
+        // 音色库（.sf2）：**复用同一套文件夹/单文件配置**——不用单独的添加入口；
+        // 只要在管理器里加文件夹/文件，扫描就会顺带把 `.sf2` 收进来。
+        pumpSf2Scan(&app, io);
         if (app.pending_scan_start) {
             app.pending_scan_start = false;
             startPluginScan(&app, io);
@@ -1350,6 +1365,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (app.pending_scan_cancel) {
             app.pending_scan_cancel = false;
             cancelPluginScan(&app);
+            cancelSf2Scan(&app);
         }
         if (app.pending_relocate_instrument) |ri| {
             app.pending_relocate_instrument = null;
@@ -1369,6 +1385,11 @@ pub fn main(init: std.process.Init) !u8 {
         if (app.pending_load_sample) |pls| {
             app.pending_load_sample = null;
             loadSampleDialog(&app, &win, pls.instrument, pls.pitch, pls.layer);
+        }
+        // SF2：面板「浏览…」→ 选音色库文件
+        if (app.pending_sf2_pick) |si| {
+            app.pending_sf2_pick = null;
+            pickSf2File(&app, si);
         }
         if (app.pending_relocate_effect) |re| {
             app.pending_relocate_effect = null;
@@ -1393,10 +1414,29 @@ pub fn main(init: std.process.Init) !u8 {
                 if (app.plugin_cfg) |*cfg| cfg.save(io, pdr) catch app.setToast("插件配置保存失败");
             }
         }
+        // 音色库配置落盘（已并入插件配置，无需单独存）
+        // 音色库列表变了 → 重建预设库（左栏的"音色库行"）
+        if (app.sf2_lib_dirty) {
+            app.sf2_lib_dirty = false;
+            scanPresets(&app, io);
+        }
         // 4.4c) VST3 插件槽同步：退役实例回收 + 惰性加载（导入/撤销恢复后）
         syncPluginSlots(&app);
         // 4.4d) VST3 乐器实例同步（惰性加载 + 编辑器编辑轮询）
         syncInstrumentPlugins(&app);
+        // 4.4d-2) SF2 乐器：惰性加载/重试 + 退役播放表回收
+        syncSf2Instruments(&app, io);
+        // 4.4d-3) SF2 面板试听：松手 / 面板关闭 / 切到别的乐器 → 立刻送 off（防挂音）
+        if (app.sf2_audition) |a| {
+            const keep = app.synth_win.open and switch (app.synth_win.target) {
+                .instrument => |ii| ii == @as(i32, @intCast(a.inst)),
+                else => false,
+            };
+            if (!ui.mouse_down or !keep) {
+                app.auditionOffInst(@intCast(a.inst), a.pitch);
+                app.sf2_audition = null;
+            }
+        }
         app.syncKitLayerPlugins();
         app.pollImports(); // P2：收尾已完成的异步导入（必须在 rebuildAudioTable 之前）
         app.rebuildAudioTable();
@@ -1582,6 +1622,7 @@ fn scanPresets(app: *App, io: std.Io) void {
     app.preset_lib.deinit(app.allocator);
     app.preset_lib = preset_mod.scan(io, app.allocator, root) catch .{};
     appendVst3Categories(app); // 扫描缓存里的 VST3 乐器 → 合成分类
+    app.appendSf2LibraryCategories(); // 已扫描的音色库 → 每本一行（`sf2:<路径>`）
     // 浏览器分类索引钳制（库变化后可能越界）
     const n_cat = app.preset_lib.categories.items.len;
     if (n_cat == 0) {
@@ -1636,6 +1677,11 @@ fn loadPreset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choice: P
     if (cat >= cats.len) return;
     const c = &cats[cat];
     const plugin = c.name;
+    // SF2 家族（通用行 `sf2` 或库行 `sf2:<路径>`）：直接建/换乐器（选音色 = 一次点击）
+    if (preset_mod.isSf2Category(plugin)) {
+        applySf2Choice(app, intent, cat, choice);
+        return;
+    }
     // VST3 乐器分类：独立流程（路径解析/状态应用/新建或切换）
     if (preset_mod.vst3CidFromCategory(plugin) != null) {
         loadVst3Preset(app, io, intent, cat, choice);
@@ -1667,6 +1713,7 @@ fn loadPreset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choice: P
             .create_kit_layer => |ref| addLayerChoice(app, ref, null, ""),
             .create_effect, .replace_effect => app.setToast("请选效果器分类（fx_* / VST3 效果）"),
         },
+        .sf2_program => app.setToast("该分类不支持音色条目"), // 非 SF2 分类不会发这个选择
         .preset => |idx| {
             if (idx >= c.presets.items.len) return;
             // 内置分类：层只接受减法（鼓组禁自嵌套；VST3 分类走上方独立流程）
@@ -1706,6 +1753,91 @@ fn loadPreset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choice: P
     }
 }
 
+/// SF2：按预设面板的选择**建/换**一个乐器。
+/// - 通用行（分类 `sf2`，`.default`）→ 未选库的 SF2 乐器（面板里点「浏览…」选文件）；
+/// - 库行（分类 `sf2:<路径>`）→ 加载库里的音色（`.default` = 第一个音色，
+///   `.sf2_program = i` = 第 i 个）；乐器名自动命名成 `音色名（库名）`。
+/// SF2 **没有"保存预设"**（面板只有音量/声像/音高，且随工程存档）。
+fn applySf2Choice(app: *App, intent: PresetIntent, cat: usize, choice: PresetChoice) void {
+    const cats = app.preset_lib.categories.items;
+    if (cat >= cats.len) return;
+    const c = &cats[cat];
+    // 鼓组层不支持 SF2（v1：SF2 只作为乐器）
+    switch (intent) {
+        .create_kit_layer => {
+            app.setToast("SF2 暂不支持作为鼓组层");
+            return;
+        },
+        .replace => |t| switch (t) {
+            .kit_layer_replace => {
+                app.setToast("SF2 暂不支持作为鼓组层");
+                return;
+            },
+            else => {},
+        },
+        else => {},
+    }
+
+    // 库行 → 找到缓存里的那本库 + 选中的音色
+    const font_path: ?[]const u8 = c.sf2_font;
+    var bank: u16 = 0;
+    var program: u16 = 0;
+    var program_name: []const u8 = "";
+    var font_name: []const u8 = "";
+    if (font_path) |fp| {
+        const fnt = app.sf2LibFind(fp) orelse {
+            app.setToast("音色库已不在列表里——请在插件管理中重新扫描");
+            return;
+        };
+        const idx: usize = switch (choice) {
+            .default, .preset => 0,
+            .sf2_program => |i| i,
+        };
+        if (idx >= fnt.programs.len) return;
+        const p = fnt.programs[idx];
+        bank = p.bank;
+        program = p.preset;
+        program_name = p.name;
+        font_name = fnt.name;
+    }
+
+    // 建新 or 应用到现有乐器
+    var target_idx: i32 = -1;
+    switch (intent) {
+        .create_instrument => target_idx = app.addInstrumentSf2(),
+        .replace => |t| switch (t) {
+            .instrument => |ii| target_idx = ii,
+            else => return,
+        },
+        .change_instrument => |ii| target_idx = ii,
+        else => return,
+    }
+    if (target_idx < 0 or target_idx >= @as(i32, @intCast(app.instruments.items.len))) return;
+    const ti: usize = @intCast(target_idx);
+    // 换/建：先切成 SF2（旧类型内容由 changeInstrumentKind 负责释放）
+    if (app.instruments.items[ti].kind != .sf2) _ = app.changeInstrumentKind(ti, .sf2, false);
+    const inst = &app.instruments.items[ti];
+
+    if (font_path) |fp| {
+        var rbuf: [640]u8 = undefined;
+        const resolved = app.resolveAudioPath(fp, &rbuf) orelse fp;
+        if (!std.mem.eql(u8, inst.sf2Path(), resolved)) {
+            app.sf2Detach(ti);
+            inst.setSf2Path(resolved);
+        }
+        inst.sf2_bank = bank;
+        inst.sf2_program = program;
+        // 乐器名 = `音色名（库名）`（机架里一眼可读；以前全叫 "SF2 乐器"）
+        var nb: [128]u8 = undefined;
+        const nm = std.fmt.bufPrint(&nb, "{s}（{s}）", .{
+            if (program_name.len > 0) program_name else "音色",
+            if (font_name.len > 0) font_name else std.fs.path.basename(fp),
+        }) catch "";
+        if (nm.len > 0) _ = app.setInstrumentName(ti, nm);
+    }
+    app.commitHistory(if (font_path != null) "加载音色" else "添加 SF2 乐器");
+}
+
 /// VST3 乐器分类的预设加载/新建（路径解析：扫描缓存 CID → dll → 活实例 →
 /// 预设 last_path；状态解码后：同插件直恢复/换插件存 pending 帧末应用）。
 fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choice: PresetChoice) void {
@@ -1719,6 +1851,7 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
     var file_buf: ?std.json.Parsed(preset_mod.File) = null;
     defer if (file_buf) |*p| p.deinit();
     switch (choice) {
+        .sf2_program => app.setToast("该分类不支持音色条目"),
         .default => {},
         .preset => |idx| {
             if (idx >= c.presets.items.len) return;
@@ -1734,11 +1867,12 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
     const file: ?*const preset_mod.File = if (file_buf) |*p| &p.value else null;
     const is_default = switch (choice) {
         .default => true,
-        .preset => false,
+        .preset, .sf2_program => false,
     };
     const patch_name: []const u8 = switch (choice) {
         .default => "（默认音色）",
         .preset => |idx| c.presets.items[idx],
+        .sf2_program => "（默认音色）",
     };
     const label = app.presetCategoryLabel(id);
 
@@ -2014,16 +2148,18 @@ fn loadFxPreset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choice:
     const kind = app_mod.fxKindFromCategory(id) orelse return;
     const is_default = switch (choice) {
         .default => true,
-        .preset => false,
+        .preset, .sf2_program => false,
     };
     const patch_name: []const u8 = switch (choice) {
         .default => "",
         .preset => |idx| c.presets.items[idx],
+        .sf2_program => "",
     };
 
     var file_buf: ?std.json.Parsed(preset_mod.File) = null;
     defer if (file_buf) |*p| p.deinit();
     switch (choice) {
+        .sf2_program => {},
         .default => {},
         .preset => |idx| {
             if (idx >= c.presets.items.len) return;
@@ -2279,6 +2415,18 @@ fn savePreset(app: *App, io: std.Io, source: PresetSaveSource, raw_name: []const
             if (vst3_target) |t| {
                 saveVst3Preset(app, io, root, t, clean, overwrite);
                 return;
+            }
+            // SF2 乐器：**不支持保存预设**（面板只有音量/声像/音高，且随工程存档）
+            switch (target) {
+                .instrument => |i| {
+                    if (i >= 0 and i < @as(i32, @intCast(app.instruments.items.len)) and
+                        app.instruments.items[@intCast(i)].kind == .sf2)
+                    {
+                        app.setToast("SF2 乐器不存预设——选音色请用预设面板里的音色库列表");
+                        return;
+                    }
+                },
+                else => {},
             }
             const params = app.resolvePresetTarget(target) orelse {
                 app.setToast("保存目标已不存在");
@@ -3101,7 +3249,7 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
         // 否则曲线每帧把 `bpm` 写回曲线值 → 拖动只有数字在动、声音不跟（用户实测的“老问题”）。
         // 松手后 main 帧首的 `clearAutoDrag` 把它交还给曲线。
         if (bpm_dragging) app.beginAutoDrag(.{ .kind = .tempo });
-        const edited = ui.dragNumberBpm(350, x, by, 56, bh, &shown, model.bpm_min, model.bpm_max, Ui.drag_px_per_unit, num_color);
+        const edited = ui.dragNumberBpm(350, x, by, 56, bh, &shown, model.bpm_min, model.bpm_max, Ui.drag_px_per_unit, num_color, null);
         if (edited and shown != shown_before) {
             app.setDocBpmManual(shown); // 拖动中立即生效；松手回曲线，文档值 = 恢复值
             app.history_pending = "调整 BPM"; // 松手时 coalesce 提交
@@ -3979,7 +4127,7 @@ fn pickPluginFile(app: *App, win: *window.Window) void {
         app.setToast("数据目录不可用");
         return;
     }
-    app.requestPick(.{ .kind = .open, .use_ = .plugin_file, .title = "选择 VST3 插件文件", .filter = filedialog.vst3_filter });
+    app.requestPick(.{ .kind = .open, .use_ = .plugin_file, .title = "选择插件或音色库文件", .filter = filedialog.plugin_or_sf2_filter });
 }
 
 /// 把选到的插件文件加入扫描配置
@@ -3988,7 +4136,13 @@ fn addPluginFilePath(app: *App, path: []const u8) void {
     const added = cfg.addFile(path) catch false;
     if (added) {
         app.plugin_cfg_dirty = true;
-        app.setToastWith("已添加插件文件（重新扫描后出现在结果中）：{s}", .{std.fs.path.basename(path)});
+        // `.sf2` 是可增量解析的资源 → 立刻排队扫描（VST3 仍需手动点「开始扫描」）
+        if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".sf2")) {
+            app.setToastWith("已添加音色库：{s}（正在扫描…）", .{std.fs.path.basename(path)});
+            startSf2Scan(app);
+        } else {
+            app.setToastWith("已添加插件文件（重新扫描后出现在结果中）：{s}", .{std.fs.path.basename(path)});
+        }
     } else {
         app.setToast("该文件已在列表中");
     }
@@ -4104,10 +4258,48 @@ fn dispatchPick(app: *App, io: std.Io, use_: app_mod.PickUse, path: []const u8) 
         .plugin_folder => addPluginFolderPath(app, path),
         .plugin_file => addPluginFilePath(app, path),
         .load_sample => |u| applySamplePath(app, u.instrument, u.pitch, u.layer, path),
+        .sf2_file => |u| applySf2Path(app, u.index, path),
         .relocate_instrument => |u| app.relocateInstrument(@intCast(u.index), path),
         .relocate_effect => |u| app.relocateEffect(u.ch, u.slot, path),
         .font_file => app.setFontPath(path), // 换字体：帧首重建字形图集（不用重启）
     }
+}
+
+/// SF2：帧末驱动加载（缓存命中→立即挂；否则**投给后台线程**，UI 不卡）。
+/// 读盘/解析在 `sf2_loader.Job` 的 worker 里做；这里只做 stat + 缓存查找（毫秒级）。
+fn syncSf2Instruments(app: *App, io: std.Io) void {
+    app.pollSf2Load();
+    app.pollSf2Retired();
+    app.tickSf2Retry();
+    if (app.sf2_job != null) return; // 正在加载：不投新任务（一次一本）
+    const idx = app.sf2NextWantingLoad() orelse return;
+    loadSf2Bank(app, io, idx);
+}
+
+/// 缓存命中 → 同步挂上；未命中 → 投后台任务（本帧就返回，UI 继续跑）
+fn loadSf2Bank(app: *App, io: std.Io, idx: usize) void {
+    if (idx >= app.instruments.items.len) return;
+    const stored = app.instruments.items[idx].sf2Path();
+    if (stored.len == 0) return;
+    var rbuf: [640]u8 = undefined;
+    const abs = app.resolveAudioPath(stored, &rbuf) orelse stored;
+
+    // 缓存键 = 路径 + 大小 + 修改时间（文件被替换 → 重新解析）
+    const stat = std.Io.Dir.cwd().statFile(io, abs, .{}) catch {
+        app.sf2Fail(idx);
+        return;
+    };
+    var kb: [640]u8 = undefined;
+    const key = std.fmt.bufPrint(&kb, "{s}|{d}|{d}", .{ abs, stat.size, stat.mtime.nanoseconds }) catch {
+        app.sf2Fail(idx);
+        return;
+    };
+    if (app.sf2_cache.ref(key)) |bank| {
+        app.sf2Attach(idx, bank, key);
+        return;
+    }
+    // 未命中：丢给后台线程（几百 MB 的读盘 + 解析不能卡 UI）
+    _ = app.sf2StartLoad(idx, io, abs, key);
 }
 
 /// 系统拖入文件的分发（**只有两片区域**）：
@@ -4181,6 +4373,32 @@ fn loadSampleDialog(app: *App, win: *window.Window, instrument: i32, pitch: u8, 
     });
 }
 
+/// SF2 乐器面板「浏览…」：选音色库文件
+fn pickSf2File(app: *App, index: usize) void {
+    if (index >= app.instruments.items.len) return;
+    app.requestPick(.{
+        .kind = .open,
+        .use_ = .{ .sf2_file = .{ .index = index } },
+        .title = "选择 SF2 音色库",
+        .filter = filedialog.sf2_filter,
+        .start_dir = app.instruments.items[index].sf2Path(),
+    });
+}
+
+/// 选到音色库文件：写入路径 → 提交历史 → 帧末惰性加载（`syncSf2Instruments`）
+fn applySf2Path(app: *App, index: usize, path: []const u8) void {
+    if (index >= app.instruments.items.len) return;
+    const inst = &app.instruments.items[index];
+    if (inst.kind != .sf2) return;
+    app.sf2Detach(index); // 换库：旧引用/表释放
+    inst.setSf2Path(path);
+    inst.sf2_bank = 0;
+    inst.sf2_program = 0;
+    // 未扫描过的手选库：顺手登记进缓存（左栏立刻出现这一行）
+    rememberSf2Font(app, path);
+    app.commitHistory("选择 SF2 音色库");
+}
+
 /// 把选到的采样装到鼓垫（换采样 / 新增层）
 fn applySamplePath(app: *App, instrument: i32, pitch: u8, layer: ?usize, path: []const u8) void {
     if (layer) |li| {
@@ -4202,7 +4420,12 @@ fn applySamplePath(app: *App, instrument: i32, pitch: u8, layer: ?usize, path: [
 
 fn relocateInstrumentDialog(app: *App, win: *window.Window, ii: usize) void {
     _ = win;
-    app.requestPick(.{ .kind = .open, .use_ = .{ .relocate_instrument = .{ .index = ii } }, .title = "重新定位 VST3 乐器插件", .filter = filedialog.vst3_filter });
+    // SF2 乐器：选音色库（.sf2）；VST3：选插件（.vst3）
+    const is_sf2 = ii < app.instruments.items.len and app.instruments.items[ii].kind == .sf2;
+    app.requestPick(if (is_sf2)
+        .{ .kind = .open, .use_ = .{ .sf2_file = .{ .index = ii } }, .title = "重新定位 SF2 音色库", .filter = filedialog.sf2_filter }
+    else
+        .{ .kind = .open, .use_ = .{ .relocate_instrument = .{ .index = ii } }, .title = "重新定位 VST3 乐器插件", .filter = filedialog.vst3_filter });
 }
 
 fn relocateEffectDialog(app: *App, win: *window.Window, ch: usize, slot: usize) void {
@@ -4276,6 +4499,8 @@ fn appendUtf16Quoted(list: *std.ArrayListUnmanaged(u16), alloc: std.mem.Allocato
 fn startPluginScan(app: *App, io: std.Io) void {
     const pm = &app.plugin_mgr;
     if (pm.scanning) return;
+    // 音色库（.sf2）：同一套文件夹/单文件，**顺带**扫（增量、不阻塞 UI）
+    startSf2Scan(app);
     const cfg = if (app.plugin_cfg) |*c| c else return;
 
     var roots: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -4307,7 +4532,8 @@ fn startPluginScan(app: *App, io: std.Io) void {
         }
     }
     if (pm.scan_mods.items.len == 0) {
-        app.setToast("没有扫到任何 .vst3 模块");
+        // 没扫到 .vst3 不算错：音色库可能已经开扫了（结果列表照样会出 [音色库] 行）
+        if (app.sf2_scan == null) app.setToast("没有扫到 .vst3 模块，也没有扫到 .sf2 音色库");
         return;
     }
     pm.scan_next = 0;
@@ -4318,6 +4544,72 @@ fn startPluginScan(app: *App, io: std.Io) void {
     spawnNextScanWorker(app, io);
 }
 
+// ───────────── 音色库（.sf2）：增量扫描 / 应用 ─────────────
+//
+// 设计（用户拍板，`docs/sf2.md` §9）：**扫描发现复用插件管理器的那一套**——
+// 同一个"扫描文件夹"列表、同一个「开始扫描」按钮、同一份结果列表（加 `[音色库]` 标签）。
+// 音色库只额外需要一份**元数据缓存**（`soundfonts_cache.json`），配置不用另开。
+// 解析走 `sf2.parseMeta`（只读 RIFF 头 + INFO + sdta 子块头 + pdta），分帧增量做。
+
+/// 开始一轮音色库扫描：**只做目录发现**（纯遍历，很快），解析交给 `pumpSf2Scan` 分帧做。
+fn startSf2Scan(app: *App) void {
+    if (app.sf2_scan != null) return; // 已在扫
+    const cfg = if (app.plugin_cfg) |*c| c else return; // 与 VST3 共用文件夹/单文件
+    var scan = soundfont_db.Scan{ .prev = if (app.sf2_lib) |*c| c else null };
+    soundfont_db.discoverAll(app.io orelse return, app.allocator, cfg.folders.items, cfg.files.items, &scan.queue);
+    if (scan.queue.items.len == 0) {
+        scan.deinit(app.allocator);
+        return; // 没扫到不算错误（管理器里可能只关心插件）
+    }
+    app.sf2_scan = scan;
+}
+
+/// 帧末推进音色库扫描（每帧 2 本；扫完 → 存缓存 + 刷新预设库分类）
+fn pumpSf2Scan(app: *App, io: std.Io) void {
+    const s = if (app.sf2_scan) |*sp| sp else return;
+    const more = s.step(io, app.allocator, 2);
+    if (more) return;
+    // 收尾：结果进缓存（深拷）→ 剔掉消失的文件 → 落盘 → 刷新左栏分类
+    if (app.sf2_lib) |*lib| {
+        lib.setFonts(s.fonts.items);
+        lib.scanned_at = plugin_db.unixTime();
+        const n_ok = lib.okCount();
+        const n_err = lib.errCount();
+        _ = lib.dropMissing(io);
+        if (pluginDataRoot(app)) |pdr| lib.save(io, pdr) catch {};
+        app.sf2_lib_dirty = true;
+        if (n_ok + n_err > 0) {
+            app.setToastWith("音色库扫描完成：{d} 本可用{s}", .{
+                n_ok,
+                if (n_err > 0) "（部分文件读不了，见结果列表）" else "",
+            });
+        }
+    }
+    s.deinit(app.allocator);
+    app.sf2_scan = null;
+}
+
+/// 取消音色库扫描（丢弃本轮结果，与 VST3 的"取消"一致）
+fn cancelSf2Scan(app: *App) void {
+    if (app.sf2_scan) |*s| s.deinit(app.allocator);
+    app.sf2_scan = null;
+}
+
+/// 面板「浏览…」选到的库没扫描过 → 顺手补一条进缓存，左栏立刻出现这一行
+fn rememberSf2Font(app: *App, path: []const u8) void {
+    if (app.sf2LibFind(path) != null) return;
+    const lib = if (app.sf2_lib) |*c| c else return;
+    const f = soundfont_db.loadFontMeta(app.io orelse return, app.allocator, path) catch return;
+    var list: [1]soundfont_db.Font = .{f};
+    defer soundfont_db.freeFont(app.allocator, &list[0]);
+    const old = lib.fonts;
+    const merged = app.allocator.alloc(soundfont_db.Font, old.len + 1) catch return;
+    defer app.allocator.free(merged);
+    @memcpy(merged[0..old.len], old);
+    merged[old.len] = list[0];
+    lib.setFonts(merged);
+    app.sf2_lib_dirty = true;
+}
 /// 清掉扫描队列（收尾/取消时）
 fn clearScanQueue(app: *App) void {
     const pm = &app.plugin_mgr;
@@ -4661,6 +4953,59 @@ fn loadSettings(app: *App, st: persist.Settings) void {
     app.grid_min_px_bar = st.grid_min_px_bar;
     util.clampGridThresh(&app.grid_min_px_snap, &app.grid_min_px_beat, &app.grid_min_px_bar);
     if (st.open_last and st.last_project.len > 0) app.setPendingOpen(st.last_project);
+}
+
+test "main: SF2 音色库行——扫出的库成为左栏分类，点音色一步建乐器并命名" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(@import("app.zig").default_mixer_channels);
+
+    // 假缓存：一本库、两个音色（与真实扫描产物同形）
+    {
+        var lib = soundfont_db.Cache{ .arena = std.heap.ArenaAllocator.init(alloc) };
+        const progs_tmp = try alloc.alloc(soundfont_db.Program, 2);
+        defer alloc.free(progs_tmp);
+        progs_tmp[0] = .{ .bank = 0, .preset = 0, .name = try alloc.dupe(u8, "Grand Piano") };
+        defer alloc.free(progs_tmp[0].name);
+        progs_tmp[1] = .{ .bank = 0, .preset = 40, .name = try alloc.dupe(u8, "Violin") };
+        defer alloc.free(progs_tmp[1].name);
+        const fonts_tmp = try alloc.alloc(soundfont_db.Font, 1);
+        defer alloc.free(fonts_tmp);
+        fonts_tmp[0] = .{ .path = try alloc.dupe(u8, "/sf2/Timbres.sf2"), .name = try alloc.dupe(u8, "Timbres"), .programs = progs_tmp };
+        defer alloc.free(fonts_tmp[0].path);
+        defer alloc.free(fonts_tmp[0].name);
+        lib.setFonts(fonts_tmp); // 深拷进 lib 自己的 arena
+        app.sf2_lib = lib; // 所有权移交给 App
+    }
+
+    // 库行进左栏（分类 id = `sf2:<路径>`，label = 库名）
+    app.appendSf2LibraryCategories();
+    var cat: ?usize = null;
+    for (app.preset_lib.categories.items, 0..) |c, i| {
+        if (c.sf2_font != null) {
+            cat = i;
+            try std.testing.expectEqualStrings("Timbres", app.presetCategoryLabel(c.name));
+            try std.testing.expect(app.presetCategoryRelevant(.create_instrument, c.name));
+            try std.testing.expect(app.presetCategorySelectable(.create_instrument, c.name));
+            try std.testing.expect(!app.presetCategoryRelevant(.{ .create_effect = 0 }, c.name));
+        }
+    }
+    const ci = cat orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/sf2/Timbres.sf2", app.preset_lib.categories.items[ci].sf2_font.?);
+
+    // 单击第二个音色 → 建乐器并加载（bank 0 / program 40），名字 = `音色名（库名）`
+    const before = app.instruments.items.len;
+    applySf2Choice(&app, .create_instrument, ci, .{ .sf2_program = 1 });
+    try std.testing.expectEqual(before + 1, app.instruments.items.len);
+    const inst = &app.instruments.items[app.instruments.items.len - 1];
+    try std.testing.expectEqual(@import("model.zig").InstrumentKind.sf2, inst.kind);
+    try std.testing.expectEqualStrings("/sf2/Timbres.sf2", inst.sf2Path());
+    try std.testing.expectEqual(@as(u16, 0), inst.sf2_bank);
+    try std.testing.expectEqual(@as(u16, 40), inst.sf2_program);
+    try std.testing.expect(std.mem.indexOf(u8, inst.name, "Violin") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inst.name, "Timbres") != null);
 }
 
 test "main: 设置装载——闲置帧率钳回最高值；网格三层只钳范围、反序照用" {
@@ -5708,6 +6053,7 @@ test {
     _ = @import("sched_stress.zig");
     _ = @import("snapshot.zig"); // A1：Pull 快照与 gatherRange 的逐事件对拍
     _ = @import("plugin_db.zig");
+    _ = @import("sf2.zig");
     _ = @import("folder_pick.zig"); // Windows 选目录作业（异步 STA 线程）
     _ = @import("ui_test.zig");
 }

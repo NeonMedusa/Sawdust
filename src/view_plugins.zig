@@ -62,8 +62,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
     };
 
-    // ── 扫描文件夹 ──
-    ui.label("扫描文件夹", left, yy, ui.theme.accent);
+    // ── 扫描文件夹（**同一套目录也用于 .sf2 音色库**）──
+    ui.label("扫描文件夹（VST插件 + SF2音色库）", left, yy, ui.theme.accent);
     yy += 18;
     {
         var fi: usize = 0;
@@ -145,7 +145,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         const bh: i32 = 24;
         const bw: i32 = 104;
         const hov = util.hitUI(ui, left, yy, bw, bh);
-        const scanning = pm.scanning;
+        const scanning = pm.scanning or app.sf2_scan != null;
         ui.renderer.fillRect(left, yy, bw, bh, if (hov) ui.theme.item_hover else ui.theme.slider_track);
         ui.renderer.strokeRect(left, yy, bw, bh, ui.theme.panel_border);
         ui.label(if (scanning) "取消扫描" else "开始扫描", left + 22, yy + 5, if (scanning) ui.theme.danger else ui.theme.text);
@@ -161,25 +161,40 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         var rb: [64]u8 = undefined;
         if (scanning) {
             const done = pm.scan_ok + pm.scan_err;
-            const total_t = if (pm.scan_total > 0)
-                (std.fmt.bufPrint(&sb, "扫描中… {d}/{d}（可用 {d} · 失败 {d}）", .{ done, pm.scan_total, pm.scan_ok, pm.scan_err }) catch "")
+            var sf2_note: []const u8 = "";
+            var fb: [64]u8 = undefined;
+            if (app.sf2_scan) |*sc| {
+                sf2_note = std.fmt.bufPrint(&fb, " · 音色库 {d}/{d}", .{ sc.done(), sc.total() }) catch "";
+            }
+            const total_t = if (pm.scanning and pm.scan_total > 0)
+                (std.fmt.bufPrint(&sb, "扫描中… 插件 {d}/{d}{s}", .{ done, pm.scan_total, sf2_note }) catch "")
             else
-                (std.fmt.bufPrint(&sb, "扫描中…（可用 {d} · 失败 {d}）", .{ pm.scan_ok, pm.scan_err }) catch "");
+                (std.fmt.bufPrint(&sb, "扫描中…{s}", .{sf2_note}) catch "");
             ui.labelClipped(total_t, left + bw + 10, yy + 6, cw - bw - 12, ui.theme.text);
             if (pm.scan_current_len > 0) {
                 var cb: [288]u8 = undefined;
                 const cur = std.fmt.bufPrint(&cb, "当前：{s}", .{std.fs.path.basename(pm.scan_current_buf[0..pm.scan_current_len])}) catch "";
                 ui.labelClipped(cur, left + bw + 10, yy + 22, cw - bw - 12, ui.theme.text_dim);
             }
-        } else if (app.plugin_cache) |*cache| {
-            const ago = agoText(cache.scanned_at, &rb);
-            const s = std.fmt.bufPrint(&sb, "上次扫描：{s} · 可用 {d} · 失败 {d}{s}", .{
-                ago,
-                cache.okCount(),
-                cache.errCount(),
-                if (cache.completed) "" else "（未完成）",
-            }) catch "";
-            ui.labelClipped(s, left + bw + 10, yy + 6, cw - bw - 12, if (cache.completed) ui.theme.text_dim else ui.theme.danger);
+        } else if (app.plugin_cache != null or app.sf2_lib != null) {
+            var fb: [160]u8 = undefined;
+            const sf2_note = if (app.sf2_lib) |*lib|
+                (std.fmt.bufPrint(&fb, " · 音色库 {d} 本", .{lib.okCount()}) catch "")
+            else
+                "";
+            if (app.plugin_cache) |*cache| {
+                const ago = agoText(cache.scanned_at, &rb);
+                const s = std.fmt.bufPrint(&sb, "上次扫描：{s} · 插件 {d} 可用 · {d} 失败{s}", .{
+                    ago,
+                    cache.okCount(),
+                    cache.errCount(),
+                    sf2_note,
+                }) catch "";
+                ui.labelClipped(s, left + bw + 10, yy + 6, cw - bw - 12, if (cache.completed) ui.theme.text_dim else ui.theme.danger);
+            } else {
+                const s = std.fmt.bufPrint(&sb, "上次扫描{s}", .{sf2_note}) catch "";
+                ui.labelClipped(s, left + bw + 10, yy + 6, cw - bw - 12, ui.theme.text_dim);
+            }
         } else {
             ui.label("尚未扫描（需要手动点「开始扫描」）", left + bw + 10, yy + 6, ui.theme.text_dim);
         }
@@ -220,14 +235,24 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     const n_ok = cache.okCount();
     const n_err = cache.errCount();
-    const n_rows: usize = n_ok + (if (pm.hide_ignored) 0 else n_err);
+    // 音色库行（可无：没扫描过 / 一本也没扫到）
+    const fonts: []const @import("soundfont_db.zig").Font = app.sf2LibFonts();
+    var n_fonts: usize = 0;
+    var n_fonts_err: usize = 0;
+    for (fonts) |f| {
+        if (f.ok) n_fonts += 1 else n_fonts_err += 1;
+    }
+    const show_font_err = !pm.hide_ignored;
+    // 插件在前、音色库在后（**不分段标题**：`[乐器]/[效果]/[音色库]` 前缀已足够区分）
+    const n_rows: usize = n_ok + (if (pm.hide_ignored) 0 else n_err) + n_fonts +
+        (if (show_font_err) n_fonts_err else 0);
     const content_h: i32 = @as(i32, @intCast(n_rows)) * list_row_h;
     if (util.hitUI(ui, left, list_top, cw, list_h)) {
         pm.scroll = std.math.clamp(pm.scroll - util.scrollDelta(ui), 0, @max(0, content_h - list_h));
     }
     pm.scroll = std.math.clamp(pm.scroll, 0, @max(0, content_h - list_h));
 
-    if (n_rows == 0) {
+    if (n_ok + n_err + n_fonts + n_fonts_err == 0) {
         ui.label(if (cache.scanned_at == 0) "（尚无结果——点「开始扫描」）" else "（没有条目）", left, list_top + 2, ui.theme.text_dim);
     } else {
         const saved = ui.renderer.pushClip(left, list_top, cw - 4, list_h);
@@ -246,12 +271,51 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 row += 1;
             }
         }
+        // 音色库行（接在插件行后面，用 `[音色库]` 前缀区分）
+        for (fonts) |f| {
+            if (!f.ok) continue;
+            drawFontRow(ui, &f, left, list_top + row * list_row_h - pm.scroll, cw, list_top, list_h);
+            row += 1;
+        }
+        if (show_font_err) {
+            for (fonts) |f| {
+                if (f.ok) continue;
+                drawFontRow(ui, &f, left, list_top + row * list_row_h - pm.scroll, cw, list_top, list_h);
+                row += 1;
+            }
+        }
         if (content_h > list_h) {
             _ = ui.scrollbarV(8010, right - 5, list_top, 4, list_h, &pm.scroll, content_h, list_h);
         }
     }
 
     return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
+}
+
+/// 音色库行：`[音色库] 库名 — 128 音色 · 24-bit 44.1k · 412 MB · 文件名`
+fn drawFontRow(ui: *Ui, f: *const @import("soundfont_db.zig").Font, x: i32, ry: i32, w: i32, list_top: i32, list_h: i32) void {
+    if (ry + list_row_h <= list_top or ry >= list_top + list_h) return; // 视口剔除
+    const y = ry + 2;
+    if (!f.ok) {
+        ui.label("[失败]", x, y, ui.theme.danger);
+        ui.labelClipped(std.fs.path.basename(f.path), x + tag_w, y, @max(20, w - tag_w), ui.theme.text_dim);
+        ui.labelClipped(f.err, x + tag_w + 200, y, @max(20, w - tag_w - 208), ui.theme.text_dim);
+        return;
+    }
+    ui.label("[音色库]", x, y, ui.theme.accent);
+    ui.labelClipped(f.name, x + tag_w, y, 170, ui.theme.text);
+    var info: [96]u8 = undefined;
+    const depth: []const u8 = if (f.has_sm24) "24-bit" else "16-bit";
+    const mb: f64 = @as(f64, @floatFromInt(f.size)) / (1024.0 * 1024.0);
+    const sr_k: f32 = @as(f32, @floatFromInt(if (f.sample_rate > 0) f.sample_rate else 44100)) / 1000.0;
+    const s = std.fmt.bufPrint(&info, "{d} 音色 · {s} {d:.1}k · {d:.0} MB", .{
+        f.programs.len,
+        depth,
+        sr_k,
+        mb,
+    }) catch "";
+    ui.labelClipped(s, x + tag_w + 176, y, 200, ui.theme.text_dim);
+    ui.labelClipped(std.fs.path.basename(f.path), x + tag_w + 382, y, @max(20, w - tag_w - 390), ui.theme.text_dim);
 }
 
 /// 结果行：`[乐器] 名称 — 厂商 · 文件`（失败行：`[失败] 文件 — 错误`，暗色）

@@ -124,19 +124,7 @@ pub const SynthParams = struct {
 
     hpf: FilterParams = .{},
     lpf: FilterParams = .{},
-
-    /// **弯音行程**（半音；0..48）。默认 **2** = MIDI/GM 惯例。
-    /// 上限 48 是为了能制作**长行程滑音**（五度/八度级 whammy）；MIDI 1.0 `RPN 0` / GM2
-    /// 只规定到 24，内置合成器放宽到 48（VST 的行程仍由插件自己决定）。
-    /// 内置合成器用它算频率倍率（`audio.bendMul`）；**VST 乐器的行程由插件自己的
-    /// Bend Range 参数决定**（VST3 没有行程的映射标准，见 `docs/automation.md` §11.46）。
-    bend_range: Atomic(u8) = Atomic(u8).init(bend_range_default),
 };
-
-/// 弯音行程默认值（±2 半音；MIDI 惯例 / GM 出厂值）
-pub const bend_range_default: u8 = 2;
-/// 弯音行程上限（±48 半音——够做长行程滑音；GM2/RPN 0 只规定到 24）
-pub const bend_range_max: u8 = 48;
 
 // ── 事件 ──
 
@@ -493,6 +481,13 @@ pub fn allOff(state: anytype) void {
 /// 是否正在发声（含释音尾）——供音频层回传“发声音高”用
 pub fn isSounding(v: *const Voice) bool {
     return v.env_stage != .idle;
+}
+
+/// 是否仍被“按住”（**不含释音尾**）——供 UI 的琴键高亮用：
+/// 松手就立刻回弹，延音继续响（与 VSTi 插件的行为一致；以前用 `isSounding` ⇒
+/// 琴键会一直蓝到延音消失，用户反馈“不像 VSTi”）。
+pub fn isHeld(v: *const Voice) bool {
+    return v.env_stage != .idle and v.env_stage != .release;
 }
 
 /// 活跃声部数（供测试/调试）

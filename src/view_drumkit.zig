@@ -131,19 +131,21 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         }
         const content_h: i32 = @intCast(np * @as(usize, @intCast(row_h)));
         const scroll_max = @max(0, content_h - lh);
+        // 滚动条占位：有滚动条时行命中/绘制都让出 6px（否则点滚动条会同时选中下面的行）
+        const row_w: i32 = left_w - (if (scroll_max > 0) @as(i32, 6) else 0);
         if (util.hitUI(ui, lx, ly, left_w, lh)) {
             dw.scroll = std.math.clamp(dw.scroll - util.scrollDelta(ui), 0, scroll_max);
         }
         dw.scroll = std.math.clamp(dw.scroll, 0, scroll_max);
 
-        const saved = ui.renderer.pushClip(lx, ly, left_w, lh);
+        const saved = ui.renderer.pushClip(lx, ly, row_w, lh);
         defer ui.renderer.popClip(saved);
         for (pitches[0..np], 0..) |pp, i| {
             const ry = ly + @as(i32, @intCast(i)) * row_h - dw.scroll;
             if (ry + row_h < ly or ry > ly + lh) continue;
             const mapped = kit.isMapped(@intCast(pp)); // 有层才算已映射（空垫不亮）
             const selected = dw.sel_pitch == pp;
-            const hovered = util.hitUI(ui, lx, ry, left_w, row_h);
+            const hovered = util.hitUI(ui, lx, ry, row_w, row_h);
             if (selected or hovered) {
                 ui.renderer.fillRect(lx, ry, left_w, row_h, if (selected) ui.theme.item_selected else ui.theme.item_hover);
             }
@@ -169,7 +171,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             // 注：点击整行**不再试听**（用户反馈：多数时候只是想切换到别的垫）；
             // 需要试听时用右侧“试听”按钮。
         }
-        ui.drawScrollbar(lx + left_w - 5, ly, 5, lh, dw.scroll, content_h, lh);
+        _ = ui.scrollbarV(Ui.idOf("drum_pad_list", 0), lx + left_w - 5, ly, 5, lh, &dw.scroll, content_h, lh);
     }
 
     // ── 右：垫详情 ──────────────────────────────────────────────
@@ -310,7 +312,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 ui.labelCentered("×", db_x, rry + 2, layer_row_h - 6, ui.theme.text);
                 if (db_hovered and ui.mouse_pressed) del_req = li;
             }
-            ui.drawScrollbar(rx + rw - 5, ry2, 5, list_h, dw.layer_scroll, content_lh, list_h);
+            _ = ui.scrollbarV(Ui.idOf("drum_layer_list", 0), rx + rw - 5, ry2, 5, list_h, &dw.layer_scroll, content_lh, list_h);
         }
 
         if (edit_req) |li| {

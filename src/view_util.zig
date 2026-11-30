@@ -934,6 +934,18 @@ pub fn menuArrow(ui: *Ui, x: i32, y: i32, color: u32) void {
     }
 }
 
+/// 排序箭头（`asc = true` 上三角 = 升序；false 下三角 = 降序）。
+/// 与 `menuArrow` 同理自绘（字体缺 `▲`/`▼`，拼文本会变方块）。
+pub fn sortArrow(ui: *Ui, x: i32, y: i32, asc: bool, color: u32) void {
+    var i: i32 = 0;
+    while (i < menu_arrow_h) : (i += 1) {
+        const w = menu_arrow_w - i * 2;
+        if (w <= 0) break;
+        const yy = if (asc) y + (menu_arrow_h - 1 - i) else y + i;
+        ui.renderer.fillRect(x + i, yy, w, 1, color);
+    }
+}
+
 // ── 文件名式**中略**（省略中间、保留两边）──
 
 /// 屏幕位移 → **内容像素**位移（中键拖动 1:1 用）：

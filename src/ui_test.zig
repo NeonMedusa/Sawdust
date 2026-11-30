@@ -410,6 +410,118 @@ test "ui: 拖拽松手帧不得把值拉回起点（dragNormV/zoom 系列共同�
     try std.testing.expect(!ui.mouse_capture);
 }
 
+test "ui: 归一化整数步进拖动——8px = 1 格，且两端（0 / N）能精确达到" {
+    var buf: [200 * 200]u32 = undefined;
+    var fb = r_mod.Framebuffer{ .pixels = &buf, .width = 200, .height = 200 };
+    var ui = makeUi(&fb);
+    const steps: i32 = 127; // 弯音行程 0..127 半音
+
+    // 按下（初始在 0）
+    var v: f64 = 0;
+    ui.mouse_x = 10;
+    ui.mouse_y = 50;
+    ui.mouse_pressed = true;
+    ui.mouse_down = true;
+    ui.frozen_dy = 0;
+    _ = ui.dragNormStepped(31, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), v, 1e-12);
+
+    // 向上拖 8px → 正好 1 格（1/127）
+    ui.mouse_pressed = false;
+    ui.frozen_dy = -8;
+    _ = ui.dragNormStepped(31, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 127.0), v, 1e-12);
+
+    // 再 8px → 2 格（**能精确停在 2**——以前归一化连续拖动停不住）
+    ui.frozen_dy = -16;
+    _ = ui.dragNormStepped(31, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 127.0), v, 1e-12);
+
+    // 一路拖到底 → 恰好 1.0（= 127 半音）
+    ui.frozen_dy = -8 * 200;
+    _ = ui.dragNormStepped(31, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), v, 1e-12);
+
+    // 松手释放捕获
+    ui.mouse_down = false;
+    _ = ui.dragNormStepped(31, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+    try std.testing.expectEqual(@as(u64, 0), ui.active_id);
+}
+
+test "ui: 整数步进拖动——**非整格位移**不许把余数带进下一帧（否则值 k↔k+1 来回跳）" {
+    // 实测 bug：在自动化参数表推行程时，值在 0..1、1..2、2..3 之间快速来回跳。
+    // 成因：锚点式拖动把**增量式**控件的跨帧余数（`zoom_rem`）也加回了总位移，
+    // 于是 `total = 位移 + 上一帧余数` → 每个相位多/少算 1 格。
+    var buf: [200 * 200]u32 = undefined;
+    var fb = r_mod.Framebuffer{ .pixels = &buf, .width = 200, .height = 200 };
+    var ui = makeUi(&fb);
+    const steps: i32 = 127;
+
+    var v: f64 = 0;
+    ui.mouse_x = 10;
+    ui.mouse_y = 50;
+    ui.mouse_pressed = true;
+    ui.mouse_down = true;
+    ui.frozen_dy = 0;
+    _ = ui.dragNormStepped(77, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+    ui.mouse_pressed = false;
+
+    // 每帧 2px（真实慢拖），帧数 1..60：值必须 == floor(位移/8)（千分位内），且单调不减
+    var expect_step: i32 = 0;
+    var last: i32 = 0;
+    var frame: i32 = 0;
+    while (frame < 60) : (frame += 1) {
+        ui.frozen_dy -= 2;
+        _ = ui.dragNormStepped(77, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+        expect_step = @divTrunc((frame + 1) * 2, 8); // 12px → 1、16px → 2 …
+        const got: i32 = @intFromFloat(@round(v * 127.0));
+        try std.testing.expectEqual(expect_step, got);
+        try std.testing.expect(got >= last);
+        last = got;
+    }
+    try std.testing.expectEqual(@as(i32, 15), last);
+
+    // 回拖也必须严格对称（不许 “下拖不动/上拖跳两格”）
+    frame = 59;
+    while (frame >= 0) : (frame -= 1) {
+        ui.frozen_dy += 2;
+        _ = ui.dragNormStepped(77, 0, 40, 180, 20, &v, steps, Ui.drag_px_per_unit);
+        const got: i32 = @intFromFloat(@round(v * 127.0));
+        const want: i32 = @divTrunc(frame * 2, 8);
+        try std.testing.expectEqual(want, got);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), v, 1e-12);
+}
+
+test "ui: 垂直滚动条——点击轨道空白直接跳转（快速定位），点滑块则 1:1 拖动" {
+    var buf: [60 * 200]u32 = undefined;
+    var fb = r_mod.Framebuffer{ .pixels = &buf, .width = 60, .height = 200 };
+    var ui = makeUi(&fb);
+
+    // 内容 1000 / 视口 200 → 行程 max_scroll = 800；轨道高 200
+    var scroll: i32 = 0;
+    ui.mouse_x = 5;
+    ui.mouse_y = 198; // 轨道最底（滑块在顶部，这里必然是空白区）
+    ui.mouse_pressed = true;
+    ui.mouse_down = true;
+    _ = ui.scrollbarV(11, 0, 0, 10, 200, &scroll, 1000, 200);
+    // 点击处“滑块中心对齐” → 跳到底（近 800，允许滑块高度带来的误差）
+    try std.testing.expect(scroll > 700);
+    try std.testing.expectEqual(@as(u64, 11), ui.active_id); // 并且已经抓住，可以继续拖
+
+    // 继续拖动：鼠标往上拉 → scroll 变小
+    const before = scroll;
+    ui.mouse_pressed = false;
+    ui.mouse_y = 100;
+    _ = ui.scrollbarV(11, 0, 0, 10, 200, &scroll, 1000, 200);
+    try std.testing.expect(scroll < before);
+
+    // 松手 → 释放捕获
+    ui.mouse_down = false;
+    _ = ui.scrollbarV(11, 0, 0, 10, 200, &scroll, 1000, 200);
+    try std.testing.expectEqual(@as(u64, 0), ui.active_id);
+}
+
 test "ui: 垂直滚动条——内容收缩后回收 scroll（滑块不被顶出行程）" {
     var buf: [60 * 200]u32 = undefined;
     var fb = r_mod.Framebuffer{ .pixels = &buf, .width = 60, .height = 200 };
@@ -1357,4 +1469,55 @@ test "ui: 方形开关（toggleSquare）——命中才返回按下" {
     ui.mouse_pressed = true;
     try std.testing.expect(ui.toggleSquare(true, 5, 5, 18)); // 命中（开=绿）
     try std.testing.expect(!ui.toggleSquare(false, 100, 100, 18)); // 未命中（关=灰）
+}
+test "ui: 整数步进旋钮——**128px 满行程**（与其它旋钮同一灵敏度）、**不抢鼠标捕获**" {
+    // 实测反馈：SF2 面板里行程旋钮一拖就隐藏鼠标光标，与其它旋钮（`knobRangeTint`）不一致。
+    // 成因：它借用了 `zoomStep` 的“冻结位移”路线（必须 `mouse_capture = true`）。
+    var buf: [120 * 120]u32 = undefined;
+    var fb = r_mod.Framebuffer{ .pixels = &buf, .width = 120, .height = 120 };
+    var ui = makeUi(&fb);
+    var v: f32 = 0;
+
+    // 按下：必须**不**抢捕获、也**不**把光标设成隐藏
+    ui.mouse_x = 20;
+    ui.mouse_y = 40;
+    ui.mouse_pressed = true;
+    ui.mouse_down = true;
+    _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+    try std.testing.expectEqual(@as(u64, 91), ui.active_id);
+    try std.testing.expect(!ui.mouse_capture);
+    try std.testing.expect(ui.cursor != .hidden);
+
+    // 灵敏度与其它旋钮一致：**满行程 = 128px**（`Ui.knob_drag_px`；以前是 8px/单位 → 0..127 要拖 1016px）
+    ui.mouse_pressed = false;
+    ui.mouse_y = 40 - 60;
+    _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+    try std.testing.expectEqual(@as(f32, 60), v); // round(60/128*127) = round(59.53) = 60
+    ui.mouse_y = 40 - 127;
+    _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+    try std.testing.expectEqual(@as(f32, 126), v); // round(127/128*127) = round(126.0) = 126
+    ui.mouse_y = 40 - 128;
+    _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+    try std.testing.expectEqual(@as(f32, 127), v); // 正好满行程 = 顶格
+
+    // 逐像素上拖：单调不减，且每个像素不超过 2 格（细调够用、不跳）
+    var k: i32 = 1;
+    var prev: f32 = 0;
+    while (k <= 128) : (k += 1) {
+        ui.mouse_y = 40 - k;
+        _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+        try std.testing.expect(v >= prev);
+        try std.testing.expect(v - prev <= 2.0);
+        prev = v;
+    }
+    // 位移超出行程：钳在 127
+    ui.mouse_y = 40 - 8 * 200;
+    _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+    try std.testing.expectEqual(@as(f32, 127), v);
+
+    // 松手释放
+    ui.mouse_down = false;
+    _ = ui.knobStepped(91, &v, 10, 30, 34, 127, null);
+    try std.testing.expectEqual(@as(u64, 0), ui.active_id);
+    try std.testing.expect(!ui.mouse_capture);
 }
