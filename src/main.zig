@@ -161,6 +161,12 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer app.deinitPluginDb();
     defer app.deinitSf2Lib();
+    // 隐藏开关 `--check-save=<路径>`：**只验旧存档能不能读**（不弹窗口）——
+    // 打旧工程时先跑它，能立刻看到版本/读档结果/出错位置，不用在 UI 里试。
+    {
+        var cbuf: [1024]u8 = undefined;
+        if (cliValue(init, "--check-save=", &cbuf)) |p| return checkSaveCli(init, p);
+    }
     // 隐藏开关 `--scan-plugins`：启动后立刻跑一次插件扫描（无需点 UI；用于修缓存/自动化验证）
     if (hasCliArg(init, "--scan-plugins")) {
         app.plugin_mgr.open = true;
@@ -1540,6 +1546,66 @@ fn hasCliArg(init: std.process.Init, name: []const u8) bool {
     return false;
 }
 
+/// `--key=value` 形式的隐藏开关；值**拷进调用方缓冲**（不匹配 → null）。
+/// ⚠ 必须拷贝：`std.process.Args.Iterator` 在 Windows 上返回的是它内部缓冲的切片，
+/// `deinit` 后就悬空（实测：直接返回切片 → 路径变成一串 'U' → FileNotFound）。
+fn cliValue(init: std.process.Init, prefix: []const u8, buf: []u8) ?[]const u8 {
+    var it = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return null;
+    defer it.deinit();
+    _ = it.skip(); // argv0
+    while (it.next()) |a| {
+        if (a.len > prefix.len and std.mem.startsWith(u8, a, prefix)) {
+            const v = a[prefix.len..];
+            const n = @min(v.len, buf.len);
+            @memcpy(buf[0..n], v[0..n]);
+            return buf[0..n];
+        }
+    }
+    return null;
+}
+
+/// `--check-save=<路径>`：读一遍存档，打印版本/内容概况/错误定位；退出码 0 = 能读能升级。
+/// 只验**数据层**（`persist.fromBinary` + 重写成当前版本），不建 App、不碰音频设备。
+/// 用途：拿到旧工程先跑一下，比在 UI 里“弹窗 → 确认 → 报错”快得多。
+fn checkSaveCli(init: std.process.Init, path: []const u8) !u8 {
+    const a = std.heap.page_allocator;
+    const data = std.Io.Dir.cwd().readFileAlloc(init.io, path, a, .unlimited) catch |e| {
+        std.debug.print("✗ 读取失败（{s}）：{s}\n", .{ path, @errorName(e) });
+        return 1;
+    };
+    defer a.free(data);
+    const ver = persist.probeVersion(a, data) orelse {
+        std.debug.print("✗ 不是二进制 .saw（旧 JSON 工程？）\n", .{});
+        return 1;
+    };
+    std.debug.print("{s}\n  版本 v{d}（当前 v{d}）  文件 {d} 字节\n", .{ path, ver, persist.binary_version, data.len });
+    persist.setTraceErrors(true); // 出错时打印“哪个结构/字段/偏移”
+    var parsed = persist.fromBinary(a, data) catch |e| {
+        std.debug.print("✗ 读档失败：{s}  {s}\n", .{ @errorName(e), persist.parseErrorHint(e) });
+        return 1;
+    };
+    defer parsed.deinit();
+    const p = parsed.value;
+    std.debug.print("✓ 读档 OK：bpm={d:.1} 样式={d} 音符={d} 片段={d} 乐器={d} 通道={d} 曲线={d} 绑定={d}\n", .{
+        p.bpm,             p.pattern_count, p.notes.len,      p.clips.len,
+        p.instruments.len, p.mixer.len,     p.auto_lanes.len, p.auto_bindings.len,
+    });
+    for (p.instruments, 0..) |ins, i| {
+        std.debug.print("  [{d}] kind={d} '{s}' preset='{s}' sf2='{s}' {d}:{d} bend={d:.2}\n", .{
+            i, ins.kind, ins.name, ins.preset_name, ins.sf2_path, ins.sf2_bank, ins.sf2_program, ins.bend_range,
+        });
+    }
+    if (ver < persist.binary_version) {
+        const re = persist.toBinary(a, p) catch |e| {
+            std.debug.print("✗ 升级重写失败：{s}\n", .{@errorName(e)});
+            return 1;
+        };
+        defer a.free(re);
+        std.debug.print("✓ 可升级到 v{d}：重写 {d} 字节\n", .{ persist.binary_version, re.len });
+    }
+    return 0;
+}
+
 /// 调度诊断档位（`--sched-log` = 1，`--sched-log=2` = 逐条明细）。
 /// 比环境变量更好用：照着命令行就能复现，不用记变量名/不用改全局环境。
 fn schedLogLevelArg(init: std.process.Init) u8 {
@@ -1827,13 +1893,20 @@ fn applySf2Choice(app: *App, intent: PresetIntent, cat: usize, choice: PresetCho
         }
         inst.sf2_bank = bank;
         inst.sf2_program = program;
-        // 乐器名 = `音色名（库名）`（机架里一眼可读；以前全叫 "SF2 乐器"）
-        var nb: [128]u8 = undefined;
-        const nm = std.fmt.bufPrint(&nb, "{s}（{s}）", .{
-            if (program_name.len > 0) program_name else "音色",
-            if (font_name.len > 0) font_name else std.fs.path.basename(fp),
-        }) catch "";
-        if (nm.len > 0) _ = app.setInstrumentName(ti, nm);
+        // ⚠ **同一本库换音色也必须重建播放表**：路径没变 → 不走 detach → 以前不重建，
+        // 结果面板显示新音色而音频还在用旧表（“UI 变了但声音不变”，实测 bug）。
+        // 库还没挂上（正在后台加载 / 首次加载）→ 不用管，`sf2Attach` 会按 bank/program 建表。
+        if (inst.sf2_bank_ptr) |bp| {
+            if (bp.findProgram(bank, program) != null) {
+                app.sf2RebuildTable(ti);
+            } else {
+                // 已挂的库与扫描缓存里的元数据不一致（文件被换过）→ 卸掉，帧末按路径重载
+                app.sf2Detach(ti);
+            }
+        }
+        // 乐器名：未命名过 → 跟着音色自动叫 `音色名（库名）`（新建与换音色都一样，用户拍板）；
+        // 用户亲手改过名（`name_custom`）→ **一律不碰**。与其它引擎共用同一入口。
+        app.autoNameAfterPresetChange(ti);
     }
     app.commitHistory(if (font_path != null) "加载音色" else "添加 SF2 乐器");
 }
@@ -2076,6 +2149,8 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
             app.setToast("无法添加乐器（数量达上限）");
             return;
         }
+        _ = app.setInstrumentPresetName(@intCast(ni), if (is_default) "" else patch_name);
+        app.autoNameAfterPresetChange(@intCast(ni)); // `预设名（插件名）` / 纯插件名
         if (has_state) {
             const inst = &app.instruments.items[@intCast(ni)];
             inst.clearPendingState(app.allocator);
@@ -2083,8 +2158,10 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
             inst.pending_state_ctrl = ctrl;
             comp = null;
             ctrl = null; // 所有权移交（defer 不再释放）
-            app.commitHistory("加载插件预设"); // 捕获 pending（exportInstrument 有 pending 回退）
         }
+        // 新增 + 命名/关联名一条历史（`addInstrumentVst3` 内部已提交一次“添加”，
+        // 这里把名字/预设关联一起带进快照——否则撤销重做会丢名字）
+        app.commitHistory(if (is_default) "添加乐器" else "添加乐器（预设）");
         app.setInstrument(@intCast(ni));
         app.setToastWith("已添加 VST3 乐器：{s}（{s}）", .{ label, patch_name });
         return;
@@ -2109,6 +2186,7 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
             // 同 syncInstrumentPlugins：恢复后全 128 panic（防幽灵声部永挂）
             app.params.instrument_panic[@intCast(ii)].store(true, .release);
             _ = app.setInstrumentPresetName(@intCast(ii), patch_name);
+            app.autoNameAfterPresetChange(@intCast(ii)); // 未命名过 → `预设名（插件名）`
             // 记账（置脏 + 提交）：否则新条目会复用旧 blob（携带过期插件状态）
             app.notePluginStateReplaced(.{ .kind = .instrument, .a = @intCast(ii) }, "加载预设");
             app.setToastWith("已加载插件预设：{s}", .{patch_name});
@@ -2130,6 +2208,7 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
         ctrl = null;
     }
     _ = app.setInstrumentPresetName(@intCast(ii), if (is_default) "" else patch_name);
+    app.autoNameAfterPresetChange(@intCast(ii)); // 预设名（插件名）/ 纯插件名
     app.commitHistory(if (is_default) "更换乐器" else "更换乐器并载入预设");
     if (is_default) {
         app.setToastWith("已切到插件：{s}", .{label});
@@ -2256,6 +2335,7 @@ fn applyInstrumentChoice(app: *App, ii: i32, plugin: []const u8, file: ?*const p
         if (file) |f| {
             _ = app.loadKitInto(@intCast(ii), &f.kit);
             _ = app.setInstrumentPresetName(@intCast(ii), patch_name); // 关联名（保存预填用；提交前进快照）
+            app.autoNameAfterPresetChange(@intCast(ii)); // 未命名过 → `预设名（鼓组）`
             app.commitHistory(if (kind_changed) "更换乐器" else "加载预设");
             if (kind_changed) {
                 app.setToastWith("已更换为鼓组并载入套鼓：{s}", .{patch_name});
@@ -2264,6 +2344,7 @@ fn applyInstrumentChoice(app: *App, ii: i32, plugin: []const u8, file: ?*const p
             }
         } else if (kind_changed) {
             _ = app.setInstrumentPresetName(@intCast(ii), "");
+            app.autoNameAfterPresetChange(@intCast(ii)); // 无预设名 → 纯类型名
             app.commitHistory("更换乐器");
             app.setToast("已换为鼓组（空套鼓，可撤销）");
         } else {
@@ -2271,6 +2352,7 @@ fn applyInstrumentChoice(app: *App, ii: i32, plugin: []const u8, file: ?*const p
             const empty = persist.SavedDrumKit{};
             _ = app.loadKitInto(@intCast(ii), &empty);
             _ = app.setInstrumentPresetName(@intCast(ii), "");
+            app.autoNameAfterPresetChange(@intCast(ii));
             app.commitHistory("重置音色");
             app.setToast("已重置为空套鼓（可撤销）");
         }
@@ -2286,6 +2368,7 @@ fn applyInstrumentChoice(app: *App, ii: i32, plugin: []const u8, file: ?*const p
         persist.importSynth(&d, inst.synth);
         _ = app.setInstrumentPresetName(@intCast(ii), "");
     }
+    app.autoNameAfterPresetChange(@intCast(ii)); // `预设名（减法合成器）` / 纯类型名
     if (file != null) {
         app.commitHistory(if (kind_changed) "更换乐器" else "加载预设");
         if (kind_changed) {
@@ -2308,6 +2391,7 @@ fn createInstrumentChoice(app: *App, plugin: []const u8, file: ?*const preset_mo
                 _ = app.loadKitInto(@intCast(ni), &f.kit);
                 _ = app.setInstrumentPresetName(@intCast(ni), patch_name);
             }
+            app.autoNameAfterPresetChange(@intCast(ni));
         }
         app.commitHistory("添加乐器");
         if (file != null) {
@@ -2323,6 +2407,7 @@ fn createInstrumentChoice(app: *App, plugin: []const u8, file: ?*const preset_mo
             persist.importSynth(&f.synth, app.instruments.items[@intCast(ni)].synth);
             _ = app.setInstrumentPresetName(@intCast(ni), patch_name);
         }
+        app.autoNameAfterPresetChange(@intCast(ni));
     }
     app.commitHistory("添加乐器");
     if (file != null) {
@@ -6274,4 +6359,99 @@ test "main: 大字号字体 = 普通字号的 4×（逻辑度量一致，不串 
     // 要足够宽装下自绘对勾（10px）→ 否则勾会压到文字上（实测本字体空格 3.59 px/字）。
     try std.testing.expect(f.measure("   ") >= 10.0);
     try std.testing.expect(f.measure("节拍器") + 16.0 + 12.0 < 140.0); // 菜单宽 140 里装得下（勾选槽 + 文字）
+}
+
+fn testSf2LibSetup(app: *App, alloc: std.mem.Allocator) !usize {
+    // 假扫描缓存：一本库、两个音色（与真实扫描产物同形）
+    var lib = soundfont_db.Cache{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    const progs_tmp = try alloc.alloc(soundfont_db.Program, 2);
+    defer alloc.free(progs_tmp);
+    progs_tmp[0] = .{ .bank = 0, .preset = 0, .name = try alloc.dupe(u8, "Grand Piano") };
+    defer alloc.free(progs_tmp[0].name);
+    progs_tmp[1] = .{ .bank = 0, .preset = 40, .name = try alloc.dupe(u8, "Violin") };
+    defer alloc.free(progs_tmp[1].name);
+    const fonts_tmp = try alloc.alloc(soundfont_db.Font, 1);
+    defer alloc.free(fonts_tmp);
+    fonts_tmp[0] = .{ .path = try alloc.dupe(u8, "/sf2/Lib.sf2"), .name = try alloc.dupe(u8, "Lib"), .programs = progs_tmp };
+    defer alloc.free(fonts_tmp[0].path);
+    defer alloc.free(fonts_tmp[0].name);
+    lib.setFonts(fonts_tmp); // 深拷进 lib 自己的 arena
+    app.sf2_lib = lib; // 所有权移交给 App
+    app.appendSf2LibraryCategories();
+    var ci: usize = 0;
+    for (app.preset_lib.categories.items, 0..) |c, i| {
+        if (c.sf2_font != null) ci = i;
+    }
+    return ci;
+}
+
+test "main: SF2 同一本库换音色——必须重建播放表（UI 变声音不变 的回归）" {
+    // 实测 bug：右键 SF2 乐器→更换乐器→选**同一本书**的另一个音色：
+    // 面板显示变了，但音频还在用旧播放表（路径相同 → 不走 detach → 以前没人重建表）。
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc, .sf2_cache = .{ .allocator = alloc } };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(@import("app.zig").default_mixer_channels);
+    const ci = try testSf2LibSetup(&app, alloc);
+
+    // 建乐器（program 0），再把一本真 Bank 挂上（模拟"已经加载完成"）
+    applySf2Choice(&app, .create_instrument, ci, .{ .sf2_program = 0 });
+    const ti = app.instruments.items.len - 1;
+    const fixture = try @import("sf2.zig").testFixture(alloc);
+    defer alloc.free(fixture);
+    var parsed = try @import("sf2.zig").parse(alloc, fixture);
+    // fixture 只有一个 program；测试需要“同一本库里有两个音色” → 在 arena 里再塞一条 (0,40)
+    {
+        const aa = parsed.arena.allocator();
+        const two = try aa.alloc(@import("sf2.zig").Program, 2);
+        two[0] = parsed.programs[0];
+        var p2 = parsed.programs[0];
+        p2.preset = 40;
+        p2.name = try aa.dupe(u8, "Violin");
+        two[1] = p2;
+        parsed.programs = two;
+    }
+    const box = try alloc.create(@import("sf2.zig").Bank);
+    box.* = parsed;
+    parsed = undefined;
+    const bank_ref = try app.sf2_cache.keep("k|1|1", box);
+    app.sf2Attach(ti, bank_ref, "k|1|1");
+    const table_before = app.instruments.items[ti].sf2_table orelse return error.TestUnexpectedResult;
+
+    // 换成同一本书的另一个音色（走「更换乐器」这条路）
+    applySf2Choice(&app, .{ .change_instrument = @intCast(ti) }, ci, .{ .sf2_program = 1 });
+    try std.testing.expectEqual(@as(u16, 40), app.instruments.items[ti].sf2_program);
+    const table_after = app.instruments.items[ti].sf2_table orelse return error.TestUnexpectedResult;
+    try std.testing.expect(table_after != table_before); // **必须是新表**
+}
+
+test "main: SF2 命名策略——未命名过跟音色自动改；命名过不动；清空回车恢复" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(@import("app.zig").default_mixer_channels);
+    const ci = try testSf2LibSetup(&app, alloc);
+
+    // 新建 → 自动命名
+    applySf2Choice(&app, .create_instrument, ci, .{ .sf2_program = 0 });
+    const ti = app.instruments.items.len - 1;
+    try std.testing.expect(std.mem.indexOf(u8, app.instruments.items[ti].name, "Grand Piano") != null);
+
+    // ① 没被用户命名过 → 「更换乐器」换音色时**自动名跟着变**（用户拍板：跟到改名为止）
+    applySf2Choice(&app, .{ .change_instrument = @intCast(ti) }, ci, .{ .sf2_program = 1 });
+    try std.testing.expect(std.mem.indexOf(u8, app.instruments.items[ti].name, "Violin") != null);
+
+    // ② 用户改名后 → 换音色**不许**动名字
+    _ = app.renameInstrumentByUser(ti, "我的钢琴");
+    try std.testing.expect(app.instruments.items[ti].name_custom);
+    applySf2Choice(&app, .{ .change_instrument = @intCast(ti) }, ci, .{ .sf2_program = 0 });
+    try std.testing.expectEqualStrings("我的钢琴", app.instruments.items[ti].name);
+    try std.testing.expectEqual(@as(u16, 0), app.instruments.items[ti].sf2_program);
+
+    // ③ 清空回车恢复自动命名 → 名字回到当前音色
+    try std.testing.expect(app.restoreAutoInstrumentName(ti));
+    try std.testing.expect(!app.instruments.items[ti].name_custom);
+    try std.testing.expect(std.mem.indexOf(u8, app.instruments.items[ti].name, "Grand Piano") != null);
 }

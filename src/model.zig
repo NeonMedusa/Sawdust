@@ -138,6 +138,11 @@ pub const Instrument = struct {
     /// 重试节流（帧递减；>0 时不发起加载——防每帧反复探测缺失文件）
     fail_wait: u16 = 0,
 
+    // ── 名字 / 关联预设名 ──
+    /// 名字是否被**用户亲手改过**（v11）。true → 换乐器/换音色/加载预设都**不许**自动改名；
+    /// 重命名框清空并回车 → 清回 false 并立即重新自动命名。
+    name_custom: bool = false,
+
     /// 待恢复的插件音色（工程加载/撤销时从存档解码；实例就绪后由 syncInstrumentPlugins 应用）
     pending_state: ?[]u8 = null,
     pending_state_ctrl: ?[]u8 = null,

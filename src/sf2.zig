@@ -370,6 +370,8 @@ const GeneratorKind = enum(u16) {
     startloop_addrs_offset = 2,
     endloop_addrs_offset = 3,
     start_addrs_coarse = 4,
+    /// 采样/循环偏移的 coarse 部分（单位 32768 样本；SF2.04 把循环 coarse 放在 45/50）
+    end_addrs_coarse = 12,
     /// 调制 LFO / 颤音 LFO / 调制包络 → 音高与音量（规范 §8.1.2 #5/#6/#7/#13）
     modlfo_to_pitch = 5,
     vib_lfo_to_pitch = 6,
@@ -442,10 +444,14 @@ const ZoneGens = struct {
     key_hi: u8 = 127,
     vel_lo: u8 = 0,
     vel_hi: u8 = 127,
-    start_off: u32 = 0,
-    end_off: u32 = 0,
-    loop_start_off: u32 = 0,
-    loop_end_off: u32 = 0,
+    /// 采样/循环的**有符号**偏移（生成器 0..5 与 45/50；coarse 单位 = 32768 样本）。
+    /// 以前只收正值 → 负偏移被默默丢掉：实测 Timbres of Heaven 的电吉他靠
+    /// `endloopAddrsOffset = -32` 把循环末点往回拉 32 个样本，丢了就变成
+    /// 循环长 32 样本 → 接缝跳变 20 倍 → 长按 1 秒后变成 59 Hz 的“电流音”。
+    start_off: i32 = 0,
+    end_off: i32 = 0,
+    loop_start_off: i32 = 0,
+    loop_end_off: i32 = 0,
     root_key: ?u8 = null,
     coarse: i16 = 0,
     fine: i16 = 0,
@@ -806,28 +812,14 @@ const InstZone = struct { inst: u16, gens: ZoneGens };
 
 fn applyGen(g: *ZoneGens, kind: GeneratorKind, val: GenVal) void {
     switch (kind) {
-        .start_addrs_offset => {
-            const v = genI16(val);
-            if (v >= 0) g.start_off = @intCast(v);
-        },
-        .end_addrs_offset => {
-            const v = genI16(val);
-            // 负偏移表示"提前结束"，用无符号偏移表达不了 → 记在 loop_end_off 之外的独立字段？
-            // v1：只在为正时叠加（负偏移罕见，文档里注明）
-            if (v >= 0) g.end_off = @intCast(v);
-        },
-        .startloop_addrs_offset => {
-            const v = genI16(val);
-            if (v >= 0) g.loop_start_off = @intCast(v);
-        },
-        .endloop_addrs_offset => {
-            const v = genI16(val);
-            if (v >= 0) g.loop_end_off = @intCast(v);
-        },
-        .start_addrs_coarse => {
-            const v = genI16(val);
-            if (v >= 0) g.start_off += @as(u32, @intCast(v)) * 32768;
-        },
+        // ── 采样/循环偏移（§8.1.2 #0..#4 / #12 / 扩展 #45/#50）：**全部有符号**，
+        // 同一目标可以叠两条（fine + coarse）
+        .start_addrs_offset => g.start_off += genI16(val),
+        .end_addrs_offset => g.end_off += genI16(val),
+        .startloop_addrs_offset => g.loop_start_off += genI16(val),
+        .endloop_addrs_offset => g.loop_end_off += genI16(val),
+        .start_addrs_coarse => g.start_off += @as(i32, genI16(val)) * 32768,
+        .end_addrs_coarse => g.end_off += @as(i32, genI16(val)) * 32768,
         .pan => g.pan = genI16(val),
         .initial_filter_fc => {
             const v = genI16(val);
@@ -879,14 +871,8 @@ fn applyGen(g: *ZoneGens, kind: GeneratorKind, val: GenVal) void {
         .sample_modes => g.modes = val.lo,
         .scale_tuning => g.scale = genI16(val),
         .overriding_root_key => g.root_key = val.lo,
-        .start_loop_coarse => {
-            const v = genI16(val);
-            if (v >= 0) g.loop_start_off += @as(u32, @intCast(v)) * 32768;
-        },
-        .end_loop_coarse => {
-            const v = genI16(val);
-            if (v >= 0) g.loop_end_off += @as(u32, @intCast(v)) * 32768;
-        },
+        .start_loop_coarse => g.loop_start_off += @as(i32, genI16(val)) * 32768,
+        .end_loop_coarse => g.loop_end_off += @as(i32, genI16(val)) * 32768,
         // 主动忽略（v1 不做），保留分支便于以后扩展
         else => {},
     }
@@ -1046,20 +1032,30 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
     // `dwEnd` = “该样本后面那 46 个零值的第一个”；`dwEndloop` = “循环后第一个数据点
     // （等价于循环起点的那个）”。两者都是**开区间**；我们内部用闭区间（`len = end-start+1`）
     // → 这里各减 1。不减的后果：每层多读 1 帧，且循环末尾多带一个零点（循环处可听到“咔”）。
-    const s_start = @as(u64, h.start) + g.start_off;
-    const s_end_excl = @as(u64, h.end) + g.end_off;
-    if (s_end_excl <= s_start) return null; // 空样本：不生成 zone
-    const s_end = s_end_excl - 1;
-    const l_start = @as(u64, h.loop_start) + g.loop_start_off;
-    var l_end_excl = @as(u64, h.loop_end) + g.loop_end_off;
-    if (l_end_excl <= l_start) l_end_excl = l_start + 1; // 退化循环：至少 1 帧
-    if (s_end > std.math.maxInt(u32) or l_end_excl > std.math.maxInt(u32)) return null;
-    const l_end = @min(l_end_excl - 1, s_end);
+    // **全程有符号**（i64）：生成器的采样/循环偏移可以是负的
+    const h_start: i64 = h.start;
+    const h_end: i64 = h.end; // 开区间右界（规范：`dwEnd` = 数据后面那个零值的下标）
+    var s_start = h_start + g.start_off;
+    var s_end_excl = h_end + g.end_off;
+    s_start = std.math.clamp(s_start, h_start, h_end - 1);
+    s_end_excl = std.math.clamp(s_end_excl, s_start + 1, h_end);
+    // 循环点：算出越界（真实字体里见过把循环推到样本外的垃圾偏移）→ 退回样本头自带的循环
+    var l_start = @as(i64, h.loop_start) + g.loop_start_off;
+    var l_end_excl = @as(i64, h.loop_end) + g.loop_end_off;
+    if (l_start < s_start or l_end_excl > s_end_excl or l_end_excl <= l_start) {
+        l_start = @as(i64, h.loop_start);
+        l_end_excl = @as(i64, h.loop_end);
+    }
+    l_start = std.math.clamp(l_start, s_start, s_end_excl - 1);
+    l_end_excl = std.math.clamp(l_end_excl, l_start + 1, s_end_excl);
+    const s_end = s_end_excl - 1; // 闭区间
+    const l_end = l_end_excl - 1; // 闭区间
+    if (s_end > std.math.maxInt(u32) or l_end > std.math.maxInt(u32)) return null;
 
     return .{
         .start = @intCast(s_start),
         .end = @intCast(s_end),
-        .loop_start = @intCast(@min(l_start, s_end)),
+        .loop_start = @intCast(std.math.clamp(l_start, s_start, s_end)),
         .loop_end = @intCast(l_end),
         .sample_rate = h.sample_rate,
         .root_key = g.root_key orelse h.original_pitch,
@@ -1839,4 +1835,25 @@ test "sf2: 时间/衰减单位换算" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), cbToGain(0), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), cbToGain(200), 0.0005);
     try std.testing.expect(cbToGain(1000) < 0.0001);
+}
+
+test "sf2: 采样/循环偏移生成器必须接受**负值**（fine 与 coarse 都有符号）" {
+    // 实测事故：Timbres of Heaven 的电吉他靠 `endloopAddrsOffset = -32` 把循环末点
+    // 往回拉 32 样本；以前 `if (v >= 0)` 把负值丢掉 → 循环长出 32 样本 → 接缝跳变 20×
+    // → 长按 1 s 后变成 59 Hz 的“电流音”。
+    var g = ZoneGens{};
+    // startloopAddrsOffset = +24691
+    applyGen(&g, .startloop_addrs_offset, .{ .lo = 24691 & 0xFF, .hi = @intCast(24691 >> 8) });
+    // endloopAddrsOffset = -32
+    applyGen(&g, .endloop_addrs_offset, .{ .lo = 0xE0, .hi = 0xFF });
+    try std.testing.expectEqual(@as(i32, 24691), g.loop_start_off);
+    try std.testing.expectEqual(@as(i32, -32), g.loop_end_off);
+    // coarse 同样有符号（45/50，单位 32768 样本）
+    applyGen(&g, .start_loop_coarse, .{ .lo = 0xFF, .hi = 0xFF }); // -1
+    try std.testing.expectEqual(@as(i32, 24691 - 32768), g.loop_start_off);
+    applyGen(&g, .end_addrs_coarse, .{ .lo = 0xFF, .hi = 0xFF }); // -1（12）
+    try std.testing.expectEqual(@as(i32, -32768), g.end_off);
+    // fine + coarse 叠加（真实字体常见写法）
+    applyGen(&g, .end_addrs_offset, .{ .lo = 100, .hi = 0 });
+    try std.testing.expectEqual(@as(i32, -32768 + 100), g.end_off);
 }
