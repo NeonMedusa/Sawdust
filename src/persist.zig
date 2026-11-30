@@ -87,6 +87,11 @@ const RemovedField = struct {
     T: type,
     /// 从这个版本开始**不再存在**（`ver < removed_in` 的档里有它）
     removed_in: u8,
+    /// 从哪个版本**才开始存在**（0 = 首版就有）。
+    /// ⚠ **中间版本短暂存在**的字段必须填它：`SavedSynth.bend_range` 是 v10 加的、
+    /// v11 删的——读 v6..v9 档时当时根本没这个字节，按 `removed_in` 一刀切会多读 1 字节，
+    /// 整档错位（实测：v6 工程打不开，报在 `SavedInstrument.name`）。
+    added_in: u8 = 0,
 };
 
 const removed_fields = [_]RemovedField{
@@ -105,7 +110,7 @@ const removed_fields = [_]RemovedField{
     .{ .owner = "SavedLane", .name = "curve_kind", .before = "points", .T = u8, .removed_in = binary_version_v9 },
     // 6) SavedSynth.bend_range：v11 迁到乐器级（`SavedInstrument.bend_range`）；它在 SavedSynth 末尾。
     //    旧 v10 档里有它 → 读旧档时必须跳过，否则字节流错位（与 v5 事故同型）。
-    .{ .owner = "SavedSynth", .name = "bend_range", .before = "", .T = u8, .removed_in = binary_version_v11 },
+    .{ .owner = "SavedSynth", .name = "bend_range", .before = "", .T = u8, .removed_in = binary_version_v11, .added_in = binary_version_v10 },
 };
 
 /// 默认文件名
@@ -318,6 +323,8 @@ pub const SavedInstrument = struct {
     key_mode: u32 = 0,
     /// 关联预设名（最近加载/保存的预设；展示/保存预填用；空 = 无）
     preset_name: []const u8 = "",
+    /// 名字被**用户亲手改过**（v11；旧档缺失 → false = 可自动命名）
+    name_custom: bool = false,
     /// VST3 乐器插件路径（kind == 2 时有效；空 = 非插件乐器）
     plugin_path: []const u8 = "",
     /// VST3 乐器**音色状态**（base64 文本；空 = 无/未捕获）。组件状态与控制器状态各一份。
@@ -626,6 +633,13 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         // 乐器弯音位置（v10）/ 弯音行程（v11）——都在 SavedInstrument，跨引擎共用
         if (comptime std.mem.eql(u8, name, "pitch")) return binary_version_v10;
         if (comptime std.mem.eql(u8, name, "bend_range")) return binary_version_v11;
+        // 名字“用户自定义”标志（v11；旧档跳过 → false = 允许自动命名）
+        if (comptime std.mem.eql(u8, name, "name_custom")) return binary_version_v11;
+        // **SF2 字段（v11）**：v10 发布版根本没有这三个字段。漏登 → 读 v10 档时多读 3 个字段
+        // → 后面全部错位（实测：真实 v10 工程打不开，报在 `SavedDrumPad.name`）。
+        inline for (.{ "sf2_path", "sf2_bank", "sf2_program" }) |fn_name| {
+            if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v11;
+        }
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedSynth")) {
@@ -643,6 +657,20 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         return null;
     }
     return null;
+}
+
+/// 读档出错时的**现场定位**（`SAWDUST_SAVE_TRACE=1`）：把“哪个结构/字段/偏移出错”打到 stderr。
+/// 为什么常驻：这一族事故（字段漏登 → 整档错位 → 只报一个 `CorruptProject`）已经踩了三次，
+/// 没有现场信息就只能靠猜（本次 v10 真实工程打不开就是它找出来的）。
+var trace_errors: bool = false;
+
+/// 显式开关（测试用；正常路径由 `fromBinary` 按环境变量置一次）
+pub fn setTraceErrors(on: bool) void {
+    trace_errors = on;
+}
+
+fn traceFail(comptime T: type, comptime fname: []const u8, r: *const BinReader, e: anyerror) void {
+    if (trace_errors) std.debug.print("[save] 读取失败：{s}.{s} @ 偏移 {d} → {s}\n", .{ @typeName(T), fname, r.pos, @errorName(e) });
 }
 
 /// 读 `ver` 版本存档时，字段 `name` 是否应**跳过不读**（比它首次出现的版本更旧）。
@@ -681,7 +709,7 @@ fn structByOwner(comptime owner: []const u8) type {
 fn binWriteRemoved(comptime T: type, w: *BinWriter, comptime before: []const u8) !void {
     inline for (removed_fields) |rf| {
         if (comptime removedMatches(T, rf, before)) {
-            if (w.version < rf.removed_in) try binWriteValue(rf.T, w, std.mem.zeroes(rf.T));
+            if (w.version < rf.removed_in and w.version >= rf.added_in) try binWriteValue(rf.T, w, std.mem.zeroes(rf.T));
         }
     }
 }
@@ -690,7 +718,7 @@ fn binWriteRemoved(comptime T: type, w: *BinWriter, comptime before: []const u8)
 fn binReadRemoved(comptime T: type, r: *BinReader, a: std.mem.Allocator, comptime before: []const u8) !void {
     inline for (removed_fields) |rf| {
         if (comptime removedMatches(T, rf, before)) {
-            if (r.version < rf.removed_in) _ = try binReadValue(rf.T, r, a);
+            if (r.version < rf.removed_in and r.version >= rf.added_in) _ = try binReadValue(rf.T, r, a);
         }
     }
 }
@@ -919,7 +947,10 @@ fn binReadValue(comptime T: type, r: *BinReader, a: std.mem.Allocator) !T {
         .@"struct" => |s| {
             var out: T = undefined;
             inline for (s.field_names, s.field_types, s.field_attrs) |fname, FType, attrs| {
-                try binReadRemoved(T, r, a, fname);
+                binReadRemoved(T, r, a, fname) catch |e| {
+                    traceFail(T, fname, r, e);
+                    return e;
+                };
                 if (comptime introducedVersion(T, fname) != null) {
                     if (legacySkip(r.version, T, fname)) {
                         // 旧版本没有该字段 → 用声明默认值（0.17：默认值挂在 field_attrs 上）
@@ -928,26 +959,47 @@ fn binReadValue(comptime T: type, r: *BinReader, a: std.mem.Allocator) !T {
                         // **必须和写入端一致**：版本门控字段里也有 plugin_state/plugin_state_ctrl，
                         // 写端走 b64、读端若当普通字符串 → 整条流错位（实测：含 VST3 鼓组层的工程打不开，
                         // 报 “integer does not fit in destination type”）。
-                        @field(out, fname) = try binReadB64Field(r, a);
+                        @field(out, fname) = binReadB64Field(r, a) catch |e| {
+                            traceFail(T, fname, r, e);
+                            return e;
+                        };
                     } else {
-                        @field(out, fname) = try binReadValue(FType, r, a);
+                        @field(out, fname) = binReadValue(FType, r, a) catch |e| {
+                            traceFail(T, fname, r, e);
+                            return e;
+                        };
                     }
                 } else if (comptime isB64TextField(fname, FType)) {
-                    @field(out, fname) = try binReadB64Field(r, a);
+                    @field(out, fname) = binReadB64Field(r, a) catch |e| {
+                        traceFail(T, fname, r, e);
+                        return e;
+                    };
                 } else if (comptime changedFieldInfo(T, fname)) |cf| {
                     // 旧档里是旧类型（`bpm` 旧档 i32；`pan` 旧档 0..127）→ 读完再转成当前类型
                     if (r.version < cf.changed_in) {
-                        const raw = try binReadValue(cf.old_T, r, a);
+                        const raw = binReadValue(cf.old_T, r, a) catch |e| {
+                            traceFail(T, fname, r, e);
+                            return e;
+                        };
                         @field(out, fname) = convertLegacyTo(FType, raw) / cf.legacy_scale;
                     } else {
-                        @field(out, fname) = try binReadValue(FType, r, a);
+                        @field(out, fname) = binReadValue(FType, r, a) catch |e| {
+                            traceFail(T, fname, r, e);
+                            return e;
+                        };
                     }
                 } else {
                     // 溢出/错位在 `binReadValue` 里已转成 `error.CorruptProject`（不 panic）
-                    @field(out, fname) = try binReadValue(FType, r, a);
+                    @field(out, fname) = binReadValue(FType, r, a) catch |e| {
+                        traceFail(T, fname, r, e);
+                        return e;
+                    };
                 }
             }
-            try binReadRemoved(T, r, a, ""); // 结构体末尾的已删字段
+            binReadRemoved(T, r, a, "") catch |e| {
+                traceFail(T, "<tail>", r, e); // 结构体末尾的已删字段
+                return e;
+            };
             return out;
         },
         else => @compileError("bin: unsupported type " ++ @typeName(T)),
@@ -1015,6 +1067,8 @@ pub fn toBinaryLegacyV5(allocator: std.mem.Allocator, project: Project) ![]u8 {
 /// v5 二进制 → 工程。返回值与 `fromJson` 同型（`.value` / `.deinit()`）——
 /// 内部用 ArenaAllocator 持有切片，调用方零差异。
 pub fn fromBinary(allocator: std.mem.Allocator, data: []const u8) !std.json.Parsed(Project) {
+    // 现场诊断开关：`SAWDUST_SAVE_TRACE=1` → 出错时把结构/字段/偏移打到 stderr
+    if (std.c.getenv("SAWDUST_SAVE_TRACE")) |v| trace_errors = std.mem.eql(u8, std.mem.span(v), "1");
     const arena = try allocator.create(std.heap.ArenaAllocator);
     errdefer allocator.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(allocator);
@@ -1850,6 +1904,81 @@ test "persist: v9 档（v10 前）——弯音字段不得入档，读后取默�
     defer p2.deinit();
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), p2.value.instruments[0].pitch, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 12.0), p2.value.instruments[0].bend_range, 1e-6);
+}
+
+test "persist: v10 档——旧布局整档不错位（无 sf2 字段 / `SavedSynth` 末尾有 bend_range / 鼓组跟着）" {
+    // **真实事故復现**：v10 发布版（提交 aae69ce）的 `SavedInstrument` **没有**
+    // `sf2_path/sf2_bank/sf2_program`。sf2 功能落地时这三个字段没登 `introducedVersion` →
+    // 读 v10 真实工程时多读 3 个字段 → 字节流错位，报在**后面某个** `SavedDrumPad.name`
+    // （实测：带鼓组的 v10 工程打不开）。
+    // v11 还同时新增了 `SavedInstrument.bend_range` / `name_custom`，删了 `SavedSynth.bend_range`。
+    const a = std.testing.allocator;
+    var layers = [_]SavedDrumLayer{.{ .uid = 1, .kind = 0, .gain = 0.8, .source_preset = "鼓预设" }};
+    var pads = [_]SavedDrumPad{.{ .pitch = 36, .name = "Kick", .layers = &layers }};
+    var insts = [_]SavedInstrument{
+        .{ .uid = 5, .name = "SF2 钢琴", .kind = 4, .pitch = 0.75, .bend_range = 12, .name_custom = true, .sf2_path = "libs/piano.sf2", .sf2_bank = 0, .sf2_program = 40 },
+        // 第二件：鼓组（pads 跟在后面——漏登字段时错位就报在这里）
+        .{ .uid = 6, .name = "Kit", .kind = 1, .kit = .{ .pads = &pads } },
+    };
+    const proj = Project{ .bpm = 94, .instruments = &insts };
+
+    // 写 v10 布局：sf2 字段 / name_custom / SavedInstrument.bend_range 自动被省略，
+    // `SavedSynth.bend_range`（u8）自动补上——即真实 v10 档的形状
+    const bytes = try toBinaryAtVersion(a, proj, binary_version_v10);
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(u8, binary_version_v10), bytes[4]);
+    var parsed = try fromBinary(a, bytes); // ← 修复前这里报 CorruptProject
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.instruments.len);
+    const ins0 = parsed.value.instruments[0];
+    try std.testing.expectEqualStrings("SF2 钢琴", ins0.name);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), ins0.pitch, 1e-6); // v10 字段照读
+    try std.testing.expectEqualStrings("", ins0.sf2_path); // v11 字段 → 默认
+    try std.testing.expectEqual(@as(u32, 0), ins0.sf2_bank);
+    try std.testing.expectEqual(@as(u32, 0), ins0.sf2_program);
+    try std.testing.expect(!ins0.name_custom);
+    try std.testing.expectApproxEqAbs(@import("model.zig").bend_range_default, ins0.bend_range, 1e-6);
+    // 第二件完好（字节流未错位）
+    const ins1 = parsed.value.instruments[1];
+    try std.testing.expectEqualStrings("Kit", ins1.name);
+    try std.testing.expectEqual(@as(usize, 1), ins1.kit.pads.len);
+    try std.testing.expectEqualStrings("Kick", ins1.kit.pads[0].name);
+    try std.testing.expectEqualStrings("鼓预设", ins1.kit.pads[0].layers[0].source_preset);
+
+    // 当前版本（v11）往返：sf2 字段/名字标志都真的落盘
+    const cur = try toBinary(a, proj);
+    defer a.free(cur);
+    var p2 = try fromBinary(a, cur);
+    defer p2.deinit();
+    const c0 = p2.value.instruments[0];
+    try std.testing.expectEqualStrings("libs/piano.sf2", c0.sf2_path);
+    try std.testing.expectEqual(@as(u32, 40), c0.sf2_program);
+    try std.testing.expect(c0.name_custom);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), c0.bend_range, 1e-6);
+}
+
+test "persist: v6 档（`SavedSynth` 当时没有 bend_range）整档不错位" {
+    // 真实事故：`SavedSynth.bend_range` 是 **v10 新增、v11 删除**的字段。
+    // `removed_fields` 原来只有 `removed_in` → 读 v6..v9 档时也多读 1 字节 → 整档错位
+    // （实测：v6 的 VST 工程打不开，报在 `SavedInstrument.name`）。现在加了 `added_in`。
+    const a = std.testing.allocator;
+    var layers = [_]SavedDrumLayer{.{ .uid = 3, .kind = 0, .gain = 0.7, .source_preset = "层预设" }};
+    var pads = [_]SavedDrumPad{.{ .pitch = 38, .name = "Snare", .layers = &layers }};
+    var insts = [_]SavedInstrument{
+        .{ .uid = 1, .name = "Bass", .kind = 2, .plugin_path = "X.vst3" },
+        .{ .uid = 2, .name = "鼓", .kind = 1, .kit = .{ .pads = &pads } },
+    };
+    const proj = Project{ .bpm = 112, .instruments = &insts };
+
+    const bytes = try toBinaryAtVersion(a, proj, 6);
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(u8, 6), bytes[4]);
+    var parsed = try fromBinary(a, bytes); // ← 修复前：CorruptProject
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.instruments.len);
+    try std.testing.expectEqualStrings("Bass", parsed.value.instruments[0].name);
+    try std.testing.expectEqualStrings("鼓", parsed.value.instruments[1].name); // UTF-8 多字节
+    try std.testing.expectEqualStrings("Snare", parsed.value.instruments[1].kit.pads[0].name);
 }
 
 test "persist: v10 档——`SavedSynth.bend_range` 读旧档要跳过；v11 的乐器级字段取默认" {

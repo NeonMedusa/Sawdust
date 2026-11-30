@@ -3819,6 +3819,18 @@ pub fn sf2AllOff(engine: *Engine, i: usize) void {
 }
 
 /// 起音：按 zone 的键/力度范围发声（一个音符可能多层）
+/// **SF2 规范 §8.1.2 #17 的 pan 律**：`pan`（−500..+500，单位 0.1%）是**平衡**（线性交叉），
+/// 不放大、中心不吃衰减：
+/// - 规范原文：`−250` = 「左 75%、右 25%」（= −250/1000 的**同比例**）；±50% 以上 = 全侧；
+/// - 这里保留“中心 = 两侧 ×1”的绝对电平（规范那套 0.5/0.5 会整体低 6 dB；
+///   比例一致，听感相同，且不打开 SF2 与其它引擎的电平差），
+/// - 以前用的是**归一化等功率**（`cos/sin × √2`）→ 偏侧的那边会 **+2.3 dB 提升**，
+///   与规范“只衰减对侧”不符，音色叠层时会改变立体声像
+fn sf2PanGains(pan_frac: f32) [2]f32 {
+    const d = std.math.clamp(pan_frac, -0.5, 0.5);
+    return .{ std.math.clamp(1.0 - d * 2.0, 0.0, 1.0), std.math.clamp(1.0 + d * 2.0, 0.0, 1.0) };
+}
+
 pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity: u8, note_pan: f32, at_step: i32) void {
     const table = params.instrument_sf2_table[i].load(.acquire) orelse return;
     const vs = sf2Voices(engine, i) orelse return;
@@ -3897,8 +3909,8 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
         // 衰减单位（规范 §8.1.2 #48）：centibel —— 60 → −6 dB，即 0.1 dB/单位
         const atten_denom: f32 = 200.0; // gain = 10^(−cB/200)
         const atten_gain = std.math.pow(f32, 10.0, -@as(f32, @floatFromInt(z.atten_cb)) / atten_denom);
-        const pan01 = std.math.clamp(0.5 + @as(f32, @floatFromInt(z.pan)) / 1000.0 + (note_pan - 0.5), 0.0, 1.0);
-        const bg = balanceGains(pan01);
+        const pan_frac = std.math.clamp(@as(f32, @floatFromInt(z.pan)) / 1000.0 + (note_pan - 0.5), -0.5, 0.5);
+        const bg = sf2PanGains(pan_frac);
 
         // 帧索引（每个样本头 = 一段连续 mono 数据；立体声是两条独立样本头，无跨步）
         const len = z.end - z.start + 1;
@@ -4062,11 +4074,14 @@ pub fn mixSf2(
             // **循环折返要在读取之前**（否则读到 len 末尾就先判“结束”了 → 循环永远不生效，
             // 实测：循环音只响一个采样长度）。
             // modes==1：总循环；modes==3：只有未进入 release 时循环。
-            if (v.loop_on and (!v.loop_until_release or v.stage != .release)) {
-                const lr: f64 = @floatFromInt(v.loop_r);
-                if (v.pos > lr) {
+            // 折返点取 **`loop_r + 1`（开区间右界）**：循环区在连续时间上是 `[loop_l, loop_r+1)`，
+            // 按 `> loop_r` 折返会把最后那一个分数样本吃掉（短循环下听得到相位抖动）。
+            const looping = v.loop_on and (!v.loop_until_release or v.stage != .release);
+            if (looping) {
+                const lr1: f64 = @as(f64, @floatFromInt(v.loop_r)) + 1.0;
+                if (v.pos >= lr1) {
                     const loop_len: f64 = @floatFromInt(v.loop_r - v.loop_l + 1);
-                    while (v.pos > lr) v.pos -= loop_len;
+                    while (v.pos >= lr1) v.pos -= loop_len;
                     const ll: f64 = @floatFromInt(v.loop_l);
                     if (v.pos < ll) v.pos = ll;
                 }
@@ -4085,9 +4100,23 @@ pub fn mixSf2(
                 v.active = false;
                 break;
             }
-            const im1 = if (pos_i > 0) pos_i - 1 else 0;
-            const ip1 = @min(pos_i + 1, v.len - 1);
-            const ip2 = @min(pos_i + 2, v.len - 1);
+            // **插值邻居必须跟着循环折返**：短循环（几百个样本）里，
+            // 取 `loop_r` 之后的样本（尾音/静音）会在每次折返处爆一个台阶 →
+            // 听感是持续的“电流音/嗡嗡声”（实测：电吉他 C0..E4 区那个 334 样本循环）。
+            var im1 = if (pos_i > 0) pos_i - 1 else 0;
+            var ip1 = pos_i + 1;
+            var ip2 = pos_i + 2;
+            if (looping and pos_i >= v.loop_l and pos_i <= v.loop_r) {
+                const ll = v.loop_l;
+                const lr = v.loop_r;
+                const llen = lr - ll + 1;
+                if (im1 < ll) im1 = lr; // 循环左边界：前一个样本 = 循环末尾
+                if (ip1 > lr) ip1 = ll + (ip1 - lr - 1) % llen;
+                if (ip2 > lr) ip2 = ll + (ip2 - lr - 1) % llen;
+            } else {
+                ip1 = @min(ip1, v.len - 1);
+                ip2 = @min(ip2, v.len - 1);
+            }
             const frac: f32 = @floatCast(v.pos - @as(f64, @floatFromInt(pos_i)));
             const rd = struct {
                 fn f(tb: *const sf2.Table, bs: usize, ix: usize, lo: bool, kk16: f32, kk24: f32) f32 {
@@ -4271,15 +4300,33 @@ test "audio: SF2 面板声像旋钮必须生效（回归：以前 SF2 分支没�
     var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
     params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
 
-    // 乐器声像拧到最左 → 声部左增益应当大、右增益 0（zone 自身 pan = 0 居中）
+    // 乐器声像拧到最左 → 声部左增益 1.0、右增益 0（规范 §8.1.2 #17：平衡，**不放大**）
     params.instrument_pan[0].store(0.0, .monotonic);
     dispatchNote(&engine, synth.NoteEvent{ .kind = .on, .pitch = 60, .instrument = 0 });
     var vi: usize = 0;
     while (vi < engine.sf2_voices[0].len and !engine.sf2_voices[0][vi].active) : (vi += 1) {}
     try std.testing.expect(vi < engine.sf2_voices[0].len);
     const v = &engine.sf2_voices[0][vi];
-    try std.testing.expect(v.pan_l > 1.3); // ≈√2
-    try std.testing.expect(v.pan_r < 0.05);
+    try std.testing.expect(v.pan_l > 0.99);
+    try std.testing.expect(v.pan_r < 0.01);
+}
+
+test "audio: SF2 声像律按规范 §8.1.2 #17（± 250 = 75% / 25% 的比例，不放大）" {
+    // 规范原文：“a value of -250 indicates 75% of full level to the left and 25% to the right”
+    // → 左右比例 3:1；这里保留“中心 = 1.0”的绝对电平（比例一致，不引入 6 dB 电平差）。
+    const l = sf2PanGains(-0.25);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), l[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), l[1], 1e-5);
+    const r = sf2PanGains(0.25);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), r[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), r[1], 1e-5);
+    const c = sf2PanGains(0.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), c[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), c[1], 1e-5);
+    // 越界（±50% 以上）→ 硬声像，且**任何一侧都不超过 1.0**（规范：只衰减对侧）
+    const hard = sf2PanGains(0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), hard[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), hard[1], 1e-5);
 }
 
 test "audio: SF2 池满抢音——一个音的多 zone 不能撞进同一槽（回归：滑键只剩右声道）" {
@@ -7460,4 +7507,151 @@ test "audio: 节拍器去重——循环回跳（块尾一拍 + 回跳后小节�
     n2 = dedupeBeats(&e, 200_000, gap_frames, buf[0..n2], 1);
     try std.testing.expectEqual(@as(usize, 1), n2); // 只剩 tap
     try std.testing.expectEqual(@as(u32, 0), buf[0].at);
+}
+
+test "audio: SF2 短循环——插值邻居必须跟着折返（否则每次折返爆台阶 = 电流音）" {
+    // 真实事故：Timbres of Heaven 的 0:29 电吉他，键 60..64（C4..E4）命中一个
+    // **334 样本**的短循环。循环区之后是尾音（近似静音），旧实现只在 `pos` 上折返，
+    // 插值的 `+1/+2` 采样仍读到循环**外** → 每次折返爆一个台阶 → 约 66 Hz 的嗡嗡=“电流音”。
+    // 复现：循环区是一段**常量**（折返后本应完全连续），循环外全 0（模拟尾音静音）。
+    // 旧实现每次折返都会把插值结果往 0 拽 → 相邻样本跳变≈满幅；修好后稳态跳变≈0。
+    const alloc = std.testing.allocator;
+    const loop_lo: u32 = 1000;
+    const loop_len: u32 = 168;
+    var samples: [16000]i16 = @splat(0);
+    for (loop_lo..loop_lo + loop_len) |k| samples[k] = 30000;
+
+    var zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 15999,
+        .loop_start = loop_lo,
+        .loop_end = loop_lo + loop_len - 1,
+        .modes = 1, // 总循环
+        .sample_rate = 44100,
+        .root_key = 62, // 键 60 相对根音 62（+10 音分）→ **非整数**步进（分数部分才会动）
+        .fine = 10,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .filter_fc = 13500,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = &zones, .samples = &samples };
+
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 44100;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+
+    // 跳过前 3 块（进入循环区前的静音段），只看**稳态**
+    var b: [2048]f32 = @splat(0);
+    var prev: f32 = 0;
+    var max_delta: f32 = 0;
+    var acc: f64 = 0;
+    var cnt: usize = 0;
+    var it: usize = 0;
+    while (it < 20) : (it += 1) {
+        @memset(&b, 0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+        if (it < 3) {
+            prev = b[b.len - 1];
+            continue;
+        }
+        for (b) |x| {
+            max_delta = @max(max_delta, @abs(x - prev));
+            prev = x;
+            acc += @as(f64, x) * @as(f64, x);
+            cnt += 1;
+        }
+    }
+    const rms: f32 = @floatCast(@sqrt(acc / @as(f64, @floatFromInt(cnt))));
+    try std.testing.expect(max_delta < 0.02); // 折返处不许有台阶
+    try std.testing.expect(rms > 0.3); // 循环没塌成静音
+}
+
+test "audio: 真实音源——0:29 电吉他长按不得出现“短循环嗡嗡”（自相关@循环周期回归）" {
+    // 实测事故：这本字体的电吉他 zone 用 `endloopAddrsOffset = -32` 把循环末点往回拉，
+    // 以前负偏移被丢掉 → 循环长出 32 样本 → 接缝跳变 20× → 长按 1 s 后变成
+    // ~59 Hz 的“电流音/Windows 死机声”。这里直接量**循环周期的自相关**：
+    // 修好前 ac@811 ≈ 0.82（整段被 59 Hz 梳状占据），修好后应显著下降，而 C4 周期仍在。
+    const path_z = std.c.getenv("SAWDUST_SF2_SMOKE") orelse return;
+    const path = std.mem.span(path_z);
+    const data = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.heap.page_allocator, .unlimited) catch return error.SkipZigTest;
+    defer std.heap.page_allocator.free(data);
+    var bank = sf2.parse(std.heap.page_allocator, data) catch return error.SkipZigTest;
+    defer bank.deinit();
+
+    var pi: ?usize = null;
+    for (bank.programs, 0..) |p, i| {
+        if (p.bank == 0 and p.preset == 29) pi = i;
+    }
+    const idx = pi orelse return error.SkipZigTest;
+    const t = try sf2.buildTable(std.testing.allocator, &bank, idx);
+    defer {
+        t.deinit();
+        std.testing.allocator.destroy(t);
+    }
+    // 先验结构：循环不能是“几十个样本”的短循环
+    var loop_ok = false;
+    for (t.zones) |z| {
+        if (60 >= z.key_lo and 60 <= z.key_hi) {
+            const llen = z.loop_end - z.loop_start + 1;
+            if (llen > 200) loop_ok = true;
+        }
+    }
+    try std.testing.expect(loop_ok);
+
+    var params = Params{};
+    try params.initCapacity(std.testing.allocator, 1, 1, 0);
+    defer params.deinit(std.testing.allocator);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = std.testing.allocator;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+    params.instrument_sf2_table[0].store(@ptrCast(t), .release);
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+
+    // 渲 4 s，取 2.5..3.5 s 做自相关
+    var mono: [48000]f32 = undefined;
+    var b: [2048]f32 = @splat(0);
+    var block: usize = 0;
+    while (block < 187) : (block += 1) { // 187 * 1024 ≈ 4.0 s
+        @memset(&b, 0);
+        mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
+        const start_frame = block * 1024;
+        var i: usize = 0;
+        while (i < 1024) : (i += 1) {
+            const f = start_frame + i;
+            if (f < 48000 * 5 / 2) continue;
+            if (f >= 48000 * 7 / 2) break;
+            mono[f - 48000 * 5 / 2] = 0.5 * (b[i * 2] + b[i * 2 + 1]);
+        }
+    }
+    var mean: f32 = 0;
+    for (mono) |v| mean += v;
+    mean /= mono.len;
+    var energy: f32 = 0;
+    for (mono) |v| energy += (v - mean) * (v - mean);
+    const ac = struct {
+        fn f(m: []const f32, mu: f32, e: f32, lag: usize) f32 {
+            var acc: f32 = 0;
+            var i: usize = 0;
+            while (i < m.len - lag) : (i += 1) acc += (m[i] - mu) * (m[i + lag] - mu);
+            return acc / e;
+        }
+    }.f;
+    // 采样率 22050、键 F 与根的差 -2 半音 + fine 10 → 播放比 ≈0.896；
+    // 修好后循环是 302 样本 → 输出周期 ≈ 302/0.896*48000/22050 ≈ 733；旧的 334 → 811。
+    const ac_old = ac(&mono, mean, energy, 811);
+    const ac_c4 = ac(&mono, mean, energy, 184);
+    if (sf2.sf2Debug()) std.debug.print("sf2 egt: ac@811={d:.3} ac@184={d:.3}\n", .{ ac_old, ac_c4 });
+    try std.testing.expect(ac_old < 0.5); // 修好前 ≈0.82
+    try std.testing.expect(ac_c4 > 0.2); // 基频仍在（不是把声音弄没了）
 }

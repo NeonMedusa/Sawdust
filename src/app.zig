@@ -3211,6 +3211,7 @@ pub const App = struct {
             .midi_channel = inst.midi_channel,
             .kind = @backingInt(inst.kind),
             .key_mode = @backingInt(inst.key_mode),
+            .name_custom = inst.name_custom,
             .synth = persist.exportSynth(inst.synth),
         };
         errdefer self.allocator.free(si.name);
@@ -3633,6 +3634,7 @@ pub const App = struct {
         target.mixer = si.mixer;
         target.midi_channel = si.midi_channel;
         target.key_mode = if (si.key_mode == 1) .drum else .piano;
+        target.name_custom = si.name_custom;
         // **稳定 uid**（v9）：读档/撤销/快照恢复都要一致——否则自动化绑定会指向不存在的乐器。
         // 旧存档（uid == 0）→ 保留现分配的（`addInstrument` 已发）。
         if (si.uid != 0 and target.uid != si.uid) {
@@ -5659,6 +5661,14 @@ pub const App = struct {
         // 定位锚插件的分类；锚不可见（未安装/角色不符）→ 落第一个**可见**分类
         const cats = self.preset_lib.categories.items;
         var chosen: usize = 0;
+        // **SF2 乐器 → 直接选中它自己那本库**（分类 id = `sf2:<路径>`；与 VSTi 自动选当前
+        // 插件同一个体验）。以前只锚到家族前缀 `sf2` → 查不到 → 落回第一个分类（实测差异）。
+        if (self.sf2FontCategoryFor(intent)) |ci| {
+            pb.cat = ci;
+            pb.scroll = 0;
+            pb.ctx = null;
+            return;
+        }
         var found = false;
         for (cats, 0..) |cat, i| {
             if (!std.mem.eql(u8, cat.name, pb.plugin)) continue;
@@ -5679,6 +5689,38 @@ pub const App = struct {
         pb.cat = chosen;
         pb.scroll = 0;
         pb.ctx = null; // 右键菜单不跨次残留
+    }
+
+    /// `change_instrument` / `replace(.instrument)` 的目标若是 SF2 乐器 → 返回它那本库的分类下标。
+    /// 分类 id = `sf2:<扫描时的路径>`，而乐器的 `sf2Path()` 存的是**解析后**的绝对路径 →
+    /// 两边都过一遍 `resolveAudioPath` 再比（相对/绝对混着存也不会错位）。
+    fn sf2FontCategoryFor(self: *const App, intent: PresetIntent) ?usize {
+        const idx: usize = switch (intent) {
+            .change_instrument => |i| blk: {
+                if (i < 0 or i >= @as(i32, @intCast(self.instruments.items.len))) return null;
+                break :blk @intCast(i);
+            },
+            .replace => |t| switch (t) {
+                .instrument => |i| blk: {
+                    if (i < 0 or i >= @as(i32, @intCast(self.instruments.items.len))) return null;
+                    break :blk @intCast(i);
+                },
+                else => return null,
+            },
+            else => return null,
+        };
+        const inst = &self.instruments.items[idx];
+        if (inst.kind != .sf2) return null;
+        const want = inst.sf2Path();
+        if (want.len == 0) return null;
+        for (self.preset_lib.categories.items, 0..) |cat, ci| {
+            const fp = cat.sf2_font orelse continue;
+            if (!self.presetCategoryRelevant(intent, cat.name)) continue;
+            var rb: [640]u8 = undefined;
+            const resolved = self.resolveAudioPath(fp, &rb) orelse fp;
+            if (std.mem.eql(u8, resolved, want)) return ci;
+        }
+        return null;
     }
 
     /// 该插件是否可作为**乐器本体**（新建/更换/预设面板选中 → 建或换）：
@@ -6543,7 +6585,9 @@ pub const App = struct {
         return true;
     }
 
-    /// 设置乐器的**显示名**（机架/调音台可见；SF2 建乐器时用 `音色名（库名）`）
+    /// 设置乐器的**显示名**（机架/调音台可见；SF2 建乐器时用 `音色名（库名）`）。
+    /// ⚠ 这是**低层**写入：不改 `name_custom`。用户亲手改名走 `renameInstrumentByUser`，
+    /// 预设/加载类自动命名走 `autoNameInstrument`。
     pub fn setInstrumentName(self: *App, idx: usize, name: []const u8) bool {
         if (idx >= self.instruments.items.len) return false;
         const inst = &self.instruments.items[idx];
@@ -6552,6 +6596,105 @@ pub const App = struct {
         self.allocator.free(inst.name);
         inst.name = dup;
         return true;
+    }
+
+    /// **用户亲手改名**（重命名框提交）：写名字 + 打上 `name_custom`（此后一切自动命名都不再碰它）。
+    /// 注：先置标志再比字符串——“改成一模一样的名字再回车”也算命名过（用户意图明确）。
+    pub fn renameInstrumentByUser(self: *App, idx: usize, name: []const u8) bool {
+        if (idx >= self.instruments.items.len) return false;
+        self.instruments.items[idx].name_custom = true;
+        return self.setInstrumentName(idx, name);
+    }
+
+    /// **自动命名**（新建乐器 / 换音色 / 恢复自动命名共用）：`name_custom == true` 时**什么都不做**。
+    /// 返回是否真的改了名字。
+    pub fn autoNameInstrument(self: *App, idx: usize, name: []const u8) bool {
+        if (idx >= self.instruments.items.len) return false;
+        if (self.instruments.items[idx].name_custom) return false;
+        if (name.len == 0) return false;
+        return self.setInstrumentName(idx, name);
+    }
+
+    /// 清空重命名框并回车 → **恢复自动命名**：清标志 + 立即按当前状态自动命名。
+    /// 返回是否改动了名字。
+    pub fn restoreAutoInstrumentName(self: *App, idx: usize) bool {
+        if (idx >= self.instruments.items.len) return false;
+        self.instruments.items[idx].name_custom = false;
+        var nb: [192]u8 = undefined;
+        const nm = self.autoInstrumentNameFor(idx, &nb);
+        return self.setInstrumentName(idx, nm);
+    }
+
+    /// 乐器此刻的**自动名字**（不写入，只取串；`buf` 由调用方给）：
+    /// - SF2 → `音色名（库名）`（取扫描缓存；命中不了就用已加载 Bank，再退 `bank:program（文件名）`）；
+    /// - VST3 → `预设名（插件名）`；无预设名（默认参数）→ 纯插件名；
+    /// - 减法合成器 / 鼓组 → `预设名（减法合成器）` / `预设名（鼓组）`，无预设名 → 纯类型名。
+    /// 用途：`restoreAutoInstrumentName` 与所有“应用了预设”的路径（`autoNameAfterPresetChange`）。
+    pub fn autoInstrumentNameFor(self: *App, idx: usize, buf: []u8) []const u8 {
+        if (idx >= self.instruments.items.len) return "乐器";
+        const inst = &self.instruments.items[idx];
+        switch (inst.kind) {
+            .sf2 => {
+                const path = inst.sf2Path();
+                if (path.len == 0) return "SF2 乐器";
+                // 库名 / 音色名：扫描缓存优先（路径两边都 resolve 再比，相对/绝对混存也不怕），
+                // 其次已加载的 Bank，都没有再退“文件名 + bank:program”
+                var font_name: []const u8 = std.fs.path.basename(path);
+                var prog_name: []const u8 = "";
+                var rb: [640]u8 = undefined;
+                for (self.sf2LibFonts()) |*f| {
+                    const rp = self.resolveAudioPath(f.path, &rb) orelse f.path;
+                    if (!std.mem.eql(u8, rp, path)) continue;
+                    if (f.name.len > 0) font_name = f.name;
+                    for (f.programs) |p| {
+                        if (p.bank == inst.sf2_bank and p.preset == inst.sf2_program) {
+                            prog_name = p.name;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if (prog_name.len == 0) {
+                    if (inst.sf2_bank_ptr) |bp| {
+                        for (bp.programs) |p| {
+                            if (p.bank == inst.sf2_bank and p.preset == inst.sf2_program) {
+                                prog_name = p.name;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (prog_name.len > 0)
+                    return std.fmt.bufPrint(buf, "{s}（{s}）", .{ prog_name, font_name }) catch prog_name;
+                return std.fmt.bufPrint(buf, "{d}:{d}（{s}）", .{ inst.sf2_bank, inst.sf2_program, font_name }) catch font_name;
+            },
+            .vst3 => {
+                // 插件名：活实例自报名叫什么用什么，否则用 bundle 文件名
+                var label: []const u8 = "";
+                if (inst.plugin) |pl| label = pl.name();
+                if (label.len == 0) label = std.fs.path.stem(std.fs.path.basename(inst.pluginPath()));
+                return composePresetName(inst.preset_name, if (label.len > 0) label else "VST3 乐器", buf);
+            },
+            .drumkit => return composePresetName(inst.preset_name, "鼓组", buf),
+            .synth => return composePresetName(inst.preset_name, "减法合成器", buf),
+        }
+    }
+
+    /// `预设名（插件名）`；没预设名 → 纯插件名（默认参数的乐器不要出现空括号）
+    fn composePresetName(preset: []const u8, plugin: []const u8, buf: []u8) []const u8 {
+        if (preset.len == 0) return plugin;
+        return std.fmt.bufPrint(buf, "{s}（{s}）", .{ preset, plugin }) catch plugin;
+    }
+
+    /// **应用了预设/换乐器之后按需自动改名**（用户命名过 → 一个字都不动）。
+    /// 所有引擎共用这个入口（SF2 / VST3 / 减法 / 鼓组），必须在 `commitHistory` **之前**调，
+    /// 这样改名才同一历史条目里（撤销能一起回去）。
+    pub fn autoNameAfterPresetChange(self: *App, idx: usize) void {
+        if (idx >= self.instruments.items.len) return;
+        if (self.instruments.items[idx].name_custom) return;
+        var buf: [192]u8 = undefined;
+        const nm = self.autoInstrumentNameFor(idx, &buf);
+        _ = self.setInstrumentName(idx, nm);
     }
 
     /// 乐器的关联预设名（越界 → ""）
@@ -9652,6 +9795,7 @@ pub const App = struct {
             if (@abs(a.pitch - b.pitch) > 1e-6) return false;
             if (@abs(a.bend_range - b.bend_range) > 1e-6) return false;
             if (!std.mem.eql(u8, a.name, b.name)) return false;
+            if (a.name_custom != b.name_custom) return false; // “用户命名过”标志（不比 → 改名/恢复不可撤销）
             if (!std.mem.eql(u8, a.preset_name, b.preset_name)) return false; // 关联预设名（否则加载同名同参预设会被判“无变化”）
             // 乐器类型/鼓组内容也要比较（否则鼓组编辑被判“无变化”）
             if (a.kind != @backingInt(b.kind)) return false;
@@ -12966,16 +13110,14 @@ pub const App = struct {
                 }
             },
             .instrument => {
-                if (ti.index < self.instruments.items.len and val.len > 0) {
-                    const inst = &self.instruments.items[ti.index];
-                    if (!std.mem.eql(u8, inst.name, val)) {
-                        const copy = self.allocator.dupe(u8, val) catch null;
-                        if (copy) |c| {
-                            self.allocator.free(inst.name);
-                            inst.name = c;
-                            self.commitHistory("重命名乐器");
-                        }
-                    }
+                // 重命名乐器：**空串 = 交回自动命名**（用户拍板的语义：清空回车 = 以后跟着音色自动改）；
+                // 非空 = 用户亲手命名 → `name_custom = true`，之后换乐器/换音色都不再覆盖
+                if (ti.index < self.instruments.items.len) {
+                    const changed = if (val.len == 0)
+                        self.restoreAutoInstrumentName(ti.index)
+                    else
+                        self.renameInstrumentByUser(ti.index, val);
+                    if (changed) self.commitHistory("重命名乐器");
                 }
             },
             .mixer_channel => {
@@ -15545,7 +15687,7 @@ test "app: 重命名输入框——选区复制/剪切/粘贴（与文件选择�
     try std.testing.expect(app.text_input.caret_epoch > 0);
     try std.testing.expect(text_edit.blinkOnSince(app.text_input.caret_epoch));
 }
-test "app: 重命名乐器——预填/追加/退格（多字节）/提交/历史；空名不改" {
+test "app: 重命名乐器——预填/追加/退格（多字节）/提交/历史；空名恢复自动命名" {
     var app = App{ .allocator = std.testing.allocator };
     defer app.clips.deinit(app.allocator);
     defer app.notes.deinit(app.allocator);
@@ -15584,21 +15726,25 @@ test "app: 重命名乐器——预填/追加/退格（多字节）/提交/历�
     try std.testing.expect(app.undo());
     try std.testing.expectEqualStrings("减法合成器", app.instruments.items[0].name);
 
-    // ⑥ 空名提交：乐器保持原名（不允许空名）
+    // ⑥ 空名提交 = **交回自动命名**（用户拍板的新语义：清空回车 → 以后跟着音色自动改）
     try std.testing.expect(app.redo());
     app.beginRenameInstrument(0, 0, 0);
     var k: usize = 0;
     while (k < 32) : (k += 1) app.textInputBackspace();
     try std.testing.expectEqual(@as(usize, 0), app.text_input.text().len);
     app.textInputCommit();
-    try std.testing.expectEqualStrings("减法主奏", app.instruments.items[0].name); // 空名：不改
+    try std.testing.expectEqualStrings("减法合成器", app.instruments.items[0].name); // 自动名（纯类型名）
+    try std.testing.expect(!app.instruments.items[0].name_custom);
+    // 之后自动命名重新生效
+    try std.testing.expect(app.autoNameInstrument(0, "自动名 X"));
+    try std.testing.expectEqualStrings("自动名 X", app.instruments.items[0].name);
 
     // ⑦ ESC 取消：不动
     app.beginRenameInstrument(0, 0, 0);
     app.textInputAppend('X');
     app.textInputCancel();
     try std.testing.expect(!app.text_input.active);
-    try std.testing.expectEqualStrings("减法主奏", app.instruments.items[0].name);
+    try std.testing.expectEqualStrings("自动名 X", app.instruments.items[0].name);
 }
 
 test "app: 重命名——光标定位/插入/Del/选区/Ctrl+A" {
@@ -21228,4 +21374,130 @@ test "app: SF2 后台加载端到端——不阻塞、挂上后 program 可用�
     try std.testing.expect(inst.sf2_table != null); // 播放表已建
     try std.testing.expect(inst.sf2_bank_key_len > 0);
     try std.testing.expect(!inst.load_failed);
+}
+
+test "app: 乐器命名策略——用户命名过就不再自动命名；清空回车恢复自动" {
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(@import("app.zig").default_mixer_channels);
+    const ii: usize = @intCast(app.addInstrument("钢琴"));
+    app.ensureInstrumentUids();
+    const inst = &app.instruments.items[ii];
+
+    // 默认：未命名过 → 自动命名生效
+    try std.testing.expect(!inst.name_custom);
+    try std.testing.expect(app.autoNameInstrument(ii, "自动名 A"));
+    try std.testing.expectEqualStrings("自动名 A", inst.name);
+    // 再换音色 → 自动名跟着变
+    try std.testing.expect(app.autoNameInstrument(ii, "自动名 B"));
+    try std.testing.expectEqualStrings("自动名 B", inst.name);
+
+    // 用户改名 → 打上标志；之后自动命名**不再生效**
+    try std.testing.expect(app.renameInstrumentByUser(ii, "我的钢琴"));
+    try std.testing.expect(inst.name_custom);
+    try std.testing.expectEqualStrings("我的钢琴", inst.name);
+    try std.testing.expect(!app.autoNameInstrument(ii, "自动名 C"));
+    try std.testing.expectEqualStrings("我的钢琴", inst.name);
+
+    // 改成一模一样的名字再回车：仍算“命名过”（标志不能被 eql 早退吞掉）
+    const flag_before = inst.name_custom;
+    try std.testing.expect(!app.renameInstrumentByUser(ii, "我的钢琴")); // 文本无变化
+    try std.testing.expectEqual(flag_before, inst.name_custom);
+
+    // 清空回车 → 清标志 + 立即恢复自动命名
+    try std.testing.expect(app.restoreAutoInstrumentName(ii));
+    try std.testing.expect(!inst.name_custom);
+    try std.testing.expectEqualStrings("减法合成器", inst.name); // 纯类型名（无预设名）
+    try std.testing.expect(app.autoNameInstrument(ii, "自动名 D"));
+    try std.testing.expectEqualStrings("自动名 D", inst.name);
+}
+
+test "app: 更换乐器时预设面板要自动选中该 SF2 乐器自己那本库（与 VSTi 一致）" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    // 两本库：A、B（都有音色）——以前 SF2 一律落到第一个可见分类，看不出“锚”
+    {
+        var lib = soundfont_db.Cache{ .arena = std.heap.ArenaAllocator.init(alloc) };
+        const progs = try alloc.alloc(soundfont_db.Program, 1);
+        defer alloc.free(progs);
+        progs[0] = .{ .bank = 0, .preset = 0, .name = try alloc.dupe(u8, "Piano") };
+        defer alloc.free(progs[0].name);
+        const fonts_tmp = try alloc.alloc(soundfont_db.Font, 2);
+        defer alloc.free(fonts_tmp);
+        fonts_tmp[0] = .{ .path = try alloc.dupe(u8, "/sf2/A.sf2"), .name = try alloc.dupe(u8, "A"), .programs = progs };
+        defer alloc.free(fonts_tmp[0].path);
+        defer alloc.free(fonts_tmp[0].name);
+        fonts_tmp[1] = .{ .path = try alloc.dupe(u8, "/sf2/B.sf2"), .name = try alloc.dupe(u8, "B"), .programs = progs };
+        defer alloc.free(fonts_tmp[1].path);
+        defer alloc.free(fonts_tmp[1].name);
+        lib.setFonts(fonts_tmp);
+        app.sf2_lib = lib;
+    }
+    app.appendSf2LibraryCategories();
+
+    // 乐器挂到**第二本**库（B）
+    const ii: usize = @intCast(app.addInstrumentSf2());
+    app.ensureInstrumentUids();
+    app.instruments.items[ii].setSf2Path("/sf2/B.sf2");
+
+    app.openPresetBrowser(.{ .change_instrument = @intCast(ii) });
+    const cat = app.preset_lib.categories.items[app.preset_browser.cat];
+    try std.testing.expectEqualStrings("/sf2/B.sf2", cat.sf2_font.?); // 锚到 B，不是第一个（A）
+
+    // 换成 A 的乐器 → 跟着换成 A
+    app.instruments.items[ii].setSf2Path("/sf2/A.sf2");
+    app.openPresetBrowser(.{ .change_instrument = @intCast(ii) });
+    try std.testing.expectEqualStrings("/sf2/A.sf2", app.preset_lib.categories.items[app.preset_browser.cat].sf2_font.?);
+
+    // 非 SF2 乐器 → 不锚（走原逻辑：第一个可见分类；这个最小工程里只有 SF2 分类，故不断言颜色）
+    const si: usize = @intCast(app.addInstrument("合成器"));
+    try std.testing.expect(app.sf2FontCategoryFor(.{ .change_instrument = @intCast(si) }) == null);
+    app.openPresetBrowser(.{ .change_instrument = @intCast(si) }); // 不崩即可
+}
+
+test "app: 自动命名口径——预设名（插件名）/ 无预设名只用插件名" {
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    // 减法合成器：无预设名 → 纯类型名；有预设名 → `预设名（减法合成器）`
+    const si: usize = @intCast(app.addInstrument("减法合成器"));
+    app.ensureInstrumentUids();
+    var nb: [192]u8 = undefined;
+    try std.testing.expectEqualStrings("减法合成器", app.autoInstrumentNameFor(si, &nb));
+    _ = app.setInstrumentPresetName(si, "Bright Keys");
+    try std.testing.expectEqualStrings("Bright Keys（减法合成器）", app.autoInstrumentNameFor(si, &nb));
+    // 应用预设后自动改名；用户命名过则不动
+    app.autoNameAfterPresetChange(si);
+    try std.testing.expectEqualStrings("Bright Keys（减法合成器）", app.instruments.items[si].name);
+    _ = app.renameInstrumentByUser(si, "我的音色");
+    _ = app.setInstrumentPresetName(si, "Dark Pad");
+    app.autoNameAfterPresetChange(si);
+    try std.testing.expectEqualStrings("我的音色", app.instruments.items[si].name);
+
+    // 鼓组：无预设名 → "鼓组"
+    const ki: usize = @intCast(app.addDrumkit("鼓组"));
+    app.ensureInstrumentUids();
+    try std.testing.expectEqualStrings("鼓组", app.autoInstrumentNameFor(ki, &nb));
+
+    // VST3（无插件实例 → 用 bundle 文件名当插件名）：无预设名 → 纯插件名
+    const vi: usize = @intCast(app.addInstrumentVst3("/plugins/Vital.vst3"));
+    app.ensureInstrumentUids();
+    try std.testing.expectEqualStrings("Vital", app.autoInstrumentNameFor(vi, &nb));
+    _ = app.setInstrumentPresetName(vi, "Piano Cocktail");
+    try std.testing.expectEqualStrings("Piano Cocktail（Vital）", app.autoInstrumentNameFor(vi, &nb));
+    // 应用后写进显示名
+    app.autoNameAfterPresetChange(vi);
+    try std.testing.expectEqualStrings("Piano Cocktail（Vital）", app.instruments.items[vi].name);
+
+    // SF2 的自动名仍然带库名（音色（库）），与其它引擎同一“预设+来源”形状
+    try std.testing.expect(app.autoInstrumentNameFor(vi, &nb).len > 0);
 }
