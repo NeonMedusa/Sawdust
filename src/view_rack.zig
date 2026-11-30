@@ -75,7 +75,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32, menu_was_open: bool) bool {
         }
     }
     if (max_scroll > 0) {
-        ui.drawScrollbar(x + ww - 7, list_y, 5, list_h, rk.scroll, content_h, list_h);
+        _ = ui.scrollbarV(Ui.idOf("rack_list", 0), x + ww - 7, list_y, 5, list_h, &rk.scroll, content_h, list_h);
     }
 
     // ── 添加按钮：直接打开**预设面板**（统一插件+预设选择器）──
@@ -98,8 +98,10 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32, menu_was_open: bool) bool {
     if (app.rack.ctx_instrument != null or app.rack.ctx_pan != null or app.rack.ctx_vol != null) ui.input_blocked = false;
     if (app.rack.ctx_instrument) |ci| {
         if (ci < app.instruments.items.len) {
-            const is_vst3 = app.instruments.items[ci].kind == .vst3;
-            // **顺序**（两平台一致）：打开 → 自动化 →（VST3 多一项：重新定位插件…）→ …
+            const kind = app.instruments.items[ci].kind;
+            const is_vst3 = kind == .vst3;
+            const is_sf2 = kind == .sf2;
+            // **顺序**（两平台一致）：打开 → 自动化 →（VST3/SF2 多一项“重新定位…”）→ …
             // 用枚举分发而不是下标位移（以前靠 `items.len - 2`/`- 1` 算，加项容易误触）
             const Act = enum { open, auto, relocate, rename, change, remove, up, down };
             const Entry = struct { label: []const u8, act: Act };
@@ -107,6 +109,15 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32, menu_was_open: bool) bool {
                 .{ .label = "打开", .act = .open },
                 .{ .label = "自动化", .act = .auto },
                 .{ .label = "重新定位插件…", .act = .relocate },
+                .{ .label = "重命名", .act = .rename },
+                .{ .label = "更换乐器…", .act = .change },
+                .{ .label = "删除乐器", .act = .remove },
+                .{ .label = "上移", .act = .up },
+                .{ .label = "下移", .act = .down },
+            } else if (is_sf2) &.{
+                .{ .label = "打开", .act = .open },
+                .{ .label = "自动化", .act = .auto },
+                .{ .label = "重新定位音色库…", .act = .relocate },
                 .{ .label = "重命名", .act = .rename },
                 .{ .label = "更换乐器…", .act = .change },
                 .{ .label = "删除乐器", .act = .remove },

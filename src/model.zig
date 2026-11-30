@@ -6,6 +6,7 @@
 const std = @import("std");
 const synth = @import("synth.zig");
 const vst_host = @import("vst_host.zig");
+const sf2_mod = @import("sf2.zig");
 
 /// 播放列表中的一个样式片段。
 ///
@@ -71,7 +72,12 @@ pub const bpm_min: f32 = 10.0;
 pub const bpm_max: f32 = 999.0;
 /// 默认声像（居中）
 pub const default_pan: f32 = 0.5;
-
+/// **弯音行程默认值**（半音）：±2 = MIDI RPN 0 的默认值（GS/GM 惯例）。
+/// 上限 127 = MIDI RPN 0 的值域上限（也是 SF2 §8.4.10 默认调制器的满量程 12700 音分）。
+pub const bend_range_default: f32 = 2.0;
+pub const bend_range_max: f32 = 127.0;
+/// SF2 音色库路径缓冲容量（`Instrument.sf2_path`）
+pub const sf2_path_cap = 512;
 /// MIDI 0..127 声像 → 0..1（**64 精确映射成 0.5**，否则 64/127 = 0.5039 会让界面出现
 /// “R1” 这种不对称显示）。导入 CC10 与读旧存档（v5–v8 存的是 0..127）共用。
 pub fn panFromMidi(v: f32) f32 {
@@ -92,6 +98,11 @@ pub const Instrument = struct {
     name: []const u8, // 显示名（堆分配；由 App 管理生命周期）
     volume: f32 = 0.75, // 推子位置（0..1；0 dB 在 0.75，见 audio.faderGain）
     pan: f32 = 0.5, // 0-1（0.5 = 居中）
+    /// **弯音行程**（半音，0..127）：`音高位置 × 行程` 才得到实际弯音量。
+    /// - 内置合成器 / SF2：**我们自己的渲染行程**；
+    /// - VST3：**插件自己的行程**（无标准可查）与本值无关，本值仅用于半音读数/输入换算。
+    /// 宿主级（跨引擎同一语义）；可被自动化曲线驱动（车道 kind = 6）。
+    bend_range: f32 = bend_range_default,
     /// **弯音位置**（0..1；0.5 = 不弯）——MIDI 标准 pitch bend 语义（±2 半音默认行程）。
     /// 作用域是**乐器**（不是插件）：换成内置合成器照样生效；VST3 经 `IMidiMapping`
     /// 解析到插件的弯音参数（见 `vst_host.Plugin.queryPitchParam`）。
@@ -136,6 +147,51 @@ pub const Instrument = struct {
     plugin_cid: [32]u8 = @splat(0),
     plugin_cid_len: u8 = 0,
 
+    // ── SF2 乐器（kind == .sf2；见 `docs/sf2.md`）──
+    /// 音色库路径（固定缓冲零分配；存档按**相对路径**——与鼓组采样器层同惯例）
+    sf2_path: [sf2_path_cap]u8 = @splat(0),
+    sf2_path_len: u16 = 0,
+    /// 选中的 program（bank 128 = 打击乐 bank）
+    sf2_bank: u16 = 0,
+    sf2_program: u16 = 0,
+    /// **运行时**：已解析的音色库（引用计数由 `App.sf2_cache` 管；不存档）与发布的播放表
+    sf2_bank_ptr: ?*sf2_mod.Bank = null,
+    sf2_bank_key: [192]u8 = @splat(0),
+    sf2_bank_key_len: u16 = 0,
+    sf2_table: ?*sf2_mod.Table = null,
+    /// 连续失败次数（运行时；指数退避用——防反复重读大文件）
+    sf2_fail_count: u16 = 0,
+    /// **后台加载中**（运行时，不存档）：`syncSf2Instruments` 每帧据此跳过该乐器，
+    /// 避免同一本库被重复投递（一本 GM 字库几百 MB）
+    sf2_loading: bool = false,
+    /// 面板音色列表的滚动位置（运行时）
+    sf2_list_scroll: i32 = 0,
+    /// 下次开面板时把列表滚到选中行（换库/换 preset 后可能不在可视区）
+    sf2_scroll_sel: bool = false,
+
+    pub fn sf2Path(self: *const Instrument) []const u8 {
+        return self.sf2_path[0..self.sf2_path_len];
+    }
+    pub fn setSf2Path(self: *Instrument, path: []const u8) void {
+        const n = @min(path.len, self.sf2_path.len);
+        const same = self.sf2_path_len == n and std.mem.eql(u8, self.sf2_path[0..n], path[0..n]);
+        @memcpy(self.sf2_path[0..n], path[0..n]);
+        self.sf2_path_len = @intCast(n);
+        if (!same) {
+            self.load_failed = false; // 新路径允许立即尝试
+            self.fail_wait = 0;
+            self.sf2_fail_count = 0; // 新路径重计（进退避）
+        }
+    }
+    pub fn sf2BankKey(self: *const Instrument) []const u8 {
+        return self.sf2_bank_key[0..self.sf2_bank_key_len];
+    }
+    pub fn setSf2BankKey(self: *Instrument, key: []const u8) void {
+        const n = @min(key.len, self.sf2_bank_key.len);
+        @memcpy(self.sf2_bank_key[0..n], key[0..n]);
+        self.sf2_bank_key_len = @intCast(n);
+    }
+
     pub fn pluginCid(self: *const Instrument) []const u8 {
         return self.plugin_cid[0..self.plugin_cid_len];
     }
@@ -175,7 +231,7 @@ pub const Instrument = struct {
 pub const KeyMode = enum(u8) { piano = 0, drum = 1 };
 
 /// 乐器类型
-pub const InstrumentKind = enum(u8) { synth = 0, drumkit = 1, vst3 = 2 };
+pub const InstrumentKind = enum(u8) { synth = 0, drumkit = 1, vst3 = 2, sf2 = 4 };
 
 /// 鼓组层的乐器类型（层 = 乐器槽）：减法合成器 / VST3 乐器；
 /// 采样器/FM 将来实装。**不含鼓组**——禁止自嵌套（`docs/drumkit.md` §7）。

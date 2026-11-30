@@ -520,6 +520,9 @@ pub const project_filter = "Sawdust 工程 (*.saw)\x00*.saw\x00所有文件 (*.*
 pub const audio_filter = "音频文件 (*.wav;*.flac;*.mp3;*.ogg;*.opus)\x00*.wav;*.flac;*.mp3;*.ogg;*.opus\x00所有文件 (*.*)\x00*.*\x00";
 pub const wav_filter = "WAV 音频 (*.wav)\x00*.wav\x00所有文件 (*.*)\x00*.*\x00";
 pub const vst3_filter = "VST3 插件 (*.vst3)\x00*.vst3\x00所有文件 (*.*)\x00*.*\x00";
+pub const sf2_filter = "SoundFont 音色库 (*.sf2)\x00*.sf2\x00所有文件 (*.*)\x00*.*\x00";
+/// 插件管理器「＋ 添加文件…」：同一份列表里既可以放 VST3 插件，也可以放 `.sf2` 音色库
+pub const plugin_or_sf2_filter = "插件 / 音色库 (*.vst3;*.sf2)\x00*.vst3;*.sf2\x00所有文件 (*.*)\x00*.*\x00";
 
 /// 把「描述\0通配\0…\0」转成 UTF-16 + **双 NUL 结尾**（Win32 要求）。
 /// 输入以单 NUL 分隔、单 NUL 结尾；输出在末尾再补一个 NUL。
