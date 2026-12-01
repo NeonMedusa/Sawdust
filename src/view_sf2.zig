@@ -19,7 +19,8 @@
 //!   再点切升降序；**默认 Bank 升序**（bank0 的 0..127 接着 bank1）；
 //! - **切 program 保留** 音量/声像/音高/行程；
 //! - **打击乐 bank（≥128）自动切键盘列到“鼓组”**（在 `App.sf2SetProgram` 里）；
-//! - 加载失败 → 红字提示 + 自动重试；「重新定位…」重新选库。
+//! - 加载失败 → 红字提示；**不再定时重试**——插件管理器扫描完成后自动再试一次（路径复活/指纹重定位），
+//!   或点「重新定位…」手动选库。
 
 const std = @import("std");
 const Ui = @import("ui.zig").Ui;
@@ -159,7 +160,7 @@ pub fn drawBody(ui: *Ui, app: *App, idx: usize, x: i32, y0: i32, ww: i32, hh: i3
     // ── 提示行（条件） ──
     if (inst.sf2_bank_ptr == null) {
         const msg: []const u8 = if (inst.load_failed)
-            "加载失败（文件缺失 / 不是有效的 SF2 / 24-bit 暂不支持）——会自动重试"
+            "（缺失.sf2文件，请前往插件管理器重新扫描，或更换其他音色库/乐器）"
         else if (inst.sf2Path().len == 0)
             "点「浏览…」选择一个 .sf2 音色库（一个乐器 = 一个音色）"
         else

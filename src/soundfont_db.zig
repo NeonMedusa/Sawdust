@@ -11,9 +11,16 @@
 //! - 文件消失的条目由 `Cache.dropMissing` 剔掉（否则预设面板会列出点不开的库）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sf2 = @import("sf2.zig");
 
 pub const cache_file = "soundfonts_cache.json";
+/// **扫描缓存（`soundfonts_cache.json`）的格式号**——与“解析器版本”无关，全项目只有一份解析器。
+///
+/// 语义：缓存文件里的号 **不等于** 这个值 → 当作空缓存丢弃重扫（缓存是纯派生数据，丢了只是重扫一次）。
+/// SF2 支持**尚未发布** → 目前没有任何“别人的旧缓存”需要靠升号兼容：开发期改了解析器
+/// （影响 `parseMeta` 输出）**直接删掉 `data/soundfonts_cache.json` 重扫**即可，不要靠加号区分。
+/// 发布后则应改为升号，否则用户的旧缓存会与新解析器不一致 → 指纹对不上 → 自愈失效。
 pub const cache_version: u32 = 1;
 /// 只认这个后缀（大小写不敏感）
 pub const font_ext = ".sf2";
@@ -39,12 +46,53 @@ fn hasFontExt(name: []const u8) bool {
 
 // ───────────────────────────── 元数据缓存 ─────────────────────────────
 
+test "soundfont_db: metaSig 与 program 顺序无关（扫描侧排序 vs Bank 的 phdr 顺序）" {
+    const a = Program{ .bank = 0, .preset = 121, .name = "Breath Noise" };
+    const b = Program{ .bank = 0, .preset = 40, .name = "Don's Solo Violin" };
+    const c = Program{ .bank = 8, .preset = 24, .name = "Ukulele" };
+    const fwd = [_]Program{ a, b, c };
+    const rev = [_]Program{ c, a, b };
+    try std.testing.expectEqual(metaSigPrograms(&fwd), metaSigPrograms(&rev));
+    // 少一项 / 改一项 必须变
+    try std.testing.expect(metaSigPrograms(&fwd) != metaSigPrograms(fwd[0..2]));
+    const d = Program{ .bank = 0, .preset = 40, .name = "Don's Solo Violin 2" };
+    try std.testing.expect(metaSigPrograms(&fwd) != metaSigPrograms(&[_]Program{ a, d, c }));
+}
+
 /// 库里的一个音色（preset）
 pub const Program = struct {
     bank: u16 = 0,
     preset: u16 = 0,
     name: []const u8 = "",
 };
+
+/// 元数据指纹的**唯一实现**：每个 program 的 `(bank, preset, name)`。
+///
+/// ⚠ **与顺序无关**（可交换混合）：扫描侧（`loadFontMeta`）会按 `(bank,preset)` **排序**，
+/// 而 `Bank` 保留 phdr 原顺序——按顺序哈希会导致**同一本字体两边指纹不同**，自愈永远对不上（实测过）。
+/// 泛型是为了两个来源能算出**同一个值**：
+/// ① 扫描缓存里的 `Font.programs`（`soundfont_db.Program`）；
+/// ② 已解析的 `Bank.programs`（`sf2.Program`，含用「浏览…」打开、未入库的字体）。
+/// **故意不包含 `INAM`**：`Bank` 侧不保存库名，含了就对不上。
+pub fn metaSigPrograms(programs: anytype) u64 {
+    var acc: u64 = 0x243F6A8885A308D3;
+    var nb: [4]u8 = undefined;
+    for (programs) |p| {
+        var h = std.hash.Wyhash.init(0);
+        std.mem.writeInt(u16, nb[0..2], p.bank, .little);
+        std.mem.writeInt(u16, nb[2..4], p.preset, .little);
+        h.update(&nb);
+        h.update(p.name);
+        // 加法混合 + 奇数因子：交换律成立（顺序无关），且不会因为某一项哈希为 0 而丢失
+        acc = acc +% (h.final() | 1) *% 0x9E3779B97F4A7C15;
+    }
+    return acc;
+}
+
+/// 扫描缓存侧的指纹（与 `Bank` 侧同值）
+pub fn metaSig(f: *const Font) u64 {
+    return metaSigPrograms(f.programs);
+}
 
 /// 一本音色库
 pub const Font = struct {
@@ -98,10 +146,14 @@ pub const Cache = struct {
         return self.fonts.len - self.okCount();
     }
 
-    /// 按路径找库
+    /// 按路径找库（Windows 上**大小写不敏感**——路径来自存档/用户输入，大小写/分隔符写法不一致很常见）
     pub fn find(self: *const Cache, path: []const u8) ?*const Font {
         for (self.fonts, 0..) |*f, i| {
-            if (std.mem.eql(u8, f.path, path)) return &self.fonts[i];
+            const hit = if (builtin.os.tag == .windows)
+                std.ascii.eqlIgnoreCase(f.path, path)
+            else
+                std.mem.eql(u8, f.path, path);
+            if (hit) return &self.fonts[i];
         }
         return null;
     }
@@ -221,7 +273,7 @@ pub const Cache = struct {
         defer backing.free(data);
         const parsed = std.json.parseFromSlice(DiskCache, backing, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
         defer parsed.deinit();
-        if (parsed.value.version > cache_version) return null;
+        if (parsed.value.version != cache_version) return null;
 
         var c = Cache{ .arena = std.heap.ArenaAllocator.init(backing) };
         const al = c.alloc();

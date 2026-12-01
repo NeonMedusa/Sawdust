@@ -336,6 +336,10 @@ pub const SavedInstrument = struct {
     sf2_path: []const u8 = "",
     sf2_bank: u32 = 0,
     sf2_program: u32 = 0,
+    /// SF2 字体**元数据指纹**（16 位 hex；空 = 旧存档/未扫到）——移动/换机器后的自愈身份。
+    /// SF2 规范没有 CID，只能自算：取扫描期已经读到的 INAM + 每个 program 的
+    /// (bank, preset, name)，哈希成一个稳定值。**不读采样体**，所以扫库时零额外 IO。
+    sf2_sig: []const u8 = "",
     /// 鼓组数据（`kind == 1` 时有效；空 = 无）
     kit: SavedDrumKit = .{},
     /// 合成器参数（减法合成器使用；鼓组类型的“本体”不使用）
@@ -637,7 +641,7 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         if (comptime std.mem.eql(u8, name, "name_custom")) return binary_version_v11;
         // **SF2 字段（v11）**：v10 发布版根本没有这三个字段。漏登 → 读 v10 档时多读 3 个字段
         // → 后面全部错位（实测：真实 v10 工程打不开，报在 `SavedDrumPad.name`）。
-        inline for (.{ "sf2_path", "sf2_bank", "sf2_program" }) |fn_name| {
+        inline for (.{ "sf2_path", "sf2_bank", "sf2_program", "sf2_sig" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v11;
         }
         return null;

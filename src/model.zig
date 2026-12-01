@@ -133,10 +133,8 @@ pub const Instrument = struct {
     /// 运行时插件实例（**不存档**；main 侧惰性加载/退役回收）
     plugin: ?*vst_host.Plugin = null,
     /// 加载失败标记（**运行时，不存档**）——机架标红/面板提示用。
-    /// 失败后路径保留，syncInstrumentPlugins 周期重试；文件恢复→自动加载
+    /// 失败后路径保留；扫描完成后由 `reboundFailedPluginSlots` 清标/改路径，再重新加载。
     load_failed: bool = false,
-    /// 重试节流（帧递减；>0 时不发起加载——防每帧反复探测缺失文件）
-    fail_wait: u16 = 0,
 
     // ── 名字 / 关联预设名 ──
     /// 名字是否被**用户亲手改过**（v11）。true → 换乐器/换音色/加载预设都**不许**自动改名；
@@ -159,13 +157,14 @@ pub const Instrument = struct {
     /// 选中的 program（bank 128 = 打击乐 bank）
     sf2_bank: u16 = 0,
     sf2_program: u16 = 0,
+    /// 字体**元数据指纹**（运行时 + 存档；0 = 未知）——移动/改名/换机器后的自愈身份。
+    /// 算法见 `soundfont_db.metaSigPrograms`：只哈希 program 列表（与顺序无关），不读采样体。
+    sf2_sig: u64 = 0,
     /// **运行时**：已解析的音色库（引用计数由 `App.sf2_cache` 管；不存档）与发布的播放表
     sf2_bank_ptr: ?*sf2_mod.Bank = null,
     sf2_bank_key: [192]u8 = @splat(0),
     sf2_bank_key_len: u16 = 0,
     sf2_table: ?*sf2_mod.Table = null,
-    /// 连续失败次数（运行时；指数退避用——防反复重读大文件）
-    sf2_fail_count: u16 = 0,
     /// **后台加载中**（运行时，不存档）：`syncSf2Instruments` 每帧据此跳过该乐器，
     /// 避免同一本库被重复投递（一本 GM 字库几百 MB）
     sf2_loading: bool = false,
@@ -184,8 +183,6 @@ pub const Instrument = struct {
         self.sf2_path_len = @intCast(n);
         if (!same) {
             self.load_failed = false; // 新路径允许立即尝试
-            self.fail_wait = 0;
-            self.sf2_fail_count = 0; // 新路径重计（进退避）
         }
     }
     pub fn sf2BankKey(self: *const Instrument) []const u8 {
@@ -225,7 +222,6 @@ pub const Instrument = struct {
         // 路径真变化 → 重置加载失败态（新文件允许立即尝试；同路径保留节流）
         if (!same) {
             self.load_failed = false;
-            self.fail_wait = 0;
             self.plugin_cid_len = 0; // 身份失效：加载成功后回填
         }
     }
@@ -277,10 +273,8 @@ pub const DrumLayer = struct {
     plugin_path_len: u16 = 0,
     /// 运行时插件实例（**不存档**；main 侧 `syncKitLayerPlugins` 惰性加载/退役回收）
     plugin: ?*vst_host.Plugin = null,
-    /// 加载失败标记（运行时，不存档；周期重试——文件恢复→自动加载）
+    /// 加载失败标记（运行时，不存档；扫描后重定位——文件恢复→自动加载）
     load_failed: bool = false,
-    /// 重试节流（帧递减；>0 时不发起加载）
-    fail_wait: u16 = 0,
     /// 待恢复的插件音色（存档/撤销解码；实例就绪后应用一次）
     pending_state: ?[]u8 = null,
     pending_state_ctrl: ?[]u8 = null,
@@ -340,7 +334,6 @@ pub const DrumLayer = struct {
         // 路径真变化 → 重置加载失败态（新文件允许立即尝试；同路径保留节流）
         if (!same) {
             self.load_failed = false;
-            self.fail_wait = 0;
             self.plugin_cid_len = 0; // 身份失效：加载成功后回填
         }
     }
