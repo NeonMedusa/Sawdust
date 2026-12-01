@@ -1285,6 +1285,9 @@ pub fn main(init: std.process.Init) !u8 {
                 .import_midi => importMidiWithDialog(&app, &win, io),
                 .export_midi => exportMidiWithDialog(&app, &win, io),
                 .export_wav => {
+                    // 打开导出面板就**停播**：用户选格式/目录的那段时间里，
+                    // 尾音自然衰减完 → 开始渲染时引擎已安静，导出的文件头不会带播放中的残响。
+                    if (app.playing) app.stopPlayback();
                     app.export_options_win.open = true;
                     app.export_options_win.probe_req = true; // 打开面板时重新探测 FFmpeg
                 },
