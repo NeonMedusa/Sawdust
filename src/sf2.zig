@@ -127,6 +127,8 @@ pub const Program = struct {
     bank: u16 = 0,
     preset: u16 = 0,
     zones: []const Zone = &.{},
+    /// 该 preset 因坏/ROM 样本头、坏区间被**跳过的 zone 数**（0 = 健康）
+    skipped: u16 = 0,
 };
 
 // ───────────────────── 列表排序 / 搜索（面板用；纯函数，可单测）─────────────────────
@@ -239,8 +241,16 @@ pub const Bank = struct {
     n_inst_records: usize = 0,
     n_inst_zones: usize = 0,
     n_sample_headers: usize = 0,
+    /// 因样本头损坏（非法 `sfSampleType` / ROM / 空区间）而被跳过的 zone 数（UI 可据此标红）
+    n_bad_zones: usize = 0,
+    /// S1 零拷贝：`parseOwned` 时由 Bank 接管的**文件字节缓冲**（其生命周期必须 ≥ Bank，
+    /// 因为 `samples` / `samples_lo` 是指向它的视图）。`parse` 路径下为 null（调用方自己管）。
+    owned_file: ?[]u8 = null,
 
     pub fn deinit(self: *Bank) void {
+        // S1 零拷贝：`samples` / `samples_lo` 可能是指向文件字节的**视图**，
+        // 所以文件缓冲必须跟 Bank 同寿命（`parseOwned` 时由 Bank 接管并在这里释放）。
+        if (self.owned_file) |f| self.arena.child_allocator.free(f);
         self.arena.deinit();
     }
 
@@ -357,7 +367,7 @@ pub const Cache = struct {
     }
 };
 
-const Range = struct { lo: u32, len: u32 };
+// （`IRange` 定义在 `parse` 内部：instrument 在 `inst_zones` 里的连续区间）
 
 /// **SF2 全文件都是小端**（RIFF 头、chunk 大小、hydra 值、采样数据）。
 /// （实测：两本真实音源的 phdr "Violin" = preset 40、shdr sampleRate = 24000，只有 LE 能读出正常值）
@@ -538,6 +548,8 @@ const SampleHeader = struct {
     original_pitch: u8 = 60,
     pitch_correction: i8 = 0,
     sample_type: u16 = 1,
+    /// 该样本头不可用（非法类型/ROM/空区间）→ 引用它的 zone 会被跳过（§5.4/§5.5：孤立样本不应拖垮整库）
+    bad: bool = false,
 };
 
 /// 诊断开关（`SAWDUST_SF2_DEBUG=1`）
@@ -581,10 +593,26 @@ fn findChunk(list: []const u8, comptime want: []const u8) ?[]const u8 {
 }
 
 /// 解析一个 `.sf2` 文件（`data` = 整个文件字节；解析完可释放）。
+/// 解析 `.sf2`（**不接管** `data`：调用方需保证缓冲活到 `Bank.deinit` 之后。测试用）
 pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
+    return parseInner(allocator, data, null);
+}
+
+/// 同 `parse`，但**接管** `data`（零拷贝：`samples`/`samples_lo` 是文件的视图，
+/// 缓冲必须活到 Bank 销毁 —— 生产路径一律用这个，`Bank.deinit` 会 free 它）
+pub fn parseOwned(allocator: std.mem.Allocator, data: []u8) ParseError!Bank {
+    return parseInner(allocator, data, data);
+}
+
+fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) ParseError!Bank {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     errdefer arena_state.deinit();
     const a = arena_state.allocator();
+    // 解析期临时内存（样本头表 / instrument zone / 全局 zone）放**局部** scratch arena：
+    // 函数返回即释放，不跟着 Bank 长期驻留；只有 samples / samples_lo / programs / zones / name 进常驻 arena。
+    var scratch_state = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_state.deinit();
+    const sa = scratch_state.allocator();
 
     const pdta = findList(data, "pdta") orelse return ParseError.BadRiff;
     const sdta = findList(data, "sdta");
@@ -601,22 +629,24 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
     // ── 采样数据：smpl（小端 i16）+ 可选 sm24（低 8 位，规范 §6.2/§7.9）──
     // 24-bit 音源 = `smpl` 存高 16 位 + `sm24` 存低 8 位（**同一顺序、一个点一个字节**），
     // 这样 16-bit 播放器也能直接用（只是少 8 位精度）。
-    var samples: []i16 = &.{};
+    var samples: []const i16 = &.{};
     var samples_lo: []const u8 = &.{};
     if (sdta) |s| {
         if (findChunk(s, "smpl")) |smpl| {
             const n = smpl.len / 2;
             if (n > 0) {
-                const buf = a.alloc(i16, n) catch return ParseError.OutOfMemory;
-                // **整块 memcpy**（小端且对齐时）：以前逐样本 `le16i`，一本 400MB 的字库光这一步
-                // 就是上亿次循环（几百毫秒）。字节顺序不同/地址不对齐才退回逐样本解码。
+                // **S1 零拷贝**：小端 + 地址 2 字节对齐时，`samples` 直接**视图**到文件字节，
+                // 不再 memcpy 一份（以前：文件缓冲 + 拷贝 = 峰值两份，449MB 字体峰值 ~800MB）。
+                // 字节序不同 / 地址不对齐 → 退回拷贝（逐样本解码）。
                 if (builtin.cpu.arch.endian() == .little and @intFromPtr(smpl.ptr) % @alignOf(i16) == 0) {
-                    @memcpy(std.mem.sliceAsBytes(buf), smpl[0 .. n * 2]);
+                    const aligned: [*]const i16 = @ptrCast(@alignCast(smpl.ptr));
+                    samples = aligned[0..n];
                 } else {
+                    const buf = a.alloc(i16, n) catch return ParseError.OutOfMemory;
                     var k: usize = 0;
                     while (k < n) : (k += 1) buf[k] = le16i(smpl[k * 2 .. k * 2 + 2]);
+                    samples = buf;
                 }
-                samples = buf;
                 // §5.1/§6.2：`ifil` 缺失或 < 2.04 时，`sm24` 必须被忽略（我们选择“忽略 sm24”
                 // 而不是“拒载整个文件”——多 8 bit 精度不影响发声，兼容优先）
                 const sm24_ok = blk: {
@@ -632,9 +662,8 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
                 if (findChunk(s, "sm24")) |lo| {
                     const ok_len = lo.len == n or (n % 2 == 1 and lo.len == n + 1);
                     if (ok_len and sm24_ok) {
-                        const lb = a.alloc(u8, n) catch return ParseError.OutOfMemory;
-                        @memcpy(lb, lo[0..n]);
-                        samples_lo = lb;
+                        // 同样零拷贝（u8 无对齐要求）
+                        samples_lo = lo[0..n];
                     } else if (sf2Debug()) {
                         std.debug.print("[sf2] 忽略 sm24（len={d}，n={d}，ifil>=2.04={any}）\n", .{ lo.len, n, sm24_ok });
                     }
@@ -646,7 +675,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
     // ── 采样头 ──
     const nsh_raw: usize = shdr.len / 46;
     if (nsh_raw == 0) return ParseError.MissingTable;
-    const headers_all = a.alloc(SampleHeader, nsh_raw) catch return ParseError.OutOfMemory;
+    const headers_all = sa.alloc(SampleHeader, nsh_raw) catch return ParseError.OutOfMemory;
     for (0..nsh_raw) |i| {
         const r = shdr[i * 46 ..][0..46];
         headers_all[i] = .{
@@ -668,10 +697,11 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
     var n_headers = nsh_raw;
     while (n_headers > 0 and headers_all[n_headers - 1].sample_type == 0) n_headers -= 1;
     const headers = headers_all[0..n_headers];
-    for (headers) |h| {
-        if (!sampleTypeOk(h.sample_type)) return ParseError.Unsupported;
+    for (headers_all[0..n_headers], 0..) |h, hi| {
+        // §5.4/§5.5：单个坏/ROM 样本头不应导致整库拒载 → 标记为坏，引用它的 zone 在展开时跳过并计数
+        if (!sampleTypeOk(h.sample_type)) headers_all[hi].bad = true;
         // `dwEnd` 是**开区间**（可以等于 smpl 长度：最后一个数据点后面就是那 46 个零）
-        if (h.end > samples.len or h.start >= h.end) return ParseError.BadIndex; // 空/反向区间会让后面的 clamp 断言炸
+        if (h.end > samples.len or h.start >= h.end) headers_all[hi].bad = true;
     }
 
     // ── 乐器（inst + ibag + igen）→ 每个 instrument 的"原始 zone 列表" ──
@@ -693,9 +723,13 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
     // 不是“空 zone”，而是“全局 zone”：它的生成器对**本 instrument 的所有 zone 叠加生效**。
     // 实测：Timbres of Heaven 的 Concert Grand 就是靠一个全局 zone 把 `initialFilterFc`
     // 减了 3986 音分（≈2 kHz 低通）没这个，钢琴会偏高音、发薄——用户听出来的“单薄”就是这个。
-    const inst_zones = a.alloc(InstZone, n_inst_records * 1 + nbags) catch return ParseError.OutOfMemory;
+    const inst_zones = sa.alloc(InstZone, n_inst_records * 1 + nbags) catch return ParseError.OutOfMemory;
     var n_inst_zones: usize = 0;
-    const globals = a.alloc(ZoneGens, n_inst_records) catch return ParseError.OutOfMemory;
+    const globals = sa.alloc(ZoneGens, n_inst_records) catch return ParseError.OutOfMemory;
+    // 每个 instrument 在 `inst_zones` 里的**连续区间**：展开 preset zone 时 O(1) 切片，
+    // 不再全表线性扫描（大字库：数百 preset × 上万 zone 的数百万次无效分支）。
+    const IRange = struct { lo: usize, len: usize };
+    const inst_range = sa.alloc(IRange, n_inst_records) catch return ParseError.OutOfMemory;
     @memset(globals, ZoneGens{});
     for (0..n_inst_records) |ii| {
         const bag_lo = rd16(inst[ii * 22 + 20 ..][0..2]);
@@ -724,6 +758,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
             if (g.sample_id == null and bi == bag_lo) globals[ii] = g;
         }
         // 第二轮：普通 zone（有 sampleID）→ **以全局 zone 为基底**，自身生成器覆盖其上
+        const z_lo = n_inst_zones; // 本 instrument 的 zone 区间起点
         bi = bag_lo;
         while (bi < bag_hi) : (bi += 1) {
             const g_lo = bagGenIdx.get(ibag, bi);
@@ -771,6 +806,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
             inst_zones[n_inst_zones] = .{ .inst = @intCast(ii), .gens = g };
             n_inst_zones += 1;
         }
+        inst_range[ii] = .{ .lo = z_lo, .len = n_inst_zones - z_lo };
     }
 
     // ── program（phdr + pbag + pgen）→ 展开成 Zone ──
@@ -779,6 +815,8 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
     if (nprog > 0 and @as(usize, rd16(phdr[(nprog - 1) * 38 + 24 ..][0..2])) + 1 >= npbags) nprog -= 1;
     if (nprog == 0) return ParseError.MissingTable;
     const programs = a.alloc(Program, nprog) catch return ParseError.OutOfMemory;
+    var bad_zones: usize = 0; // 被跳过的 zone 数（坏样本头 / 坏区间）
+    var p_skipped: u16 = 0; // 当前 preset 的跳过数（每轮重置）
     for (0..nprog) |pi| {
         const r = phdr[pi * 38 ..][0..38];
         const name_raw = r[0..20];
@@ -790,6 +828,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
         const bag_lo = rd16(r[24..26]);
         const bag_hi = if (pi + 1 < nprog) rd16(phdr[(pi + 1) * 38 ..][24..26]) else @as(u16, @intCast(npbags));
         var zones = std.ArrayListUnmanaged(Zone).empty;
+        p_skipped = 0; // 每个 preset 重新计数（UI 按行标“缺 N 层”）
         if (bag_lo <= bag_hi and bag_hi <= npbags) {
             // 第一轮：**全局 preset zone**（无 instrument 生成器）。规范 §9.4：
             // 局部 zone 里出现的同一生成器必须**覆盖**全局 zone 的值（不是相加）→
@@ -852,8 +891,8 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
                 if (iid >= n_inst_records) return ParseError.BadIndex;
 
                 // 展开：preset zone × 该 instrument 的所有 zone
-                for (inst_zones[0..n_inst_zones]) |iz| {
-                    if (iz.inst != iid) continue;
+                const rgi = inst_range[iid];
+                for (inst_zones[rgi.lo..][0..rgi.len]) |iz| {
                     // 合并（规范 §8.5）：preset 级生成器是**相对值**，对 instrument 级**相加**；
                     // keyRange/velRange 例外——取**交集**
                     var gens = iz.gens;
@@ -868,7 +907,13 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
                     var merged = g_rel;
                     mergeRel(&merged, rel);
                     applyPresetRelToGens(&gens, merged);
-                    var z = zoneFromGens(gens, headers) orelse continue;
+                    const zopt = zoneFromGens(gens, headers);
+                    if (zopt == null) {
+                        bad_zones += 1; // 坏样本头/坏区间：只跳过这个 zone，不拖垮整个库
+                        p_skipped += 1;
+                        continue;
+                    }
+                    var z = zopt.?;
                     z.key_lo = @max(z.key_lo, @max(pz.key_lo, global_pz.key_lo));
                     z.key_hi = @min(z.key_hi, @min(pz.key_hi, global_pz.key_hi));
                     z.vel_lo = @max(z.vel_lo, @max(pz.vel_lo, global_pz.vel_lo));
@@ -878,7 +923,7 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
                 }
             }
         }
-        programs[pi] = .{ .name = name, .bank = bank, .preset = preset, .zones = zones.items };
+        programs[pi] = .{ .name = name, .bank = bank, .preset = preset, .zones = zones.items, .skipped = @intCast(@min(p_skipped, 65535)) };
     }
 
     return .{
@@ -889,6 +934,8 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) ParseError!Bank {
         .n_inst_records = n_inst_records,
         .n_inst_zones = n_inst_zones,
         .n_sample_headers = headers.len,
+        .n_bad_zones = bad_zones,
+        .owned_file = owned,
     };
 }
 
@@ -1137,6 +1184,7 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
         return null;
     }
     const h = headers[sid];
+    if (h.bad) return null; // 坏/ROM 样本头 → 调用方计数并跳过这个 zone
 
     // ── **开区间 → 闭区间**（规范原文）──
     // `dwEnd` = “该样本后面那 46 个零值的第一个”；`dwEndloop` = “循环后第一个数据点
@@ -1216,8 +1264,7 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
             3 => 3,
             else => 0,
         },
-        // ⚠ **恒为 1**：不规范设 stride=2（交错）就会让立体声样本高一个八度（实测）。
-        .stride = 1,
+        // 立体声在 SF2 里是**两条独立样本头**（非交错）→ 不需要 `stride` 字段
         .env_delay = tcToSec(g.delay_tc),
         .env_attack = tcToSec(g.attack_tc),
         .env_hold = tcToSec(g.hold_tc),
@@ -1486,7 +1533,9 @@ test "sf2: 解析最小音源——program/zone/采样区间/循环/调音" {
         }
     }.f;
     try std.testing.expect(!in_src(bank.programs[0].name, src_lo, src_hi));
-    try std.testing.expect(!in_src(std.mem.sliceAsBytes(bank.samples), src_lo, src_hi));
+    // S1 零拷贝：`bank.samples` 现在是**指向文件字节的视图**（不再拷贝一份），
+    // 所以它必然落在原缓冲里；寿命由调用方/`parseOwned`（Bank 接管缓冲）保证。
+    try std.testing.expect(in_src(std.mem.sliceAsBytes(bank.samples), src_lo, src_hi));
 }
 
 test "sf2: 坏文件/截断/不支持——全部走明确错误，不 panic" {
@@ -1720,7 +1769,6 @@ test "sf2: 立体声样本（左/右声道）按 **mono 连续段** 解析——
     try std.testing.expectEqual(@as(u32, 0), z.start);
     try std.testing.expectEqual(@as(u32, 99), z.end);
     try std.testing.expectEqual(@as(u32, 100), z.end - z.start + 1);
-    try std.testing.expectEqual(@as(u8, 1), z.stride);
 }
 
 test "sf2: preset 级相对量相加（全局 zone 的 filterFc = −3986 → 9514）" {

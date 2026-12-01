@@ -2315,8 +2315,7 @@ pub const App = struct {
     sf2_browser: Sf2Browser = .{},
     /// 待帧末执行：为某乐器选音色库文件（面板「浏览…」）
     pending_sf2_pick: ?usize = null,
-    /// SF2 面板试听（全局单槽：切乐器/关窗/松手都要送 off，否则挂音）
-    sf2_audition: ?struct { inst: usize, pitch: u8 } = null,
+    // （原 `sf2_audition` 预听槽位已删：SF2 面板不再自动试听，试听走钢琴琴键/面板键盘）
 
     /// 待处理的文件对话框请求（null = 无；见 `PickRequest`）
     pick: ?PickRequest = null,
@@ -3898,6 +3897,31 @@ pub const App = struct {
         self.sf2RebuildTable(idx);
         self.commitHistory("切换 SF2 音色");
         return true;
+    }
+
+    /// 该字体若已被某个 SF2 乐器加载过：返回该 (bank, preset) 是否**完全无法加载**（0 个 zone）。
+    /// 用于预设面板标红（未加载过的库返回 false——按需加载下本来就不该预判）。
+    pub fn sf2ProgramBroken(self: *const App, font_path: []const u8, bank: u16, preset: u16) bool {
+        for (self.instruments.items) |inst| {
+            if (inst.kind != .sf2) continue;
+            const b = inst.sf2_bank_ptr orelse continue;
+            if (!std.mem.eql(u8, inst.sf2Path(), font_path)) continue;
+            const pi = b.findProgram(bank, preset) orelse continue;
+            return b.programs[pi].zones.len == 0;
+        }
+        return false;
+    }
+
+    /// 该字体的 (bank, preset) 被跳过的 zone 数（0 = 健康 或 还没加载过）
+    pub fn sf2ProgramSkipped(self: *const App, font_path: []const u8, bank: u16, preset: u16) u16 {
+        for (self.instruments.items) |inst| {
+            if (inst.kind != .sf2) continue;
+            const b = inst.sf2_bank_ptr orelse continue;
+            if (!std.mem.eql(u8, inst.sf2Path(), font_path)) continue;
+            const pi = b.findProgram(bank, preset) orelse continue;
+            return b.programs[pi].skipped;
+        }
+        return 0;
     }
 
     /// 某乐器眼下想加载什么（帧末由 main 做 IO）：
