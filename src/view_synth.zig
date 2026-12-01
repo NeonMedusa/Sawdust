@@ -455,7 +455,7 @@ fn drawVst3Body(
         ui.labelClipped(display_name, x + 10, y + win_title_h + 10, ww - 20, ui.theme.text);
         ui.labelClipped(path, x + 10, y + win_title_h + 34, ww - 20, ui.theme.text_dim);
         if (load_failed) {
-            ui.label("（插件加载失败——将自动重试；文件恢复后自动加载）", x + 10, y + win_title_h + 58, ui.theme.danger);
+            ui.label("（插件加载失败，请前往插件管理器重新扫描，或更换其他乐器/音色库）", x + 10, y + win_title_h + 58, ui.theme.danger);
         } else {
             ui.label("（插件未加载）", x + 10, y + win_title_h + 58, ui.theme.text_dim);
         }
