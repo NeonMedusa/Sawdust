@@ -61,12 +61,39 @@ pub const Config = struct {
                 const s = std.fmt.allocPrint(cfg.alloc(), "{s}/.vst3", .{std.mem.span(p)}) catch null;
                 if (s) |s2| _ = cfg.addFolder(s2) catch false;
             }
+            // ── SF2 音色库：社区约定位置（系统级 3 条 + 用户级 1 条）──
+            // `/usr/share/soundfonts` = Arch 的 `soundfont-fluid`；
+            // `/usr/share/sounds/sf2` = Debian/Ubuntu 的 `fluid-soundfont-*`。
+            _ = cfg.addFolder("/usr/share/soundfonts") catch false;
+            _ = cfg.addFolder("/usr/share/sounds/sf2") catch false;
+            _ = cfg.addFolder("/usr/local/share/soundfonts") catch false;
+            if (std.c.getenv("XDG_DATA_HOME")) |p| {
+                const s = std.fmt.allocPrint(cfg.alloc(), "{s}/soundfonts", .{std.mem.span(p)}) catch null;
+                if (s) |s2| _ = cfg.addFolder(s2) catch false;
+            } else if (std.c.getenv("HOME")) |p| {
+                const s = std.fmt.allocPrint(cfg.alloc(), "{s}/.local/share/soundfonts", .{std.mem.span(p)}) catch null;
+                if (s) |s2| _ = cfg.addFolder(s2) catch false;
+            }
             return cfg;
         }
         _ = cfg.addFolder("C:\\Program Files\\Common Files\\VST3") catch false;
         if (std.c.getenv("LOCALAPPDATA")) |p| {
             const env = std.mem.span(p);
             const s = std.fmt.allocPrint(cfg.alloc(), "{s}\\Programs\\Common\\VST3", .{env}) catch null;
+            if (s) |s2| _ = cfg.addFolder(s2) catch false;
+        }
+        // ── SF2 音色库：系统级（Common Files）+ 用户级（文档）──
+        // 用 `%CommonProgramFiles%` 而不是写死 `C:\\Program Files\\Common Files`：
+        // 系统装在别的盘 / 32 位进程虚拟化时也能命中。用户级用“文档”目录，
+        // 避开往 Program Files 拷文件被 UAC 拦的问题。
+        if (std.c.getenv("CommonProgramFiles")) |p| {
+            const s = std.fmt.allocPrint(cfg.alloc(), "{s}\\SoundFonts", .{std.mem.span(p)}) catch null;
+            if (s) |s2| _ = cfg.addFolder(s2) catch false;
+        } else {
+            _ = cfg.addFolder("C:\\Program Files\\Common Files\\SoundFonts") catch false;
+        }
+        if (std.c.getenv("USERPROFILE")) |p| {
+            const s = std.fmt.allocPrint(cfg.alloc(), "{s}\\Documents\\SoundFonts", .{std.mem.span(p)}) catch null;
             if (s) |s2| _ = cfg.addFolder(s2) catch false;
         }
         return cfg;

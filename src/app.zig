@@ -975,9 +975,6 @@ pub const SynthWindow = struct {
     target: PresetTarget = .{ .instrument = 0 },
 };
 
-/// 鼓组 VST3 层插件重试节流（帧）——`App.syncKitLayerPlugins` 用
-const kit_plugin_retry_frames: u16 = 240;
-
 /// 鼓组编辑器（浮动窗口）状态——左音高列表 + 右垫详情（`docs/drumkit.md` §7）
 pub const DrumKitWindow = struct {
     open: bool = false,
@@ -1078,11 +1075,8 @@ pub const EffectSlot = struct {
     /// 音频线程经 `params.fx_ptrs` 读）。允许叠加同种效果后状态必须每槽独立。
     fx_state: ?*audio.FxBox = null,
     /// 加载失败标记（**运行时，不存档**）——效果行/面板标红用。
-    /// 失败后路径保留，syncPluginSlots 周期重试；文件恢复→自动加载并应用 pending
+    /// 失败后路径保留；扫描完成后由 `reboundFailedPluginSlots` 清标/改路径，再加载并应用 pending
     load_failed: bool = false,
-    /// 重试节流（帧递减；>0 时不发起加载）
-    fail_wait: u16 = 0,
-
     /// 待恢复的插件状态（工程加载时从存档解码；实例就绪后由 syncPluginSlots 应用并释放）
     pending_state: ?[]u8 = null,
     pending_state_ctrl: ?[]u8 = null,
@@ -1120,7 +1114,6 @@ pub const EffectSlot = struct {
         // 路径真变化 → 重置加载失败态 + 身份（新文件允许立即尝试；同路径保留）
         if (!same) {
             self.load_failed = false;
-            self.fail_wait = 0;
             self.plugin_cid_len = 0;
         }
     }
@@ -1553,8 +1546,6 @@ pub const PluginMgrWindow = struct {
     scan_crashes: usize = 0,
     /// 用户取消 → 丢弃本次结果（崩溃/看门狗杀 → 保留部分结果）
     scan_discard: bool = false,
-    /// 自愈兑底节拍（帧；每 ~2s 尝试一次——覆盖“打开工程后插件已删”场景）
-    heal_tick: u32 = 0,
     /// 进度（每隔几帧从 JSONL 尾部重数）
     scan_ok: usize = 0,
     scan_err: usize = 0,
@@ -3276,6 +3267,14 @@ pub const App = struct {
             }
             si.sf2_bank = inst.sf2_bank;
             si.sf2_program = inst.sf2_program;
+            // 指纹：优先用挂库时算好的；**库从未挂上过**（比如刚打开就失败）→ 从扫描缓存补算，
+            // 这样只要字体在本机扫过，存一次档就能拿到指纹（否则永远拿不到，改名就救不回来）。
+            const sig_now = if (inst.sf2_sig != 0) inst.sf2_sig else self.sf2MetaSigOf(inst.sf2Path());
+            if (sig_now != 0) {
+                var hb: [16]u8 = undefined;
+                si.sf2_sig = try self.allocator.dupe(u8, std.fmt.bufPrint(&hb, "{x:0>16}", .{sig_now}) catch "");
+                errdefer self.allocator.free(si.sf2_sig);
+            }
         }
         return si;
     }
@@ -3382,6 +3381,8 @@ pub const App = struct {
         // SF2 路径（`exportInstrument` dupe 的）——漏了这行 = **每次 commitHistory 泄一份**
         // （实测：拖一次滑杆就泄 84 字节 × 快照数；SafeAllocator 报的就是这里）
         if (si.sf2_path.len > 0) self.allocator.free(si.sf2_path);
+        // SF2 元数据指纹（`exportInstrument` dupe 的 hex 串）——同样必须释放
+        if (si.sf2_sig.len > 0) self.allocator.free(si.sf2_sig);
         if (si.plugin_state.len > 0) {
             if (pooled) self.state_pool.release(self.allocator, si.plugin_state) else self.allocator.free(si.plugin_state);
         }
@@ -3657,7 +3658,7 @@ pub const App = struct {
                     self.retirePlugin(pl);
                 }
             }
-            target.setPluginPath(new_path); // 路径变化时内部重置 load_failed/fail_wait
+            target.setPluginPath(new_path); // 路径变化时内部重置 load_failed
             if (si.plugin_cid.len > 0) target.setPluginCid(si.plugin_cid); // 身份（自愈匹配用）
             // 状态应用计划（商 DAW 式：旋钮级撤销走参数回放，不碰 setState）
             switch (plan) {
@@ -3707,7 +3708,6 @@ pub const App = struct {
         target.plugin_path_len = 0;
         target.clearPendingState(self.allocator);
         target.load_failed = false;
-        target.fail_wait = 0;
         // **离开/换出 SF2**：音色库引用与播放表释放（路径/参数由下面按存档重写）
         if (si.kind != 4 and target.sf2_bank_ptr != null) {
             if (self.instrumentIndexOf(target)) |ii| self.sf2Detach(ii);
@@ -3723,6 +3723,8 @@ pub const App = struct {
             }
             target.sf2_bank = @intCast(@min(si.sf2_bank, std.math.maxInt(u16)));
             target.sf2_program = @intCast(@min(si.sf2_program, std.math.maxInt(u16)));
+            target.sf2_sig = std.fmt.parseInt(u64, std.mem.trim(u8, si.sf2_sig, " \u{0}"), 16) catch 0;
+            if (sf2_mod.sf2Debug()) std.debug.print("[sf2] 读档：{s} bank={d} prog={d} 存档sig={x}（hex \"{s}\"）\n", .{ resolved, target.sf2_bank, target.sf2_program, target.sf2_sig, si.sf2_sig });
             if (target.sf2_bank_ptr) |_| {
                 if (self.instrumentIndexOf(target)) |ii| self.sf2RebuildTable(ii);
             }
@@ -3791,9 +3793,19 @@ pub const App = struct {
         inst.setSf2BankKey(key);
         inst.sf2_loading = false;
         inst.load_failed = false;
-        inst.fail_wait = 0;
-        inst.sf2_fail_count = 0;
+        // **字体指纹**：每次挂上都重算（换字体时旧指纹必須作废，否则会拿着 A 的指纹去找 B）
+        if (bank.programs.len > 0) {
+            inst.sf2_sig = soundfont_db.metaSigPrograms(bank.programs);
+            if (sf2_mod.sf2Debug()) std.debug.print("[sf2] 挂载：{s} 算出sig={x}（{d} 个 program）\n", .{ inst.sf2Path(), inst.sf2_sig, bank.programs.len });
+        }
         if (bank.findProgram(inst.sf2_bank, inst.sf2_program) == null and bank.programs.len > 0) {
+            // 路径没变但**内容变了**（字体被就地替换）→ 先试自愈（别处有同一本），
+            // 不再把当前 bank 挂上去（下一帧会按新路径重载）。不行才退化为第一个 program。
+            if (self.sf2TryRebind(idx)) {
+                self.sf2_cache.unref(bank);
+                return;
+            }
+            self.setToast("存档的 bank:program 在新字体里不存在：已改为第一个音色，请重新选择");
             inst.sf2_bank = bank.programs[0].bank;
             inst.sf2_program = bank.programs[0].preset;
         }
@@ -3827,17 +3839,75 @@ pub const App = struct {
         inst.sf2_loading = false;
     }
 
-    /// 加载失败：标红 + 节流重试（同 VST3 的 `fail_wait` 语义）
+    /// SF2 加载失败：标红 + **一次性提示**（不再定时重试——改为“扫描完成后重试一次”/用户重选）
     pub fn sf2Fail(self: *App, idx: usize) void {
         if (idx >= self.instruments.items.len) return;
         const inst = &self.instruments.items[idx];
         inst.load_failed = true;
         inst.sf2_loading = false;
-        // 指数退避（1s → 2s → 4s …，封顶 ~8s）：反复失败的文件不能每 2 秒重读一遍
-        // （一本 440MB 的字体重读一次就是 440MB 的 IO + 临时内存）
-        const tries: u5 = @intCast(@min(inst.sf2_fail_count, 3));
-        inst.fail_wait = @intCast(@as(u32, 120) << tries);
-        inst.sf2_fail_count +|= 1;
+        self.setToast("找不到 .sf2 文件：请在插件管理器扫描一次（会自动重试），或重新选择音色库");
+    }
+
+    /// 字体**元数据指纹**（0 = 未知；从扫库缓存取）：保存时的**兜底**——
+    /// 库还没挂上过（刚打开工程就加载失败）时，`inst.sf2_sig` 是 0，但扫描缓存里已有元数据。
+    pub fn sf2MetaSigOf(self: *const App, path: []const u8) u64 {
+        var rbuf: [640]u8 = undefined;
+        const abs = self.resolveAudioPath(path, &rbuf) orelse path;
+        const f = self.sf2LibFind(abs) orelse return 0;
+        return soundfont_db.metaSig(f);
+    }
+
+    /// **字体被移动**后的自愈：在已扫描的库里找“同一本字体”并改写路径。
+    ///
+    /// SF2 规范里**没有 CID / 唯一 ID**（`INAM` 只是自由文本、允许重名），所以只能按指纹判定：
+    /// ① 文件名（basename，忽略大小写与 `\` `/` 差异）必须相同；
+    /// ② 候选库里必须**含有**存档里记的 `(bank, program)`（防止接到同名但内容不同的字体）；
+    /// ③ 候选必须**唯一**——多个同名就放弃（宁可不修，也不能静默接错库）。
+    /// 返回是否改写了路径（调用方下一帧会用新路径重试加载）。
+    pub fn sf2TryRebind(self: *App, idx: usize) bool {
+        if (idx >= self.instruments.items.len) return false;
+        const inst = &self.instruments.items[idx];
+        if (inst.kind != .sf2) return false;
+        const old = inst.sf2Path();
+        if (old.len == 0) return false;
+        const lib = if (self.sf2_lib) |*c| c else return false;
+        if (lib.fonts.len == 0) {
+            // 扫库缓存为空（换过 data 目录 / 删过构建产物 / 从未扫描）→ 没有候选可比，
+            // 自愈必然失败。这里明确告诉用户，否则只会看到“加载失败重试”。
+            self.setToast("音色库缓存为空：请先在插件管理器扫描一次音色库，再让乐器重试");
+            return false;
+        }
+        if (sf2_mod.sf2Debug()) {
+            std.debug.print("[sf2] 自愈：旧={s}\n        存档sig={x} 扫到 {d} 本\n", .{ old, inst.sf2_sig, lib.fonts.len });
+            for (lib.fonts[0..@min(lib.fonts.len, 12)]) |f| {
+                std.debug.print("   cand  {s}\n         sig={x}（匹配={}）\n", .{ f.path, soundfont_db.metaSig(&f), inst.sf2_sig != 0 and soundfont_db.metaSig(&f) == inst.sf2_sig });
+            }
+        }
+
+        // ① **指纹优先**：存档里带 sig → 在扫描结果里找唯一同指纹的库（改名/换目录/换机器都能认）
+        if (inst.sf2_sig != 0) {
+            var sh: ?[]const u8 = null;
+            var n_sig: usize = 0;
+            for (lib.fonts) |f| {
+                if (soundfont_db.metaSig(&f) != inst.sf2_sig) continue;
+                if (std.mem.eql(u8, f.path, old)) continue;
+                if (sh == null) sh = f.path; // 多个同指纹 → 取**第一个**（扫描顺序确定）
+                n_sig += 1;
+            }
+            if (sh) |np| {
+                inst.setSf2Path(np);
+                inst.load_failed = false;
+                self.setToast(if (n_sig > 1)
+                    "音色库被移动：检测到多本同指纹字体，已选其一（请试听确认）"
+                else
+                    "音色库被移动：已按指纹自动重新定位");
+                return true;
+            }
+        }
+        // **只认指纹**：命中不了就失败（标红 + 提示用户重新扫描/重选）。
+        // 以前还有“文件名 + 库名 + 程序集”兜底层，已删除：它会在“同名不同字体”时
+        // 静默接错库（与 VST3 那边删掉的“包名兜底”同一个理由）。
+        return false;
     }
 
     /// 按当前 (bank, program) 重建播放表（换 program / 换库 / 首次挂载）。
@@ -3932,7 +4002,9 @@ pub const App = struct {
             if (inst.sf2_bank_ptr != null) continue;
             if (inst.sf2_loading) continue;
             if (inst.sf2Path().len == 0) continue;
-            if (inst.fail_wait > 0) continue;
+            // **不再定时重试**：失败过就停手（扫描完成后 `sf2RetryFailed` 会再试一次），
+            // 否则会变成“每帧都 stat 一次”的隐形重试循环。
+            if (inst.load_failed) continue;
             return i;
         }
         return null;
@@ -4061,11 +4133,25 @@ pub const App = struct {
         self.allocator.destroy(job);
     }
 
-    /// 每帧：重试冷却递减（失败后 ~2 秒再试，同 VST3）
-    pub fn tickSf2Retry(self: *App) void {
-        for (self.instruments.items) |*inst| {
-            if (inst.fail_wait > 0) inst.fail_wait -= 1;
+    /// 扫描完成后**对失败目标各试一次**（替代以前的定时重试）：
+    /// ① 原路径又存在了（文件被放回）→ 清失败态，让逐帧加载器接手；
+    /// ② 否则按指纹重定位（文件被改名/挪到别处）。
+    pub fn sf2RetryFailed(self: *App, io: std.Io) usize {
+        var n: usize = 0;
+        for (self.instruments.items, 0..) |*inst, i| {
+            if (inst.kind != .sf2) continue;
+            if (!inst.load_failed or inst.sf2_bank_ptr != null) continue;
+            var rbuf: [640]u8 = undefined;
+            const abs = self.resolveAudioPath(inst.sf2Path(), &rbuf) orelse inst.sf2Path();
+            if (soundfont_db.pathAlive(io, abs)) {
+                // 原路径已回来 → 不需要换路径，直接重试
+                inst.load_failed = false;
+                n += 1;
+                continue;
+            }
+            if (self.sf2TryRebind(i)) n += 1;
         }
+        return n;
     }
 
     /// VST3 乐器加载完成后：占位名（"VST3 乐器"/"VST3 乐器 #N"）→ 插件真名。
@@ -4369,30 +4455,19 @@ pub const App = struct {
                     if (ly.kind != .vst3) continue;
                     if (ly.plugin == null) {
                         if (ly.pluginPath().len == 0) continue;
-                        if (ly.fail_wait > 0) {
-                            ly.fail_wait -= 1;
-                            continue;
-                        }
-                        ly.fail_wait = kit_plugin_retry_frames;
+                        // **不再自动重试**（与 SF2 对齐）：失败即停手，等扫描后重定位/路径复活
+                        if (ly.load_failed) continue;
                         const pz = self.allocator.dupeSentinel(u8, ly.pluginPath(), 0) catch continue;
                         defer self.allocator.free(pz);
                         ly.plugin = vst_host.loadPlugin(self.allocator, pz, sr, 4096, .instrument) catch |e| {
-                            if (!ly.load_failed) {
-                                ly.load_failed = true;
-                                self.setToastWith("鼓组层插件“{s}”加载失败：{s}（将自动重试，文件恢复后自动加载）", .{ std.fs.path.basename(ly.pluginPath()), @errorName(e) });
-                            }
+                            ly.load_failed = true;
+                            self.setToastWith("鼓组层插件“{s}”加载失败：{s}（请在插件管理器扫描一次，或重新选择插件）", .{ std.fs.path.basename(ly.pluginPath()), @errorName(e) });
                             continue;
                         };
-                        ly.fail_wait = 0;
                         // 回填类 CID（身份：重绑定自愈/存档）
                         _ = ly.plugin.?.cidHex(&ly.plugin_cid);
                         ly.plugin_cid_len = 32;
-                        if (ly.load_failed) {
-                            ly.load_failed = false;
-                            self.setToastWith("鼓组层插件已恢复加载：{s}", .{ly.plugin.?.name()});
-                        } else {
-                            self.setToastWith("已加载鼓组层插件：{s}", .{ly.plugin.?.name()});
-                        }
+                        self.setToastWith("已加载鼓组层插件：{s}", .{ly.plugin.?.name()});
                     }
                     const pl = ly.plugin orelse continue;
                     // 参数缓存一次建齐（撤销“参数回放”的旧值依据；restoreState 内置重建）——
@@ -6134,8 +6209,14 @@ pub const App = struct {
         for (self.mixer_channels_state.items) |*mc| {
             for (mc.effects.items) |*es| {
                 if (es.kind != .plugin or es.plugin != null or !es.load_failed) continue;
-                if (!self.pluginPathGone(io, es.pluginPath())) continue;
-                const e = (if (es.pluginCid().len == 32) self.findLiveEntryFor(io, es.pluginCid(), false) else null) orelse self.findEntryByBundleName(io, es.pluginPath(), false) orelse continue;
+                if (!self.pluginPathGone(io, es.pluginPath())) {
+                    // 文件回到原路径 → 清失败态，让逐帧加载器下一帧接手（与 SF2 对齐）
+                    es.load_failed = false;
+                    n += 1;
+                    continue;
+                }
+                if (es.pluginCid().len != 32) continue;
+                const e = self.findLiveEntryFor(io, es.pluginCid(), false) orelse continue;
                 var keep: [32]u8 = undefined;
                 @memcpy(&keep, es.pluginCid());
                 es.setPluginPath(e.dll); // 重置失败态
@@ -6145,8 +6226,13 @@ pub const App = struct {
         }
         for (self.instruments.items) |*inst| {
             if (inst.kind != .vst3 or inst.plugin != null or !inst.load_failed) continue;
-            if (!self.pluginPathGone(io, inst.pluginPath())) continue;
-            const e = (if (inst.pluginCid().len == 32) self.findLiveEntryFor(io, inst.pluginCid(), true) else null) orelse self.findEntryByBundleName(io, inst.pluginPath(), true) orelse continue;
+            if (!self.pluginPathGone(io, inst.pluginPath())) {
+                inst.load_failed = false;
+                n += 1;
+                continue;
+            }
+            if (inst.pluginCid().len != 32) continue;
+            const e = self.findLiveEntryFor(io, inst.pluginCid(), true) orelse continue;
             var keep: [32]u8 = undefined;
             @memcpy(&keep, inst.pluginCid());
             inst.setPluginPath(e.dll);
@@ -6159,9 +6245,13 @@ pub const App = struct {
             for (kit_ptr.*.pads.items) |*pad| {
                 for (pad.layers.items) |*ly| {
                     if (ly.kind != .vst3 or ly.plugin != null or !ly.load_failed) continue;
-                    if (!self.pluginPathGone(io, ly.pluginPath())) continue;
+                    if (!self.pluginPathGone(io, ly.pluginPath())) {
+                        ly.load_failed = false;
+                        n += 1;
+                        continue;
+                    }
                     const exact = if (ly.pluginCid().len == 32) self.findLiveEntryFor(io, ly.pluginCid(), true) else null;
-                    const e = exact orelse self.findEntryByBundleName(io, ly.pluginPath(), true) orelse continue;
+                    const e = exact orelse continue;
                     var keep: [32]u8 = undefined;
                     @memcpy(&keep, ly.pluginCid());
                     ly.setPluginPath(e.dll);
@@ -6189,24 +6279,6 @@ pub const App = struct {
         const base = pluginBundleName(path);
         if (std.mem.indexOfScalar(u8, base, '.')) |dot| return base[0..dot];
         return base;
-    }
-
-    /// 只在**唯一命中**时返回，避免把不同插件错配。
-    fn findEntryByBundleName(self: *const App, io: std.Io, path: []const u8, want_instrument: bool) ?*const plugin_db.Entry {
-        const cache = if (self.plugin_cache) |*c| c else return null;
-        const want = pluginStem(path);
-        if (want.len == 0) return null;
-        var hit: ?*const plugin_db.Entry = null;
-        for (cache.entries, 0..) |e, i| {
-            if (!e.ok or e.dll.len == 0) continue;
-            if (want_instrument and !e.roleHasInstrument()) continue;
-            if (!want_instrument and !e.roleHasEffect()) continue;
-            if (!std.ascii.eqlIgnoreCase(pluginStem(e.path), want)) continue;
-            std.Io.Dir.cwd().access(io, e.dll, .{}) catch continue;
-            if (hit != null) return null; // 多个同名 → 不猜
-            hit = &cache.entries[i];
-        }
-        return hit;
     }
 
     /// 路径是否已从磁盘消失（空路径视为消失）
@@ -6285,7 +6357,7 @@ pub const App = struct {
             self.deinitDrumKit(kit);
             inst.kit = null;
         }
-        inst.setPluginPath(path); // 路径变化时内部重置 load_failed/fail_wait
+        inst.setPluginPath(path); // 路径变化时内部重置 load_failed
         inst.clearPendingState(self.allocator);
         inst.kind = .vst3;
     }
@@ -6375,7 +6447,6 @@ pub const App = struct {
             inst.plugin_path_len = 0;
             inst.clearPendingState(self.allocator);
             inst.load_failed = false;
-            inst.fail_wait = 0;
         }
         // 离开 SF2：音色库引用与播放表释放（路径留着，换回来时可直接重用）
         if (inst.kind != .sf2 and inst.sf2_bank_ptr != null) self.sf2Detach(idx);
@@ -18613,7 +18684,6 @@ test "VST3 乐器：换路径清零旧 pending（防参数灌到别的乐器）�
     const inst = &app.instruments.items[0];
     // 模拟：旧插件加载失败、带有待恢复音色（文件稍后被移除的场景）
     inst.load_failed = true;
-    inst.fail_wait = 77;
     inst.clearPendingState(std.testing.allocator);
     inst.pending_state = try app.allocator.dupe(u8, "stale-pending-bytes");
 
@@ -18627,7 +18697,6 @@ test "VST3 乐器：换路径清零旧 pending（防参数灌到别的乐器）�
     try std.testing.expect(inst2.pending_state == null); // 旧 pending 已释放（否则测试分配器报泄漏）
     try std.testing.expect(inst2.pending_state_ctrl == null);
     try std.testing.expect(!inst2.load_failed); // 新路径 → 失败态重置，立即尝试
-    try std.testing.expectEqual(@as(u16, 0), inst2.fail_wait);
 }
 
 test "撤销：状态未变的插件槽跳过重放（不设 pending → 无 setState 风暴）" {

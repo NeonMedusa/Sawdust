@@ -1405,17 +1405,6 @@ pub fn main(init: std.process.Init) !u8 {
             relocateEffectDialog(&app, &win, re.ch, re.slot);
         }
         pollPluginScan(&app, io);
-        // 自愈兑底（非扫描期；每 ~2s）：失败槽的**当前路径已消失**且缓存里有同 CID 的
-        // 真文件 → 自动重定位（覆盖“打开工程后插件被删/移动”场景——无需先扫描；
-        // 存在性门槛防两个坏文件来回跳，存在但加载失败 = 不换，等手动重定位）
-        if (!app.plugin_mgr.scanning) {
-            app.plugin_mgr.heal_tick +%= 1;
-            if (app.plugin_mgr.heal_tick % 240 == 0) {
-                // CID 精确 + 按包名兜底，**静默应用**（用户确认已移除：插件未扫描时根本没候选）
-                const healed2 = app.reboundFailedPluginSlots(io);
-                if (healed2 > 0) app.setToastWith("已自动重新定位 {d} 个插件", .{healed2});
-            }
-        }
         // 插件配置落盘（管理器改动；同 4.4 设置落盘模式）
         if (app.plugin_cfg_dirty) {
             app.plugin_cfg_dirty = false;
@@ -3739,11 +3728,9 @@ fn schedLogTick(app: *App, io: std.Io) void {
     }
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.items }) catch {};
 }
-/// 加载失败后的重试节流（帧；~2s @120fps）——防每帧反复探测缺失文件
-const plugin_retry_frames: u16 = 240;
-
 /// VST3 乐器插件同步（每帧帧末）：惰性加载 + 待恢复音色应用 + GUI 编辑轮询。
-/// 加载失败：**保留路径**、置 load_failed（机架标红）、每 ~2s 重试（fail_wait 节流）；
+/// 加载失败：**保留路径** + 置 `load_failed`（机架标红）。
+/// **不再自动重试**（与 SF2 对齐）：重试机会 = 插件管理器扫描完成（路径复活/CID 重定位）或重新选插件。
 /// 文件恢复后自动加载并应用 pending 音色（不丢参数）。
 /// 注：失败/正常卸载都**不 FreeLibrary**（插件 DLL 常驻——卸载后插件后台线程会执行已卸载代码，实测崩）。
 fn syncInstrumentPlugins(app: *App) void {
@@ -3752,32 +3739,23 @@ fn syncInstrumentPlugins(app: *App) void {
         if (inst.kind != .vst3) continue;
         if (inst.plugin == null) {
             if (inst.pluginPath().len == 0) continue;
-            if (inst.fail_wait > 0) {
-                inst.fail_wait -= 1;
-                continue;
-            }
-            inst.fail_wait = plugin_retry_frames;
+            // **不再自动重试**（与 SF2 对齐）：失败即停手；路径复活/扫描完成后由
+            // `reboundFailedPluginSlots` 清标或改路径，再由这里下一帧接手。
+            if (inst.load_failed) continue;
             const pz = app.allocator.dupeSentinel(u8, inst.pluginPath(), 0) catch continue;
             defer app.allocator.free(pz);
             inst.plugin = vst_host.loadPlugin(app.allocator, pz, sr, 4096, .instrument) catch |e| {
-                if (!inst.load_failed) {
-                    inst.load_failed = true;
-                    app.setToastWith("乐器插件“{s}”加载失败：{s}（将自动重试，文件恢复后自动加载）", .{ std.fs.path.basename(inst.pluginPath()), @errorName(e) });
-                }
+                inst.load_failed = true;
+                app.setToastWith("乐器插件“{s}”加载失败：{s}（请在插件管理器扫描一次，或重新选择插件）", .{ std.fs.path.basename(inst.pluginPath()), @errorName(e) });
                 continue;
             };
-            inst.fail_wait = 0;
+            // （路径变化/恢复由 `reboundFailedPluginSlots` 处理）
             // 回填类 CID（身份：重绑定自愈/存档）
             _ = inst.plugin.?.cidHex(&inst.plugin_cid);
             inst.plugin_cid_len = 32;
             // 捕获复用：新载实例状态未知 → 登记脏（下次历史捕获现取）
             app.markSlotStateDirty(.{ .kind = .instrument, .a = @intCast(ii) });
-            if (inst.load_failed) {
-                inst.load_failed = false;
-                app.setToastWith("乐器插件已恢复加载：{s}", .{inst.plugin.?.name()});
-            } else {
-                app.setToastWith("已加载乐器插件：{s}", .{inst.plugin.?.name()});
-            }
+            app.setToastWith("已加载乐器插件：{s}", .{inst.plugin.?.name()});
             // 占位名 → 插件真名（首次加载；用户/重载过的名字不动）
             app.renamePlaceholderInstrument(ii, inst.plugin.?.name());
         }
@@ -4070,30 +4048,21 @@ fn syncPluginSlots(app: *App) void {
             if (es.kind != .plugin) continue;
             if (es.plugin == null) {
                 if (es.pluginPath().len == 0) continue;
-                if (es.fail_wait > 0) {
-                    es.fail_wait -= 1;
-                    continue;
-                }
-                es.fail_wait = plugin_retry_frames;
+                // **不再自动重试**（与 SF2 对齐）
+                if (es.load_failed) continue;
                 const pz = app.allocator.dupeSentinel(u8, es.pluginPath(), 0) catch continue;
                 defer app.allocator.free(pz);
                 es.plugin = vst_host.loadEffect(app.allocator, pz, sr, 4096) catch |e| {
-                    if (!es.load_failed) {
-                        es.load_failed = true;
-                        app.setToastWith("插件“{s}”加载失败：{s}（将自动重试，文件恢复后自动加载）", .{ std.fs.path.basename(es.pluginPath()), @errorName(e) });
-                    }
+                    es.load_failed = true;
+                    app.setToastWith("插件“{s}”加载失败：{s}（请在插件管理器扫描一次，或重新选择插件）", .{ std.fs.path.basename(es.pluginPath()), @errorName(e) });
                     continue;
                 };
-                es.fail_wait = 0;
+                // （路径变化/恢复由 `reboundFailedPluginSlots` 处理）
                 // 回填类 CID（身份：重绑定自愈/存档）
                 _ = es.plugin.?.cidHex(&es.plugin_cid);
                 es.plugin_cid_len = 32;
                 // 捕获复用：新载实例状态未知 → 登记脏
                 app.markSlotStateDirty(.{ .kind = .fx, .a = @intCast(ci), .b = @intCast(si) });
-                if (es.load_failed) {
-                    es.load_failed = false;
-                    app.setToastWith("插件已恢复加载：{s}", .{es.plugin.?.name()});
-                }
             }
             const pl = es.plugin orelse continue;
             const fref = app_mod.PluginSlotRef{ .kind = .fx, .a = @intCast(ci), .b = @intCast(si) };
@@ -4348,7 +4317,6 @@ fn dispatchPick(app: *App, io: std.Io, use_: app_mod.PickUse, path: []const u8) 
 fn syncSf2Instruments(app: *App, io: std.Io) void {
     app.pollSf2Load();
     app.pollSf2Retired();
-    app.tickSf2Retry();
     if (app.sf2_job != null) return; // 正在加载：不投新任务（一次一本）
     const idx = app.sf2NextWantingLoad() orelse return;
     loadSf2Bank(app, io, idx);
@@ -4364,6 +4332,8 @@ fn loadSf2Bank(app: *App, io: std.Io, idx: usize) void {
 
     // 缓存键 = 路径 + 大小 + 修改时间（文件被替换 → 重新解析）
     const stat = std.Io.Dir.cwd().statFile(io, abs, .{}) catch {
+        // 文件不见了/被移走：**先试自愈**（在已扫描的库里找同一本字体，改写路径后下一帧重试）
+        if (app.sf2TryRebind(idx)) return;
         app.sf2Fail(idx);
         return;
     };
@@ -4637,6 +4607,20 @@ fn startSf2Scan(app: *App) void {
     soundfont_db.discoverAll(app.io orelse return, app.allocator, cfg.folders.items, cfg.files.items, &scan.queue);
     if (scan.queue.items.len == 0) {
         scan.deinit(app.allocator);
+        // ⚠ **空结果也必须落盘**：以前这里直接 return，于是“把字体文件删光后再扫描”
+        // 永远不会走收尾逻辑（`setFonts`/`dropMissing`/`save`）——旧条目会变成**幽灵库**，
+        // 一直留在缓存和结果列表里，直到下次扫到新文件才被覆盖（实测）。
+        const io = app.io orelse return;
+        if (app.sf2_lib) |*lib| {
+            lib.setFonts(&[_]soundfont_db.Font{});
+            lib.scanned_at = plugin_db.unixTime();
+            _ = lib.dropMissing(io);
+            if (pluginDataRoot(app)) |pdr| lib.save(io, pdr) catch {};
+            app.sf2_lib_dirty = true;
+        }
+        // 扫到了新文件 → 对失败目标各试一次（替代以前的定时重试）
+        if (app.sf2RetryFailed(io) > 0) app.setToast("已根据扫描结果重新定位音色库");
+        app.setToast("音色库扫描完成：0 本（扫描文件夹里没有 .sf2）");
         return; // 没扫到不算错误（管理器里可能只关心插件）
     }
     app.sf2_scan = scan;
@@ -4662,6 +4646,9 @@ fn pumpSf2Scan(app: *App, io: std.Io) void {
                 if (n_err > 0) "（部分文件读不了，见结果列表）" else "",
             });
         }
+        // ⚠ **必须在 setFonts 之后**：自愈要在**新**的扫描结果里找指纹。
+        // （以前只写在“扫描队列为空”那个分支里 → 扫出了新文件反而不自愈，实测 bug）
+        if (app.sf2RetryFailed(io) > 0) app.setToast("已根据扫描结果重新定位音色库");
     }
     s.deinit(app.allocator);
     app.sf2_scan = null;
