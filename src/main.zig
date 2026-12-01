@@ -1432,17 +1432,7 @@ pub fn main(init: std.process.Init) !u8 {
         syncInstrumentPlugins(&app);
         // 4.4d-2) SF2 乐器：惰性加载/重试 + 退役播放表回收
         syncSf2Instruments(&app, io);
-        // 4.4d-3) SF2 面板试听：松手 / 面板关闭 / 切到别的乐器 → 立刻送 off（防挂音）
-        if (app.sf2_audition) |a| {
-            const keep = app.synth_win.open and switch (app.synth_win.target) {
-                .instrument => |ii| ii == @as(i32, @intCast(a.inst)),
-                else => false,
-            };
-            if (!ui.mouse_down or !keep) {
-                app.auditionOffInst(@intCast(a.inst), a.pitch);
-                app.sf2_audition = null;
-            }
-        }
+        // 4.4d-3) SF2 面板不再有“预听”（删掉了写死 C4 的试听，避免误触）
         app.syncKitLayerPlugins();
         app.pollImports(); // P2：收尾已完成的异步导入（必须在 rebuildAudioTable 之前）
         app.rebuildAudioTable();

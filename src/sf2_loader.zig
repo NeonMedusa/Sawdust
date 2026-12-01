@@ -52,16 +52,19 @@ pub const Job = struct {
             self.setErr(@errorName(e));
             return;
         };
-        defer self.allocator.free(data);
+        // S1 零拷贝：成功后文件缓冲由 Bank 接管（`samples` 是它的视图），不再在这里 free
+        var handed_off = false;
+        defer if (!handed_off) self.allocator.free(data);
         if (self.cancel.load(.acquire)) {
             self.fail = .cancelled;
             return;
         }
-        var parsed = sf2.parse(self.allocator, data) catch |e| {
+        var parsed = sf2.parseOwned(self.allocator, data) catch |e| {
             self.fail = .parse;
             self.setErr(@errorName(e));
             return;
         };
+        handed_off = true; // 从这行起 `parsed`（Bank）拥有缓冲，任何失败路径由 `parsed.deinit()` 释放
         const box = self.allocator.create(sf2.Bank) catch {
             parsed.deinit();
             self.fail = .oom;
