@@ -1618,6 +1618,20 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     // 横向只覆盖**播放列表主区**（行头列 + 剪辑区），不压左侧样式栏/右侧历史栏；
     // 行头列位置放**目标切换按钮**（对应钢琴窗的 力度/声像 toggle2）。
     if (auto_h >= 48) {
+        // ⚠ **浮窗穿透修复**：机架/合成器/调音台盖在自动化面板上时，面板内部的命中检测
+        // 走的是“直接坐标”（`view_lane.draw` / `util.inRect`），**不认** `ui.input_blocked`
+        // → 以前“点浮窗 = 同时点到下面的曲线”（实测）。这里在画/处理这块之前临时清掉
+        // 鼠标按下状态，画完再恢复（只影响本块，不影响其它视图）。
+        const saved_press = ui.mouse_pressed;
+        const saved_down = ui.mouse_down;
+        if (ui.input_blocked) {
+            ui.mouse_pressed = false;
+            ui.mouse_down = false;
+        }
+        defer {
+            ui.mouse_pressed = saved_press;
+            ui.mouse_down = saved_down;
+        }
         const ay = lay.panel_y;
         const panel_w = @max(1, x + w - lane_x); // 自动化区没有滚动条 → 铺到窗口右沿
 
