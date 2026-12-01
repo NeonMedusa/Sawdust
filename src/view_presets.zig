@@ -239,7 +239,19 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) void {
                         // **不按 bank 区分配色**：打击乐 bank（>= 128）也能正常加载出声，
                         // 以前把它画成淡色 → 用户误以为“不可用/不支持”。
                         ui.label(tag, rx + 8, iy + 3, ui.theme.text_dim);
-                        ui.labelClipped(if (p.name.len > 0) p.name else "（无名）", rx + 62, iy + 3, rw - 70, ui.theme.text);
+                        // 已加载（或曾经加载）过的库：该音色若被坏样本头搞成 0 zone → **标红**；
+                        // 整库有坏 zone 时行尾标“缺层”（未加载过的 preset 不预判——按需加载下我们本就不该乱猜）
+                        const broken = app.sf2ProgramBroken(font_path, p.bank, p.preset);
+                        const skip_n = app.sf2ProgramSkipped(font_path, p.bank, p.preset);
+                        const base = if (p.name.len > 0) p.name else "（无名）";
+                        var nb3: [96]u8 = undefined;
+                        const nm: []const u8 = if (broken)
+                            (std.fmt.bufPrint(&nb3, "{s}（无法加载）", .{base}) catch base)
+                        else if (skip_n > 0)
+                            (std.fmt.bufPrint(&nb3, "{s}（缺 {d} 层）", .{ base, skip_n }) catch base)
+                        else
+                            base;
+                        ui.labelClipped(nm, rx + 62, iy + 3, rw - 70, if (broken or skip_n > 0) ui.theme.danger else ui.theme.text);
                         if (!just and !ctx_open and hovered and ui.mouse_pressed) {
                             app.pending_preset = .{ .load = .{
                                 .intent = app.preset_browser.intent,

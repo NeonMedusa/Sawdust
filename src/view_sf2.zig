@@ -243,12 +243,11 @@ pub fn drawBody(ui: *Ui, app: *App, idx: usize, x: i32, y0: i32, ww: i32, hh: i3
                 const hov = util.hitUI(ui, x0 + 1, ry, list_w - 7, row_h);
                 if (sel) ui.renderer.fillRect(x0 + 1, ry, list_w - 2, row_h, ui.theme.accent);
                 if (hov and !sel and ui.mouse_pressed) {
-                    // 单击 = 切换 program（历史可撤销）+ 立刻试听 C4
-                    if (app.sf2SetProgram(idx, p.bank, p.preset)) {
-                        if (app.sf2_audition) |a| app.auditionOffInst(@intCast(a.inst), a.pitch);
-                        app.sf2_audition = .{ .inst = idx, .pitch = 60 };
-                        app.auditionOnInst(@intCast(idx), 60);
-                    }
+                    // 单击 = 切换 program（历史可撤销）。
+                    // 注：以前这里会额外发一个写死 C4 的“预听”音（`sf2_audition`），
+                    // 但它的命中区跟列表重叠 → 乱点音色时会凭空冒出一个 C4 音头。
+                    // 用户拍板：**删掉预听**，试听统一走钢琴琴键 / 面板键盘。
+                    _ = app.sf2SetProgram(idx, p.bank, p.preset);
                 }
                 const fg = if (sel) ui.theme.bg else ui.theme.text;
                 ui.labelClipped(p.name, x0 + 5, ry + 1, name_w, fg);
@@ -262,7 +261,6 @@ pub fn drawBody(ui: *Ui, app: *App, idx: usize, x: i32, y0: i32, ww: i32, hh: i3
             if (order.len == 0 and b.programs.len > 0) {
                 ui.label("（无匹配音色）", x0 + 6, rows_top + 3, ui.theme.text_dim);
             }
-            // 试听释放统一在 main（`App.sf2_audition` + 松手/切乐器/关窗）——面板不再管
             if (content_h > viewport_h) {
                 _ = ui.scrollbarV(Ui.idOf("sf2_panel_list", 0), x0 + list_w - 5, rows_top, 4, viewport_h, &inst.sf2_list_scroll, content_h, viewport_h);
             }
