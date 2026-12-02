@@ -4,11 +4,12 @@
 //! - **一个乐器 = 一个 program**（bank/program 二元组选一个）；SF2 是"库"不是"乐器"，
 //!   一个 GM 音源里有 128 个旋律 program + 打击乐 bank——文件级映射会炸机架；
 //! - 解析结果 `Bank` **自包含**：`pdta` 表（program/zone/采样头）在 arena 里，
-//!   `smpl` 采样数据**拷贝到对齐的 i16 缓冲**（避免未对齐读 + 可释放原始文件字节）；
+//!   `smpl` 采样数据**零拷贝**（S1：小端且对齐时直接视图文件字节；否则退回逐样本解码）；
 //! - 原始文件在解析完即可释放；`Bank` 的生命周期由 `App.sf2_cache` 引用计数管理；
 //! - **v1 支持矩阵**：16/24-bit 采样（24-bit = `smpl` 高 16 位 + `sm24` 低 8 位）、
 //!   视器 §7.1/§2 的完整清单（滤波 / 调制包络 / LFO / 力度默认调制器 / 抢音均已实现）；
-//!   **不支持**：调制矩阵 `pmod`/`imod`（只跳过）、其余 CC 默认调制器。
+//!   调制矩阵 `pmod`/`imod`（§9.5.1）已实现：`sf2_mod.zig` 负责曲线/默认表/合并，
+//!   这里负责按 `wModNdx` 切片；**源仍只支持力度/键号**（CC 源需要先有 CC 通路）。
 //!
 //! 关键规范细节（踩过就难查，写在这里）：
 //! - **整个 SF2 文件都是小端**（RIFF 头、chunk 大小、hydra 值、采样数据）；
@@ -20,6 +21,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const sf2_mod = @import("sf2_mod.zig");
+const Modulator = sf2_mod.Modulator;
 
 pub const ParseError = error{
     BadRiff,
@@ -68,7 +71,7 @@ pub const Zone = struct {
     coarse: i16 = 0,
     fine: i16 = 0,
     scale: i16 = 100,
-    /// 衰减（cB，**有符号**：负值 = 提升；真实鼓组用 -120/-140 做音量）+ 声像（0.1%，-500..500）
+    /// 衰减（cB，合并后**钳 [0,1440]**：规范 §8.1.3/#48 不允许负值“提升”）+ 声像（0.1%，-500..500）
     atten_cb: i32 = 0,
     pan: i16 = 0,
     /// **效果发送**（§8.1.2 #15/#16，单位 0.1%：0..1000；preset 级已按 §8.5 相加）
@@ -108,6 +111,9 @@ pub const Zone = struct {
     exclusive_class: u8 = 0,
     /// 0 = 不循环；1 = 连续循环；3 = 循环到释放
     modes: u8 = 0,
+    /// 本 zone 生效的调制器（`Program.mods` 里的区间；§9.5.1 合并结果）
+    mod_lo: u32 = 0,
+    mod_len: u16 = 0,
     /// 采样数据步长：**恒为 1**（每个样本头就是一段 mono 数据）。
     /// 字段保留只为兼容旧存档/测试构造；不要再按“立体声交错”去读。
     stride: u8 = 1,
@@ -129,6 +135,8 @@ pub const Program = struct {
     zones: []const Zone = &.{},
     /// 该 preset 因坏/ROM 样本头、坏区间被**跳过的 zone 数**（0 = 健康）
     skipped: u16 = 0,
+    /// 本 preset 所有 zone 的调制器池（zone 用 `mod_lo/mod_len` 索引进来）
+    mods: []const Modulator = &.{},
 };
 
 // ───────────────────── 列表排序 / 搜索（面板用；纯函数，可单测）─────────────────────
@@ -271,6 +279,8 @@ pub const Table = struct {
     samples: []const i16 = &.{},
     /// 24-bit 音源的低 8 位（与 `samples` 等长；空 = 纯 16-bit）
     samples_lo: []const u8 = &.{},
+    /// 本 program 的调制器池（zone 用 `mod_lo/mod_len` 索引）——**指向 Bank，不拷贝**
+    mods: []const Modulator = &.{},
 
     pub fn deinit(self: *Table) void {
         if (self.zones.len > 0) self.allocator.free(self.zones);
@@ -282,8 +292,9 @@ pub fn buildTable(allocator: std.mem.Allocator, bank: *const Bank, prog: usize) 
     const t = try allocator.create(Table);
     errdefer allocator.destroy(t);
     const src = bank.programs[prog].zones;
+    const src_mods = bank.programs[prog].mods;
     const zones = try allocator.dupe(Zone, src);
-    t.* = .{ .allocator = allocator, .zones = zones, .samples = bank.samples, .samples_lo = bank.samples_lo };
+    t.* = .{ .allocator = allocator, .zones = zones, .samples = bank.samples, .samples_lo = bank.samples_lo, .mods = src_mods };
     return t;
 }
 
@@ -468,14 +479,19 @@ const ZoneGens = struct {
     key_hi: u8 = 127,
     vel_lo: u8 = 0,
     vel_hi: u8 = 127,
-    /// 采样/循环的**有符号**偏移（生成器 0..5 与 45/50；coarse 单位 = 32768 样本）。
-    /// 以前只收正值 → 负偏移被默默丢掉：实测 Timbres of Heaven 的电吉他靠
-    /// `endloopAddrsOffset = -32` 把循环末点往回拉 32 个样本，丢了就变成
-    /// 循环长 32 样本 → 接缝跳变 20 倍 → 长按 1 秒后变成 59 Hz 的“电流音”。
-    start_off: i32 = 0,
-    end_off: i32 = 0,
-    loop_start_off: i32 = 0,
-    loop_end_off: i32 = 0,
+    /// 采样/循环的**有符号**偏移 = §8.1.2 的 **8 个独立生成器**：`#0/#1/#2/#3`（fine，单位 1 样本）
+    /// 与 `#4/#12/#45/#50`（coarse，单位 32768 样本）。以前 fine+coarse 合存在一个 i32 里用 `+=`，
+    /// 导致 ①同一 zone 内重复出现同号生成器会被**累加**（§7.9 要求“后者覆盖前者”）；
+    /// ②局部 zone 写 fine 时不得不把整组清零 → 连带清掉全局 zone 的 coarse（§9.4 只要求覆盖**同号**）。
+    /// 分开存 + `=` 赋值，两个问题一起消失，也就不再需要解析期那段 `ops: u64` 位图预扫描。
+    start_addrs_off: i16 = 0,
+    start_addrs_coarse: i16 = 0,
+    end_addrs_off: i16 = 0,
+    end_addrs_coarse: i16 = 0,
+    startloop_addrs_off: i16 = 0,
+    startloop_addrs_coarse: i16 = 0,
+    endloop_addrs_off: i16 = 0,
+    endloop_addrs_coarse: i16 = 0,
     root_key: ?u8 = null,
     coarse: i16 = 0,
     fine: i16 = 0,
@@ -526,6 +542,22 @@ const ZoneGens = struct {
 fn tcToSec(tc: i16) f32 {
     const s = std.math.pow(f32, 2.0, @as(f32, @floatFromInt(tc)) / 1200.0);
     return @max(0.0, s);
+}
+
+/// timecent → **延迟**秒。除 §8.1.2 的四个 `delay*` 外不要用它。
+///
+/// 规范 §8.1.2（#21/#23/#25/#33）只说“最小值 −32768 表示实际上的零延迟”，
+/// 而 **−12000 本身就是“不到 1 ms”**（规范的原文描述）——低于任何播放器有意义的时间粒度。
+/// 所以 **tc ≤ −12000（含默认值）一律当成 0 延迟**（§8.1.2 的默认值 −12000 因此变成“无延迟”）。
+///
+/// ⚠ 真实事故（Timbres of Heaven 0:52 Choir Aahs）：两个 preset zone 叠同一个采样，
+/// 延迟分别是 0.1 ms（preset 级递了 −3986 tc）与 0.98 ms（默认 −12000）→ 两层相差 0.88 ms，
+/// 叠出一个**梳状滤波器**：512 Hz 部分被陷掉、1 kHz 被抬高（听感“变薄”），
+/// 而且两层错位循环 → 每圈（0.711 s）接缝对不齐 → 周期性“爆音”。
+/// 把亚毫秒延迟归零后两层重新对齐，实测频谱与参考播放器一致（见 `docs/sf2.md`）。
+fn tcToDelaySec(tc: i16) f32 {
+    if (tc <= -12000) return 0.0;
+    return tcToSec(tc);
 }
 /// centibel → 线性增益
 /// `sustainModEnv`（§8.1.2 #29）：单位 **0.1%**、表示从峰值**下降的百分比** → 电平 = 1 − val/1000。
@@ -625,6 +657,10 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
     const ibag = findChunk(pdta, "ibag") orelse return ParseError.MissingTable;
     const igen = findChunk(pdta, "igen") orelse return ParseError.MissingTable;
     const shdr = findChunk(pdta, "shdr") orelse return ParseError.MissingTable;
+    // ── 调制器（§7.4/§7.8）：`imod`/`pmod` 每条 10 字节，列表以 `src == 0` 的记录终止；
+    //    一条终止记录对应一个 zone（顺序与 bag 一致）──
+    const mods_imod = try parseMods(sa, findChunk(pdta, "imod") orelse &.{});
+    const mods_pmod = try parseMods(sa, findChunk(pdta, "pmod") orelse &.{});
 
     // ── 采样数据：smpl（小端 i16）+ 可选 sm24（低 8 位，规范 §6.2/§7.9）──
     // 24-bit 音源 = `smpl` 存高 16 位 + `sm24` 存低 8 位（**同一顺序、一个点一个字节**），
@@ -707,9 +743,14 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
     // ── 乐器（inst + ibag + igen）→ 每个 instrument 的"原始 zone 列表" ──
     const nbags: usize = ibag.len / 4;
     // 首尾两级表的**终止记录**（bagNdx 指向表尾的最后一个 bag —— 它的 gen 区间为空）不计入真实记录数
-    var n_inst_records: usize = inst.len / 22;
-    if (n_inst_records > 0 and @as(usize, rd16(inst[(n_inst_records - 1) * 22 + 20 ..][0..2])) + 1 >= nbags) n_inst_records -= 1;
-    if (n_inst_records == 0 or ibag.len < 4) return ParseError.MissingTable;
+    // §7.6：`inst` 的**最后一条无条件**是终止记录（EOI），只用来给末条真实记录提供
+    // `bag_hi` → 真实记录数 = 原始条数 − 1。
+    // ⚠ 以前是"终止记录的 bagNdx + 1 >= nbags 才减 1"的猜测式判断：字体把终止 bagNdx
+    // 写歪（不等于 nbags）时就猜不中 → 终止记录被当成真实记录 → 循环里读 `inst[(ii+1)*22+20]`
+    // 先越界 panic，再也不可能走到后面那个 `ii + 1 >= raw_inst` 检查。
+    const raw_inst: usize = inst.len / 22;
+    if (raw_inst < 2 or ibag.len < 4) return ParseError.MissingTable;
+    const n_inst_records: usize = raw_inst - 1;
 
     const bagGenIdx = struct {
         fn get(bag: []const u8, i: usize) u16 {
@@ -731,9 +772,12 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
     const IRange = struct { lo: usize, len: usize };
     const inst_range = sa.alloc(IRange, n_inst_records) catch return ParseError.OutOfMemory;
     @memset(globals, ZoneGens{});
+    const globals_mods = sa.alloc([]const Modulator, n_inst_records) catch return ParseError.OutOfMemory;
+    @memset(globals_mods, &.{});
     for (0..n_inst_records) |ii| {
         const bag_lo = rd16(inst[ii * 22 + 20 ..][0..2]);
-        const bag_hi = if (ii + 1 < n_inst_records) rd16(inst[(ii + 1) * 22 + 20 ..][0..2]) else @as(u16, @intCast(nbags));
+        // `ii + 1` 可能是终止记录（它总存在：`raw_inst >= 2` 且 `n_inst_records == raw_inst - 1`）
+        const bag_hi = rd16(inst[(ii + 1) * 22 + 20 ..][0..2]);
         if (bag_lo > bag_hi or bag_hi > nbags) return ParseError.BadIndex;
         // 第一轮：收集全局 zone（无 sampleID）——**它是“如同写在每个 zone 里”，即覆盖默认值**，
         // 不是相对量相加！（踩过：相加会把 `vDecay = −126tc` 加在默认 −12000 上 → 音符 1ms 就衰完）
@@ -755,7 +799,10 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
             }
             // 只有**第一个** zone（`bi == bag_lo`）才允许是无 sampleID 的全局 zone（§7.3/§7.7）；
             // 其余无索引 zone 必须忽略，不能覆盖已收集的全局值
-            if (g.sample_id == null and bi == bag_lo) globals[ii] = g;
+            if (g.sample_id == null and bi == bag_lo) {
+                globals[ii] = g;
+                globals_mods[ii] = modRange(mods_imod, ibag, bi, nbags);
+            }
         }
         // 第二轮：普通 zone（有 sampleID）→ **以全局 zone 为基底**，自身生成器覆盖其上
         const z_lo = n_inst_zones; // 本 instrument 的 zone 区间起点
@@ -765,30 +812,6 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
             const g_hi = if (bi + 1 < nbags) bagGenIdx.get(ibag, bi + 1) else @as(u16, @intCast(igen.len / 4));
             if (g_lo > g_hi or @as(usize, g_hi) > igen.len / 4) return ParseError.BadIndex;
             var g = globals[ii]; // 全局 zone 的生成器（已带默认值的覆盖）
-            // §7.9/§9.4：局部 zone 里重复出现的**地址偏移**生成器必须**覆盖**全局值，而不是累加
-            // （以前全用 `+=` → 全局写了偏移、局部又写 → 变成两倍）。
-            // 先把局部 zone 的 op 扫一遍，命中的偏移组先清零；fine/coarse 仍按两路相加。
-            // 已知残留：若全局只写 coarse、局部只写 fine，全局的 coarse 会被一并清掉（极罕见）。
-            { // §7.9/§9.4：局部 zone 的地址偏移**覆盖**全局值（fine/coarse 仍相加）
-                var ops: u64 = 0;
-                var si: usize = g_lo;
-                while (si < g_hi) : (si += 1) {
-                    const sop = rd16(igen[si * 4 ..][0..2]);
-                    if (sop == 60) continue;
-                    if (sop < 64) ops |= @as(u64, 1) << @intCast(sop);
-                }
-                const hasOp = struct {
-                    fn f(m: u64, o: u16) bool {
-                        return o < 64 and (m & (@as(u64, 1) << @intCast(o))) != 0;
-                    }
-                }.f;
-                // 0/1/2/3 = start/end/startloop/endloopAddrsOffset
-                // 4/12/45/50 = 对应的 Coarse 版
-                if (hasOp(ops, 0) or hasOp(ops, 4)) g.start_off = 0;
-                if (hasOp(ops, 1) or hasOp(ops, 12)) g.end_off = 0;
-                if (hasOp(ops, 2) or hasOp(ops, 45)) g.loop_start_off = 0;
-                if (hasOp(ops, 3) or hasOp(ops, 50)) g.loop_end_off = 0;
-            }
             var gi: usize = g_lo;
             while (gi < g_hi) : (gi += 1) {
                 const rec = igen[gi * 4 ..][0..4];
@@ -803,7 +826,12 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
                 if (op == @backingInt(GeneratorKind.sample_id)) break;
             }
             if (g.sample_id == null) continue; // 全局 zone（已经在第一轮收到）
-            inst_zones[n_inst_zones] = .{ .inst = @intCast(ii), .gens = g };
+            inst_zones[n_inst_zones] = .{
+                .inst = @intCast(ii),
+                .gens = g,
+                .gmods = globals_mods[ii],
+                .mods = modRange(mods_imod, ibag, bi, nbags),
+            };
             n_inst_zones += 1;
         }
         inst_range[ii] = .{ .lo = z_lo, .len = n_inst_zones - z_lo };
@@ -811,9 +839,10 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
 
     // ── program（phdr + pbag + pgen）→ 展开成 Zone ──
     const npbags: usize = pbag.len / 4;
-    var nprog: usize = phdr.len / 38;
-    if (nprog > 0 and @as(usize, rd16(phdr[(nprog - 1) * 38 + 24 ..][0..2])) + 1 >= npbags) nprog -= 1;
-    if (nprog == 0) return ParseError.MissingTable;
+    // §7.2：`phdr` 同理——最后一条无条件是 EOP。
+    const raw_phdr: usize = phdr.len / 38;
+    if (raw_phdr < 2) return ParseError.MissingTable;
+    const nprog: usize = raw_phdr - 1;
     const programs = a.alloc(Program, nprog) catch return ParseError.OutOfMemory;
     var bad_zones: usize = 0; // 被跳过的 zone 数（坏样本头 / 坏区间）
     var p_skipped: u16 = 0; // 当前 preset 的跳过数（每轮重置）
@@ -826,14 +855,16 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
         const preset = rd16(r[20..22]);
         const bank = rd16(r[22..24]);
         const bag_lo = rd16(r[24..26]);
-        const bag_hi = if (pi + 1 < nprog) rd16(phdr[(pi + 1) * 38 ..][24..26]) else @as(u16, @intCast(npbags));
+        const bag_hi = rd16(phdr[(pi + 1) * 38 ..][24..26]); // pi+1 可能是 EOP（它总存在）
         var zones = std.ArrayListUnmanaged(Zone).empty;
+        var mod_pool: std.ArrayListUnmanaged(Modulator) = .empty;
         p_skipped = 0; // 每个 preset 重新计数（UI 按行标“缺 N 层”）
         if (bag_lo <= bag_hi and bag_hi <= npbags) {
             // 第一轮：**全局 preset zone**（无 instrument 生成器）。规范 §9.4：
             // 局部 zone 里出现的同一生成器必须**覆盖**全局 zone 的值（不是相加）→
             // 这里原样存下全局记录，第二轮按“局部出现过的 op”过滤后再施加。
             var global_recs = std.ArrayListUnmanaged([4]u8).empty;
+            var pmod_global: []const Modulator = &.{};
             var global_pz = ZoneGens{}; // 全局 zone 的 keyRange/velRange（以前被丢掉）
             var bi: usize = bag_lo;
             while (bi < bag_hi) : (bi += 1) {
@@ -851,11 +882,13 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
                         has_inst = true;
                         break; // §7.5：`instrument` 是最后一条，后续生成器一律忽略
                     }
-                    recs.append(a, .{ rec[0], rec[1], rec[2], rec[3] }) catch return ParseError.OutOfMemory;
+                    recs.append(sa, .{ rec[0], rec[1], rec[2], rec[3] }) catch return ParseError.OutOfMemory;
                 }
-                if (!has_inst) {
+                // §7.3：**只有首个 zone 才允许是全局 zone**；非首个且无 instrument 的必须忽略
+                if (!has_inst and bi == bag_lo) {
+                    pmod_global = modRange(mods_pmod, pbag, bi, npbags);
                     for (recs.items) |rec| {
-                        global_recs.append(a, rec) catch return ParseError.OutOfMemory;
+                        global_recs.append(sa, rec) catch return ParseError.OutOfMemory;
                         const gop = rd16(rec[0..2]);
                         if (gop < 64) applyGen(&global_pz, @fromBackingInt(@intCast(gop)), .{ .lo = rec[2], .hi = rec[3] });
                     }
@@ -871,6 +904,7 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
                 var pz = ZoneGens{};
                 var rel = PresetRel{};
                 var local_ops: u64 = 0; // 局部 zone 出现过的 op 位图（用于覆盖全局）
+                const pmod_local: []const Modulator = modRange(mods_pmod, pbag, bi, npbags);
                 var inst_id: ?u16 = null;
                 var gi: usize = g_lo;
                 while (gi < g_hi) : (gi += 1) {
@@ -914,16 +948,37 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
                         continue;
                     }
                     var z = zopt.?;
-                    z.key_lo = @max(z.key_lo, @max(pz.key_lo, global_pz.key_lo));
-                    z.key_hi = @min(z.key_hi, @min(pz.key_hi, global_pz.key_hi));
-                    z.vel_lo = @max(z.vel_lo, @max(pz.vel_lo, global_pz.vel_lo));
-                    z.vel_hi = @min(z.vel_hi, @min(pz.vel_hi, global_pz.vel_hi));
+                    // 调制器（§9.5.1）：
+                    // ① preset 层先**局部覆盖全局**（同键替换），得到“生效的 preset 列表”
+                    // ② 再把它与 instrument 列表同键 **amount 相加**
+                    var plist: std.ArrayListUnmanaged(Modulator) = .empty;
+                    sf2_mod.mergeInto(&plist, sa, pmod_global, true) catch return ParseError.OutOfMemory;
+                    sf2_mod.mergeInto(&plist, sa, pmod_local, true) catch return ParseError.OutOfMemory;
+                    var mlist: std.ArrayListUnmanaged(Modulator) = .empty;
+                    sf2_mod.mergeInto(&mlist, sa, &sf2_mod.default_modulators, true) catch return ParseError.OutOfMemory;
+                    sf2_mod.mergeInto(&mlist, sa, iz.gmods, true) catch return ParseError.OutOfMemory;
+                    sf2_mod.mergeInto(&mlist, sa, iz.mods, true) catch return ParseError.OutOfMemory;
+                    sf2_mod.mergeInto(&mlist, sa, plist.items, false) catch return ParseError.OutOfMemory;
+                    z.mod_lo = @intCast(mod_pool.items.len);
+                    z.mod_len = @intCast(@min(mlist.items.len, std.math.maxInt(u16)));
+                    mod_pool.appendSlice(a, mlist.items) catch return ParseError.OutOfMemory;
+                    // §9.4：**局部 preset zone 的范围覆盖全局**（不是三方取交集！）
+                    // 以前写法 `max(z, max(pz, global_pz))` 会在“全局 64..127、局部 0..63”时
+                    // 算出空区间（64..63）→ **整个力度层被静默丢弃**（实测 bug）。
+                    const k_lo_src = if ((local_ops & (@as(u64, 1) << @intCast(@backingInt(GeneratorKind.key_range)))) != 0) pz.key_lo else global_pz.key_lo;
+                    const k_hi_src = if ((local_ops & (@as(u64, 1) << @intCast(@backingInt(GeneratorKind.key_range)))) != 0) pz.key_hi else global_pz.key_hi;
+                    const v_lo_src = if ((local_ops & (@as(u64, 1) << @intCast(@backingInt(GeneratorKind.vel_range)))) != 0) pz.vel_lo else global_pz.vel_lo;
+                    const v_hi_src = if ((local_ops & (@as(u64, 1) << @intCast(@backingInt(GeneratorKind.vel_range)))) != 0) pz.vel_hi else global_pz.vel_hi;
+                    z.key_lo = @max(z.key_lo, k_lo_src);
+                    z.key_hi = @min(z.key_hi, k_hi_src);
+                    z.vel_lo = @max(z.vel_lo, v_lo_src);
+                    z.vel_hi = @min(z.vel_hi, v_hi_src);
                     if (z.key_lo > z.key_hi or z.vel_lo > z.vel_hi) continue;
                     zones.append(a, z) catch return ParseError.OutOfMemory;
                 }
             }
         }
-        programs[pi] = .{ .name = name, .bank = bank, .preset = preset, .zones = zones.items, .skipped = @intCast(@min(p_skipped, 65535)) };
+        programs[pi] = .{ .name = name, .bank = bank, .preset = preset, .zones = zones.items, .mods = mod_pool.items, .skipped = @intCast(@min(p_skipped, 65535)) };
     }
 
     return .{
@@ -939,18 +994,58 @@ fn parseInner(allocator: std.mem.Allocator, data: []const u8, owned: ?[]u8) Pars
     };
 }
 
-const InstZone = struct { inst: u16, gens: ZoneGens };
+const InstZone = struct {
+    inst: u16,
+    gens: ZoneGens,
+    /// 本 instrument 的**全局 zone** 的调制器（§9.5.1：局部同键替换它）
+    gmods: []const Modulator = &.{},
+    /// 本 zone 自己的调制器
+    mods: []const Modulator = &.{},
+};
+
+/// `imod`/`pmod` → **平铺**的调制器数组（每条 10 字节）。
+/// **不是**按 zone 分组：每个 zone 拥有哪些调制器由 `ibag`/`pbag` 记录的
+/// **`wModNdx`（偏移 2..4）** 按 `[m_lo, m_hi)` 切片给出（§7.3/§7.4/§7.7/§7.8）。
+fn parseMods(a: std.mem.Allocator, raw: []const u8) ParseError![]const Modulator {
+    var list: std.ArrayListUnmanaged(Modulator) = .empty;
+    var off: usize = 0;
+    while (off + 10 <= raw.len) : (off += 10) {
+        const rec = raw[off..][0..10];
+        const m = Modulator{
+            .src = rd16(rec[0..2]),
+            .dest = rd16(rec[2..4]),
+            .amount = @bitCast(rd16(rec[4..6])),
+            .amt_src = rd16(rec[6..8]),
+            .transform = rd16(rec[8..10]),
+        };
+        list.append(a, m) catch return ParseError.OutOfMemory; // **不过滤**：保持与原始记录 1:1 对齐
+    }
+    return list.items;
+}
+
+/// 取某个 bag（zone）的调制器切片：`[wModNdx(bi), wModNdx(bi+1))`。
+/// 区间为空是**常态**（大多数 zone 没有自定义调制器）；越界一律当空切片（防御）。
+fn modRange(mods: []const Modulator, bag: []const u8, bi: usize, n_bags: usize) []const Modulator {
+    if ((bi + 1) * 4 > bag.len) return &.{};
+    const lo: usize = rd16(bag[bi * 4 + 2 ..][0..2]);
+    const hi: usize = if (bi + 1 < n_bags and (bi + 2) * 4 <= bag.len)
+        rd16(bag[(bi + 1) * 4 + 2 ..][0..2])
+    else
+        mods.len;
+    if (lo > hi or hi > mods.len) return &.{};
+    return mods[lo..hi];
+}
 
 fn applyGen(g: *ZoneGens, kind: GeneratorKind, val: GenVal) void {
     switch (kind) {
-        // ── 采样/循环偏移（§8.1.2 #0..#4 / #12 / 扩展 #45/#50）：**全部有符号**，
-        // 同一目标可以叠两条（fine + coarse）
-        .start_addrs_offset => g.start_off += genI16(val),
-        .end_addrs_offset => g.end_off += genI16(val),
-        .startloop_addrs_offset => g.loop_start_off += genI16(val),
-        .endloop_addrs_offset => g.loop_end_off += genI16(val),
-        .start_addrs_coarse => g.start_off += @as(i32, genI16(val)) * 32768,
-        .end_addrs_coarse => g.end_off += @as(i32, genI16(val)) * 32768,
+        // ── 采样/循环偏移（§8.1.2 #0..#4 / #12 / 扩展 #45/#50）：8 个**独立**生成器，
+        // 每个都是 **`=` 赋值**（§7.9：同一 zone 里重复出现同号生成器时后者覆盖前者）
+        .start_addrs_offset => g.start_addrs_off = genI16(val),
+        .end_addrs_offset => g.end_addrs_off = genI16(val),
+        .startloop_addrs_offset => g.startloop_addrs_off = genI16(val),
+        .endloop_addrs_offset => g.endloop_addrs_off = genI16(val),
+        .start_addrs_coarse => g.start_addrs_coarse = genI16(val),
+        .end_addrs_coarse => g.end_addrs_coarse = genI16(val),
         // §8.1.2 #15/#16 效果发送（0.1% 单位，钳 0..1000）
         .chorus_send => g.chorus_send = std.math.clamp(genI16(val), 0, 1000),
         .reverb_send => g.reverb_send = std.math.clamp(genI16(val), 0, 1000),
@@ -999,29 +1094,32 @@ fn applyGen(g: *ZoneGens, kind: GeneratorKind, val: GenVal) void {
             g.vel_lo = val.lo;
             g.vel_hi = val.hi;
         },
-        // §8.1.2 #48：规范写 0..1440 cB，但真实字体用**负值当提升**（本仓库实测鼓组 -120/-140）
+        // §8.1.2 #48：规范写 0..1440 cB。真实字体会写负值（实测鼓组 -120/-140），语义是“抵消其它层的正衰减”；
+        // 合并后钳到 [0,1440] → 负值只是回到 0 dB（**不提升**：不做负衰减的增益补偿）。
         .initial_attenuation => g.atten_cb = genI16(val),
         .coarse_tune => g.coarse = genI16(val),
         .fine_tune => g.fine = genI16(val),
         .sample_id => g.sample_id = genU16(val),
         .sample_modes => g.modes = val.lo,
         .scale_tuning => g.scale = genI16(val),
-        // §8.1.2 #46/#47：强制键号 / 力度（−1 = 不覆盖；只接受 0..127）
+        // §8.1.2 #46/#47：强制键号 / 力度（−1 = 不覆盖）
+        // #46 键号合法范围 0..127（键 0 是真实存在的键）；
+        // #47 力度合法范围是 **1..127**（0 在 MIDI 里是 Note-Off，不该被当成一个可用的力度）。
         .keynum => {
             const kv = genI16(val);
             g.keynum = if (kv >= 0 and kv <= 127) @intCast(kv) else null;
         },
         .velocity => {
             const vv = genI16(val);
-            g.velocity = if (vv >= 0 and vv <= 127) @intCast(vv) else null;
+            g.velocity = if (vv >= 1 and vv <= 127) @intCast(vv) else null;
         },
         // §8.1.2 #58：−1（0xFFFF）或越界 → 回退用采样头的 `byOriginalPitch`
         .overriding_root_key => {
             const rk = genI16(val);
             g.root_key = if (rk >= 0 and rk <= 127) @intCast(rk) else null;
         },
-        .start_loop_coarse => g.loop_start_off += @as(i32, genI16(val)) * 32768,
-        .end_loop_coarse => g.loop_end_off += @as(i32, genI16(val)) * 32768,
+        .start_loop_coarse => g.startloop_addrs_coarse = genI16(val),
+        .end_loop_coarse => g.endloop_addrs_coarse = genI16(val),
         // 主动忽略（v1 不做），保留分支便于以后扩展
         else => {},
     }
@@ -1139,7 +1237,9 @@ fn applyPresetRelToGens(g: *ZoneGens, r: PresetRel) void {
         }
     }.f;
     g.coarse = addClamp(g.coarse, r.coarse, -120, 120);
-    g.fine = addClamp(g.fine, r.fine, -99, 99);
+    g.fine = g.fine +| r.fine; // §8.1.2 #52 的 ±99 是**单个生成器**的表示区间，不是总和上限：
+    // preset 叠 instrument（如各 +60 的失谐叠层）必须得到 +120，钳 ±99 会直接走音 21 音分。
+    // 采样头 `chPitchCorrection` 也在 `zoneFromGens` 里不钳地叠上去。
     g.scale = addClamp(g.scale, r.scale, 0, 1200);
     g.atten_cb = @intCast(std.math.clamp(@as(i64, g.atten_cb) + r.atten_cb, 0, 1440));
     g.pan = addClamp(g.pan, r.pan, -500, 500);
@@ -1177,6 +1277,12 @@ fn applyPresetRelToGens(g: *ZoneGens, r: PresetRel) void {
 }
 
 /// 把 instrument 级 zone + 采样头折算成可播放的 `Zone`（偏移应用到绝对帧下标）
+/// 把 fine/coarse 两个生成器合成 1 样本为单位的偏移（§8.1.2 #0..#4/#12/#45/#50）。
+/// 生成器值先各自合法，sum 才按样本使用 → 用 i32 装，不会溢出。
+fn offOf(fine: i16, coarse: i16) i64 {
+    return @as(i64, fine) + @as(i64, coarse) * 32768;
+}
+
 fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
     const sid = g.sample_id orelse return null;
     if (sid >= headers.len) {
@@ -1193,13 +1299,13 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
     // **全程有符号**（i64）：生成器的采样/循环偏移可以是负的
     const h_start: i64 = h.start;
     const h_end: i64 = h.end; // 开区间右界（规范：`dwEnd` = 数据后面那个零值的下标）
-    var s_start = h_start + g.start_off;
-    var s_end_excl = h_end + g.end_off;
+    var s_start = h_start + offOf(g.start_addrs_off, g.start_addrs_coarse);
+    var s_end_excl = h_end + offOf(g.end_addrs_off, g.end_addrs_coarse);
     s_start = std.math.clamp(s_start, h_start, h_end - 1);
     s_end_excl = std.math.clamp(s_end_excl, s_start + 1, h_end);
     // 循环点：算出越界（真实字体里见过把循环推到样本外的垃圾偏移）→ 退回样本头自带的循环
-    var l_start = @as(i64, h.loop_start) + g.loop_start_off;
-    var l_end_excl = @as(i64, h.loop_end) + g.loop_end_off;
+    var l_start = @as(i64, h.loop_start) + offOf(g.startloop_addrs_off, g.startloop_addrs_coarse);
+    var l_end_excl = @as(i64, h.loop_end) + offOf(g.endloop_addrs_off, g.endloop_addrs_coarse);
     if (l_start < s_start or l_end_excl > s_end_excl or l_end_excl <= l_start) {
         l_start = @as(i64, h.loop_start);
         l_end_excl = @as(i64, h.loop_end);
@@ -1242,11 +1348,11 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
         .vib_lfo_to_pitch = g.vib_lfo_to_pitch,
         .mod_env_to_pitch = g.modenv_to_pitch,
         .mod_lfo_to_vol_cb = g.modlfo_to_volume,
-        .mod_lfo_delay = tcToSec(g.mod_lfo_delay_tc),
+        .mod_lfo_delay = tcToDelaySec(g.mod_lfo_delay_tc),
         .mod_lfo_freq_hz = absCentsToHz(g.mod_lfo_freq_cents),
-        .vib_lfo_delay = tcToSec(g.vib_lfo_delay_tc),
+        .vib_lfo_delay = tcToDelaySec(g.vib_lfo_delay_tc),
         .vib_lfo_freq_hz = absCentsToHz(g.vib_lfo_freq_cents),
-        .mod_env_delay = tcToSec(g.mod_env_delay_tc),
+        .mod_env_delay = tcToDelaySec(g.mod_env_delay_tc),
         .mod_env_attack = tcToSec(g.mod_env_attack_tc),
         .mod_env_hold = tcToSec(g.mod_env_hold_tc),
         .mod_env_decay = tcToSec(g.mod_env_decay_tc),
@@ -1265,7 +1371,7 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
             else => 0,
         },
         // 立体声在 SF2 里是**两条独立样本头**（非交错）→ 不需要 `stride` 字段
-        .env_delay = tcToSec(g.delay_tc),
+        .env_delay = tcToDelaySec(g.delay_tc),
         .env_attack = tcToSec(g.attack_tc),
         .env_hold = tcToSec(g.hold_tc),
         .env_decay = tcToSec(g.decay_tc),
@@ -1374,17 +1480,17 @@ fn buildTestSf2Opt2(allocator: std.mem.Allocator, with_sm24: bool, sample_type: 
     @memcpy(inst.items[0..5], "Inst1");
     try w.w16le(&inst, allocator, 0); // bagNdx
     try inst.appendNTimes(allocator, 0, 20);
-    try w.w16le(&inst, allocator, 3); // 终止 bagNdx = ibag 总数
+    try w.w16le(&inst, allocator, 2); // 终止 bagNdx = 终止 bag 的下标（3 条 ibag → 2）
 
     // ibag：3 条（zone0 gen 起点 0；zone1 gen 起点 6；终止 gen 起点 7）
     var ibag = std.ArrayListUnmanaged(u8).empty;
     defer ibag.deinit(allocator);
     try w.w16le(&ibag, allocator, 0);
     try w.w16le(&ibag, allocator, 0);
-    try w.w16le(&ibag, allocator, 0);
     try w.w16le(&ibag, allocator, 5);
     try w.w16le(&ibag, allocator, 0);
     try w.w16le(&ibag, allocator, 6);
+    try w.w16le(&ibag, allocator, 0);
 
     // igen：zone0 = coarseTune(51)=+2 + initialFilterFc(8)=9000 + initialFilterQ(9)=60
     //                + modEnvToFilterFc(11)=1200 + sampleID(53)=0（**§7.9：最后一条**）
@@ -1852,6 +1958,8 @@ pub fn parseMeta(allocator: std.mem.Allocator, src: Src, fallback_name: []const 
 
     var name_buf: [256]u8 = undefined;
     var name_len: usize = 0;
+    // §5.1：`ifil` 缺失或 < 2.04 → `sm24` 必须被忽略（与 `parseInner` 同口径）
+    var meta_ifil_ok = false;
     var pdta_block: ?[]u8 = null;
     defer if (pdta_block) |p| allocator.free(p);
     var pdta: []const u8 = &.{};
@@ -1885,24 +1993,41 @@ pub fn parseMeta(allocator: std.mem.Allocator, src: Src, fallback_name: []const 
                     const buf = allocator.alloc(u8, n) catch return ParseError.OutOfMemory;
                     defer allocator.free(buf);
                     const got = src.readAll(buf, body + 4);
+                    // §5.1/§6.2：跟 `parseInner` 同口径——`ifil` 缺失或 < 2.04 → 忽略 `sm24`
+                    if (findChunk(buf[0..got], "ifil")) |f| {
+                        if (f.len >= 4) {
+                            const major = rd16(f[0..2]);
+                            const minor = rd16(f[2..4]);
+                            meta_ifil_ok = major > 2 or (major == 2 and minor >= 4);
+                        }
+                    }
                     if (findChunk(buf[0..got], "INAM")) |inam| {
                         const nm = std.mem.trimEnd(u8, std.mem.sliceTo(inam, 0), " ");
                         name_len = @min(nm.len, name_buf.len);
                         @memcpy(name_buf[0..name_len], nm[0..name_len]);
                     }
                 } else if (std.mem.eql(u8, &lt, "sdta")) {
-                    // 只看子块头，判断有没有 sm24（**不读采样数据**）
+                    // 只看子块头：判断有没有 `sm24`（**不读采样数据**）——
+                    // 但**长度必须跟 `parseInner` 一样校**（§6.2：n 或 n+1 字节），否则
+                    // 元数据说“有 24-bit”而真解析时因长度不对把它忽略了 → 缓存里记着 sm24、
+                    // 加载后却是 16-bit，两边信号链/switches 不一致。
                     var so: u64 = body + 4;
                     const send = body + sz;
+                    var smpl_bytes: u64 = 0;
+                    var sm24_bytes: u64 = 0;
                     while (so + 8 <= send) {
                         var sh: [8]u8 = undefined;
                         if (src.readAll(&sh, so) != 8) break;
                         const csz: u64 = rd32(sh[4..8]);
-                        if (std.mem.eql(u8, sh[0..4], "sm24")) meta.has_sm24 = true;
+                        if (std.mem.eql(u8, sh[0..4], "smpl")) smpl_bytes = csz;
+                        if (std.mem.eql(u8, sh[0..4], "sm24")) sm24_bytes = csz;
                         const n2 = so + 8 + csz + (csz & 1);
                         if (n2 <= so) break;
                         so = n2;
                     }
+                    const frames = smpl_bytes / 2;
+                    const len_ok = sm24_bytes == frames or (frames % 2 == 1 and sm24_bytes == frames + 1);
+                    meta.has_sm24 = sm24_bytes > 0 and len_ok and meta_ifil_ok;
                 } else if (std.mem.eql(u8, &lt, "pdta")) {
                     // pdta 通常几十 KB～几 MB：整段读（上限 32 MiB 防御）
                     const n: usize = @intCast(@min(sz - 4, 32 * 1024 * 1024));
@@ -1920,11 +2045,10 @@ pub fn parseMeta(allocator: std.mem.Allocator, src: Src, fallback_name: []const 
 
     const p = if (pdta.len > 0) pdta else return ParseError.MissingTable;
     const phdr = findChunk(p, "phdr") orelse return ParseError.MissingTable;
-    const npbags: usize = if (findChunk(p, "pbag")) |b| b.len / 4 else 0;
-    var nprog: usize = phdr.len / 38;
-    if (nprog > 0 and npbags > 0 and
-        @as(usize, rd16(phdr[(nprog - 1) * 38 + 24 ..][0..2])) + 1 >= npbags) nprog -= 1;
-    if (nprog == 0) return ParseError.MissingTable;
+    // §7.2：最后一条无条件是 EOP（与上面 `parse` 同口径；不再靠 pbag 数量推断）
+    const raw_phdr: usize = phdr.len / 38;
+    if (raw_phdr < 2) return ParseError.MissingTable;
+    const nprog: usize = raw_phdr - 1;
 
     meta.programs = allocator.alloc(Program, nprog) catch return ParseError.OutOfMemory;
     var made: usize = 0;
@@ -2015,16 +2139,20 @@ test "sf2: 采样/循环偏移生成器必须接受**负值**（fine 与 coarse 
     applyGen(&g, .startloop_addrs_offset, .{ .lo = 24691 & 0xFF, .hi = @intCast(24691 >> 8) });
     // endloopAddrsOffset = -32
     applyGen(&g, .endloop_addrs_offset, .{ .lo = 0xE0, .hi = 0xFF });
-    try std.testing.expectEqual(@as(i32, 24691), g.loop_start_off);
-    try std.testing.expectEqual(@as(i32, -32), g.loop_end_off);
+    try std.testing.expectEqual(@as(i16, 24691), g.startloop_addrs_off);
+    try std.testing.expectEqual(@as(i16, -32), g.endloop_addrs_off);
     // coarse 同样有符号（45/50，单位 32768 样本）
     applyGen(&g, .start_loop_coarse, .{ .lo = 0xFF, .hi = 0xFF }); // -1
-    try std.testing.expectEqual(@as(i32, 24691 - 32768), g.loop_start_off);
+    try std.testing.expectEqual(@as(i16, -1), g.startloop_addrs_coarse);
+    try std.testing.expectEqual(@as(i64, 24691 - 32768), offOf(g.startloop_addrs_off, g.startloop_addrs_coarse));
     applyGen(&g, .end_addrs_coarse, .{ .lo = 0xFF, .hi = 0xFF }); // -1（12）
-    try std.testing.expectEqual(@as(i32, -32768), g.end_off);
+    try std.testing.expectEqual(@as(i64, -32768), offOf(g.end_addrs_off, g.end_addrs_coarse));
     // fine + coarse 叠加（真实字体常见写法）
     applyGen(&g, .end_addrs_offset, .{ .lo = 100, .hi = 0 });
-    try std.testing.expectEqual(@as(i32, -32768 + 100), g.end_off);
+    try std.testing.expectEqual(@as(i64, -32768 + 100), offOf(g.end_addrs_off, g.end_addrs_coarse));
+    // §7.9：同一 zone 内重复出现同号生成器 → **后者覆盖前者**（不是累加）
+    applyGen(&g, .end_addrs_coarse, .{ .lo = 2, .hi = 0 });
+    try std.testing.expectEqual(@as(i64, 2 * 32768 + 100), offOf(g.end_addrs_off, g.end_addrs_coarse));
 }
 
 test "sf2: 效果 send 解析——instrument 级 + preset 级**相加**（§8.5），钳 0..1000" {
@@ -2055,7 +2183,7 @@ test "sf2: 效果 send 解析——instrument 级 + preset 级**相加**（§8.5
     try std.testing.expectEqual(@as(i16, 1000), g3.reverb_send); // 相加后钳到 1000
 }
 
-test "sf2: 负的 initialAttenuation = **提升**（不许当成 -144 dB 静音；真实鼓组会写 -120/-140）" {
+test "sf2: 负的 initialAttenuation → 钳到 0（不提升、也不当成 -144 dB 静音）" {
     var g = ZoneGens{};
     applyGen(&g, .initial_attenuation, .{ .lo = 0x88, .hi = 0xFF }); // -120
     try std.testing.expectEqual(@as(i32, -120), g.atten_cb); // 生成器本身有符号保留
