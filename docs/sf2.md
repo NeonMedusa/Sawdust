@@ -246,6 +246,12 @@
 `keynumToVolEnvHold/Decay` | §8.1.2 #39/#40 | `base + (60 − key) × keynumTo…`（**符号：升高音→时间变短**）✓ 本来就是对的 |
 力度分母 | §9.5.3 vs GM2 | 用 **127**（vel 127 = 0.00 dB） |
 `sm24` | §6/§6.2 | 低 8 位按 **u8** 零扩展拼接：`(i16 << 8) \| u8` / 2^23；奇数样本容忍 +1 字节填充 |
+采样/循环偏移的 8 个生成器 | §8.1.2 #0–#4/#12/#45/#50 + §7.9/§9.4 + §8.5 | **8 个独立 i16 字段、`=` 赋值**（同 zone 重复 = 后者覆盖；局部只覆盖**同号**全局）；preset 级出现 → **忽略** |
+`fineTune` 合并后 | §8.1.2 #52 + §9.4 | **不钳 ±99**：±99 是**单个生成器**的表示区间，不是两层相加后的上限（preset+inst 各 +60 → +120 必须保留）；用饱和加防溢出 |
+生成器范围的钳制时机 | §8.1.2 的范围表 vs §10.5 的调制器净空 | **保留解析期钳制**（`filter_fc` [1500,13500]、`atten_cb` [0,1440]、`pan` ±500 …）：范围约束作用于“最终生成器值”；调制器带来的净空在 `audio.zig` 的**最终求和节点**才钳 |
+`delayVolEnv` 期间 | §8.1.2 #33 | **只计时，不推进采样指针、不读样本**（以前每颗音被吃掉开头约 1 ms）；调制包络/LFO 照常推进（四条时间线均从 key-on 起算） |
+`phdr`/`inst` 终止记录 | §7.2/§7.6 | 最后一条**无条件**是 EOP/EOI → 真实条数 = `raw − 1`（不再靠 `bagNdx + 1 >= nbag` 猜） |
+四个 `delay*` 的亚毫秒值 | §8.1.2 #21/#23/#25/#33 + `tcToDelaySec` | `tc ≤ −12000`（含默认值，即 < 1 ms）**一律当成 0 延迟**。实测事故：Choir Aahs 两层叠同一个采样，延迟 0.1 ms vs 0.98 ms → 0.88 ms 错位 → **梳状滤波**（512 Hz 被陷掉、1 kHz 抬高 = 听感“变薄”）+ 每圈 0.711 s 的接缝“爆音”；归零后频谱与参考播放器一致 |
 ### 7.1c 立体声 / 循环 / 抢音 / 24-bit 的核对结论
 
 | 项 | 规范依据 | 我们的实现 |
@@ -335,12 +341,52 @@ sig = Wyhash( program数量 + 每个 program 的 (bank, preset, name) )
 | 平台 | 系统级 | 用户级 |
 |---|---|---|
 | **Windows** | `%CommonProgramFiles%\SoundFonts` | `%USERPROFILE%\Documents\SoundFonts` |
-| **Linux** | `/usr/share/soundfonts`（Arch 的 `soundfont-fluid`）、`/usr/share/sounds/sf2`（Debian 的 `fluid-soundfont-*`）、`/usr/local/share/soundfonts` | `$XDG_DATA_HOME/soundfonts`（默认 `~/.local/share/soundfonts`） |
+| **Linux** | `/usr/share/soundfonts`、`/usr/share/sounds/sf2`、`/usr/local/share/soundfonts` | `$XDG_DATA_HOME/soundfonts`（默认 `~/.local/share/soundfonts`） |
 
 - Windows 用环境变量 `%CommonProgramFiles%` 拼，**不写死** `C:\Program Files\Common Files`（系统装在别的盘也能命中）；
 - 用户级用“文档/XDG 数据目录”，避开往 `Program Files` 拷文件被 UAC 拦；
 - 目录不存在时扫描直接跳过，不报错；
 - 字体放别的目录也行——在插件管理器里「添加文件夹」即可。
+
+### 调制器（`pmod` / `imod`）——已实现
+
+字体里写死的“**演奏信号 A → 参数 B**”自动联动规则（**不是用户旋钮**）。即使一个旋钮不碰，
+力度/键号带来的明暗、多层采样的音量衔接、力度→起音都靠它。
+
+**实现要点**（`src/sf2_mod.zig` + `sf2.zig` + `audio.zig`）：
+
+| 环节 | 做法 |
+|---|---|
+| 解析 | `imod`/`pmod` 每条 10 字节，**以 `src == 0` 的记录终止**，一条终止记录对应一个 zone（顺序与 bag 一致）；链接调制器（dest 高位）与未知曲线类型**丢弃** |
+| 曲线 | §8.2.4 四种曲线 × (方向 D, 极性 P)，系数是 **−40/96·log10**（不是 `1−x²`）；双极以 64 为零点、右半区除 63；Switch 以 64 分界 |
+| 合并（§9.5.1） | 默认 10 条 → instrument 全局/局部（同键**替换**）→ preset 全局/局部（同键**替换**）→ preset 与 instrument 同键则 **amount 相加**；结果存进 `Program.mods`，zone 只存 `mod_lo/mod_len` |
+| 求值 | note-on 一次性：`delta = amount × curve(src) × curve(amt_src)`，`transform == 2` 取绝对值 |
+| 支持的源 | **力度、键号**（不需 CC 通路）；其它源（CC/通道压力）→ **跳过整条**调制器 |
+| 支持的目标 | `#48 衰减`、`#8 截止`、`#9 Q`、`#11 modEnvToFilterFc`、`#17 pan`、`#34 attack`、`#36 decay`、`#38 release`（其余忽略） |
+| 钳制 | 总衰减（静态×`atten_scale` + 调制器）**最后**钳 `[0,1440]`；Q 钳 `[0,960]`；截止钳 `[1500,13500]` |
+
+**默认表已修正两处规范印刷错误**：§8.4.5 的 CC7 应为 `0x0587`、§8.4.6 的目标是 **Pan #17**（原文误印为 Initial Attenuation）。
+
+> 旧的硬编码“力度→衰减 `(v/127)²`”“力度→截止 −2400”**已删除**——它们现在就是默认表里的 #48 / #8，
+> 字体才能用 `imod` 同键覆盖（这正是本特性的意义）。两个试听开关也随之移到 `sf2_mod.zig`：
+> `velocity_squared`（false → #48 用 480 cB，等价线性振幅）、`vel_to_fc`（false → #8 关闭）。
+
+### 试听开关（源码常量，不进 UI、不进存档）
+
+三个“口味”开关，全在 `src/audio.zig`，改完重新编译即可。
+（用户实测结论：**凹曲线 + `attenuation` 1.0× 最好听**——所以这两项保持规范默认。）
+
+| 常量 | 默认 | 改成别的会怎样 | 位置 |
+|---|---|---|---|
+| `sf2_fx_enabled` | `false` | `true` → 启用内置混响/合唱（按字体 send 驱动） | `audio.zig` |
+| `velocity_squared` | `true` | `false` → 默认调制器 #48 用 480 cB（等价线性振幅） | `sf2_mod.zig` |
+| `vel_to_fc` | `true` | `false` → 默认调制器 #8 的 amount 置 0（关掉力度→截止） | `sf2_mod.zig` |
+| `sf2_atten_scale` | `1.0` | `0.4` → 静态 `initialAttenuation` 打 0.4 折（整体更响） | `audio.zig` |
+
+**将来可考虑做进 UI**（现在刻意不做）：
+- 力度曲线、`attenuation` 缩放属于“口味/偏离规范”，一旦可调就得进存档 + 撤销 + 工程之间可重现，
+  适合集中放在 **SF2 面板的高级/调试页**，并带“恢复规范默认”按钮；
+- 内置效果器若保留，应当作**普通内置效果**（可开关、参数可调），而不是“规范的一部分”。
 
 ### 7.3 剩余待办（未做，按优先级，避免遗忘）
 

@@ -31,7 +31,12 @@ const model = @import("model.zig");
 const eq = @import("eq.zig");
 const fx = @import("effects.zig");
 const vst_host = @import("vst_host.zig");
-const sf2 = @import("sf2.zig");
+/// SF2 类型（`Bank`/`Zone`/`Table`/`parse`、`buildTable`）的公开别名：
+/// 工具（`workspace/tools/sf2_probe.zig`，不进版本库）以模块依赖引入本文件时，
+/// 只能看到这里 `pub` 的东西——它需要拿 SF2 的数据结构，而 `audio` 已经是唯一一个
+/// 把所有依赖都链进来的模块（`zig_vst3` + miniaudio）。
+pub const sf2 = @import("sf2.zig");
+const sf2_mod = @import("sf2_mod.zig");
 const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
 // miniaudio 绑定：**按平台选择**。结构体布局随编译期启用的后端变化
@@ -1259,6 +1264,9 @@ pub const Engine = struct {
     sf2_cho_in: [4096]f32 = @splat(0),
     /// SF2 声部分配序号（全局单调递增；池满时比它抢最旧）
     sf2_seq: u64 = 0,
+    /// SF2 **音符**序号：同一 Note-On 触发的多个 zone（立体声对 / 叠层）共用，池满时按它**成组**抢
+    /// （否则可能只抢掉立体声对的左声道 → 声像突然偏一侧）
+    sf2_note_seq: u64 = 0,
     /// 每乐器**上一次发给插件的弯音值**（VSTi 静态音高去重：值变化才发；-1 = 未知）
     vsti_pitch_sent: [synth.max_instruments]f32 = @splat(-1),
 
@@ -3853,6 +3861,9 @@ pub const Sf2Voice = struct {
     lvl: f32 = 0,
     /// 各阶段速率/倒计时（样本）
     delay_left: f32 = 0,
+    /// 调制子块倒计时（帧；**跨 `mixSf2` 调用保持**）。放成局部变量时，宿主块长不是 32 的整数倍
+    /// （事件切分会产生很短的块）就会每块都重算一次调制 → 包络/LFO 跑快。
+    mod_sub_left: u16 = 0,
     attack_rate: f32 = 0,
     hold_left: f32 = 0,
     decay_rate: f32 = 0,
@@ -3882,6 +3893,8 @@ pub const Sf2Voice = struct {
     /// 是 −1 ⇒ 并列 ⇒ 每次抢到同一个槽 0 → 一个音的两个 zone（L/R）**撞进同一槽**，
     /// 后写的 R 盖掉 L → **滑键时只剩右声道**（用户实测）。
     seq: u64 = 0,
+    /// 同一 Note-On 的分组编号（池满抢声时**成组**抢，见 `Engine.sf2_note_seq`）
+    note_seq: u64 = 0,
     /// 该 zone 的释放时长（秒；起音时熔入）
     zone_release: f32 = 0.001,
 
@@ -3911,11 +3924,17 @@ pub const Sf2Voice = struct {
     vib_lfo_delay_left: f32 = 0,
     vib_lfo_to_pitch: f32 = 0, // 音分
     vib_lfo_val: f32 = 0,
-    /// 子块间插值用的频率/音量倍率（上一边界值 → `_new`）
-    pitch_ratio: f32 = 1.0,
-    pitch_ratio_new: f32 = 1.0,
+    /// 子块内插值的**当前值 / 每帧步进 / 子块边界目标**（音高倍率与音量倍率各一组）。
+    /// ⚠ **必须存在声部上**：宿主分块不是 32 帧整数倍时（事件切分会产生很短的块），
+    /// 一次 `mixSf2` 会在子块**中途**返回，下次进来 `mod_sub_left > 0` 就不会重算调制——
+    /// 这四个值若是局部变量会被重置成 1.0 / 0，结果每个块边界上颤音（vibrato）、
+    /// 调制包络音高、震音（modLfoToVolume）都跳一个台阶 = 周期性的喀答声。
+    pitch_mul: f32 = 1.0,
+    pitch_mul_step: f32 = 0,
+    pitch_mul_target: f32 = 1.0,
     vol_mul: f32 = 1.0,
-    vol_mul_new: f32 = 1.0,
+    vol_mul_step: f32 = 0,
+    vol_mul_target: f32 = 1.0,
     /// 力度 → 截止的默认调制器结果（§8.4.2：−2400 音分 × (1 − vel/127)）
     vel_to_fc: f32 = 0,
 
@@ -4001,12 +4020,19 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
         }
         for (classes[0..n_cls]) |cls| {
             for (vs) |*v| {
-                if (!v.active or v.stage == .release or v.excl != cls) continue;
-                // 抢音要快（否则两个镲叠在一起）：释放时间取短的四分之一
-                sf2EnterRelease(v, @max(steal_fade_s, v.zone_release * 0.25));
+                if (!v.active or v.excl != cls) continue;
+                // §8.1.2 #57：同组新音要**迅速终止**旧音——包括已经在 `.release` 里自然余震的
+                // （典型：闭镲要切开镲，而开镲通常已经收到 Note-Off 进入 release）。
+                // 淡出时长用**固定的技术性短淡出**，不能按 `zone_release` 比例（以前 2 s release
+                // 会拖出 500 ms 叠音）。
+                sf2EnterRelease(v, steal_fade_s);
             }
         }
     }
+
+    // 本次 Note-On 的分组编号：同一音符的所有 zone 共用（抢声时**整组**一起抢）。
+    engine.sf2_note_seq +%= 1;
+    const my_note_seq = engine.sf2_note_seq;
 
     for (table.zones, 0..) |z, zi| {
         if (pitch < z.key_lo or pitch > z.key_hi) continue;
@@ -4039,7 +4065,17 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
                 held_slot = vi;
             }
         }
-        if (!found) slot = if (rel_found) rel_slot else held_slot;
+        if (!found) {
+            slot = if (rel_found) rel_slot else held_slot;
+            // 抢声要**成组**：同一 Note-On 的其它 zone（立体声对的另一半、叠加层）一起进短淡出，
+            // 否则会剩下半个立体声对继续响（声像突然偏一侧）。
+            // 注意：`slot` 本身马上会被新声部覆盖（淡出对它无效）——抢音本来就是“立刻接管”，
+            // 共固定的 5 ms 淡出只对同组**其余**声道有意义（避免硬切爆音）。
+            const victim = vs[slot].note_seq;
+            for (vs) |*v| {
+                if (v.active and v.note_seq == victim) sf2EnterRelease(v, steal_fade_s);
+            }
+        }
         engine.sf2_seq +%= 1;
         const my_seq = engine.sf2_seq;
 
@@ -4055,9 +4091,56 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
         const inc = sr_ratio * std.math.pow(f64, 2.0, @as(f64, semis) / 12.0);
 
         // 衰减单位（规范 §8.1.2 #48）：centibel —— 60 → −6 dB，即 0.1 dB/单位
+        // ── 调制器求值（§9.5.1 的合并结果已在 `Program.mods`；只支持力度/键号源）──
+        // 默认表里已经包含“力度→衰减 960 cB”“力度→截止 −2400 音分”，所以这两条旧硬编码已删除：
+        // 字体可以用 `imod` 同键替换它们（这正是 pmod/imod 的核心用途）。
+        var mod_atten: f32 = 0; // #48
+        var mod_fc: f32 = 0; // #8
+        var mod_q: f32 = 0; // #9
+        var mod_env_fc: f32 = 0; // #11
+        var mod_pan: f32 = 0; // #17
+        var mod_attack: f32 = 0; // #34（timecent）
+        var mod_decay: f32 = 0; // #36（timecent）
+        var mod_release: f32 = 0; // #38（timecent）
+        {
+            const mods = if (z.mod_lo + z.mod_len <= table.mods.len)
+                table.mods[z.mod_lo..][0..z.mod_len]
+            else
+                &[_]sf2_mod.Modulator{};
+            if (mods.len == 0) {
+                // 没有调制器（手工构造的 Zone / 老测试）→ 退回规范默认的两条（§8.4.1 / §8.4.2）
+                const amt48: f32 = if (sf2_mod.velocity_squared) 960.0 else 480.0;
+                const amt8: f32 = if (sf2_mod.vel_to_fc) -2400.0 else 0.0;
+                mod_atten += amt48 * (evalModSource(0x0502, eff_key, eff_vel) orelse 0.0);
+                mod_fc += amt8 * (evalModSource(0x0102, eff_key, eff_vel) orelse 0.0);
+            }
+            for (mods) |m| {
+                const sv = evalModSource(m.src, eff_key, eff_vel) orelse continue;
+                var delta: f32 = @as(f32, @floatFromInt(m.amount)) * sv;
+                if (m.amt_src != 0) {
+                    const av = evalModSource(m.amt_src, eff_key, eff_vel) orelse continue;
+                    delta *= av;
+                }
+                if (m.transform == 2) delta = @abs(delta);
+                switch (m.dest) {
+                    48 => mod_atten += delta,
+                    8 => mod_fc += delta,
+                    9 => mod_q += delta,
+                    11 => mod_env_fc += delta,
+                    17 => mod_pan += delta,
+                    34 => mod_attack += delta,
+                    36 => mod_decay += delta,
+                    38 => mod_release += delta,
+                    else => {},
+                }
+            }
+        }
+
         const atten_denom: f32 = 200.0; // gain = 10^(−cB/200)
-        const atten_gain = std.math.pow(f32, 10.0, -@as(f32, @floatFromInt(z.atten_cb)) / atten_denom);
-        const pan_frac = std.math.clamp(@as(f32, @floatFromInt(z.pan)) / 1000.0 + (note_pan - 0.5), -0.5, 0.5);
+        // 静态衰减按 `sf2_atten_scale` 缩放（0.4× 惯例只作用于它）；与调制器叠加后**最后**钳 [0,1440]
+        const atten_cb = std.math.clamp(@as(f32, @floatFromInt(z.atten_cb)) * sf2_atten_scale + mod_atten, 0.0, 1440.0);
+        const atten_gain = std.math.pow(f32, 10.0, -atten_cb / atten_denom);
+        const pan_frac = std.math.clamp(@as(f32, @floatFromInt(z.pan)) / 1000.0 + mod_pan / 1000.0 + (note_pan - 0.5), -0.5, 0.5);
         const bg = sf2PanGains(pan_frac);
 
         // 帧索引（每个样本头 = 一段连续 mono 数据；立体声是两条独立样本头，无跨步）
@@ -4067,19 +4150,23 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
         const has_loop = z.modes != 0 and loop_r > loop_l + 1 and loop_r < len;
 
         // 键号 → 包络 hold/decay 时长（§8.1.2 #39/#40 + #31/#32）：以 C4(60) 为基准
+        // ⚠ 上钳必须叠在 **keynumTo\* 倍率之后**：`kn = 60`（键 0）配 1200 tc/key 时倍率是 2⁶⁰，
+        // 不钳就会让 hold 卡到天文数字（声部永远停在 hold）；规范上限：hold 5000 tc ≈ 17.96 s、
+        // decay/release 8000 tc ≈ 101.6 s。
         const kn: f32 = @floatFromInt(@as(i32, 60) - @as(i32, eff_key));
-        const vol_hold_s = tcToSecS(z.env_hold) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_vol_hold)) / 1200.0);
-        const vol_decay_s = tcToSecS(z.env_decay) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_vol_decay)) / 1200.0);
-        const mod_hold_s = tcToSecS(z.mod_env_hold) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_mod_hold)) / 1200.0);
-        const mod_decay_s = tcToSecS(z.mod_env_decay) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_mod_decay)) / 1200.0);
+        const vol_hold_s = std.math.clamp(tcToSecS(z.env_hold) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_vol_hold)) / 1200.0), 0.0, 17.96);
+        const vol_decay_s = std.math.clamp(tcToSecS(z.env_decay) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_vol_decay)) / 1200.0), 0.0, 101.6);
+        const mod_hold_s = std.math.clamp(tcToSecS(z.mod_env_hold) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_mod_hold)) / 1200.0), 0.0, 17.96);
+        const mod_decay_s = std.math.clamp(tcToSecS(z.mod_env_decay) * std.math.pow(f32, 2.0, kn * @as(f32, @floatFromInt(z.keynum_to_mod_decay)) / 1200.0), 0.0, 101.6);
 
         // 力度 → 截止（§8.4.2 默认调制器）：源枚举 = **0x0102 → type = 0 = Linear**（注意与 §8.4.1
         // 的 0x0502/concave 不同！），Amount = −2400 音分 → 线性映射：
         // offset = −2400 × (1 − vel/127)（vel 100 → −510、vel 64 → −1190 音分）。
         // ⚠ 曾误以为"同一条凹曲线"，改成 −1000·log10(127/vel)（vel 100 只降 −103）→ 已按规范改回。
-        const vel_raw: f32 = @floatFromInt(@min(@max(eff_vel, 1), 127));
-        const vel_to_fc = -2400.0 * (1.0 - vel_raw / 127.0);
-        const fc_base = std.math.clamp(@as(f32, @floatFromInt(z.filter_fc)) + vel_to_fc, 1500.0, 13500.0);
+        // 力度→截止现在由默认调制器（#8）提供；这里只叠加到静态截止上
+        // **不在这里鉗制**：按 §10.5 应在**最终求和节点**（`updateSf2Mod` 里叠加完包络/LFO 后）
+        // 再鉗 [1500,13500]，否则会压缩调制器的净空（例如 fc=2000、mod_fc=−2400、modEnv=+3600）。
+        const fc_base = @as(f32, @floatFromInt(z.filter_fc)) + mod_fc;
 
         vs[slot] = .{
             .active = true,
@@ -4089,16 +4176,16 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             .stage = if (z.env_delay > 0.0) .delay else .attack,
             .lvl = 0,
             .delay_left = z.env_delay * sr,
-            .attack_rate = 1.0 / @max(1.0 / sr, tcToSecS(z.env_attack)) / sr,
+            .attack_rate = 1.0 / @max(1.0 / sr, std.math.clamp(tcToSecS(z.env_attack) * std.math.pow(f32, 2.0, mod_attack / 1200.0), 0.0, 101.6)) / sr,
             .hold_left = vol_hold_s * sr,
             // **规范 §8.1.2 #36/#38 + §9.1.7**：decay 是**固定 dB 斜率**（100 dB / decay 时间），
             // sustain 只是**终点下限** → 实际 decay 时长自动缩短（sustain = 0 dB 时为 0 秒）。
             // 以前按“固定时间内走完 1.0 → sustain”算 → 高 sustain 音色（弦乐/Pad/风琴）衰减慢好几倍。
-            .decay_mul = std.math.pow(f32, 10.0, -(100.0 / @max(0.001, vol_decay_s)) / 20.0 / sr),
+            .decay_mul = std.math.pow(f32, 10.0, -(100.0 / @max(0.001, std.math.clamp(vol_decay_s * std.math.pow(f32, 2.0, mod_decay / 1200.0), 0.001, 101.6))) / 20.0 / sr),
             .sustain = z.env_sustain,
             // release 同样是固定斜率 100 dB / release 时间（从当前电平起算）
-            .release_mul = std.math.pow(f32, 10.0, -(100.0 / @max(0.001, z.env_release)) / 20.0 / sr),
-            .amp = atten_gain * velocityGain(eff_vel) * sf2_voice_gain,
+            .release_mul = std.math.pow(f32, 10.0, -(100.0 / std.math.clamp(z.env_release * std.math.pow(f32, 2.0, mod_release / 1200.0), 0.001, 101.6)) / 20.0 / sr),
+            .amp = atten_gain * sf2_voice_gain,
             .rev_send = @as(f32, @floatFromInt(z.reverb_send)) / 1000.0,
             .cho_send = @as(f32, @floatFromInt(z.chorus_send)) / 1000.0,
             .pan_l = bg[0],
@@ -4111,7 +4198,8 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             .pitch = pitch,
             .start_step = at_step,
             .seq = my_seq,
-            .zone_release = z.env_release,
+            .note_seq = my_note_seq,
+            .zone_release = std.math.clamp(z.env_release * std.math.pow(f32, 2.0, mod_release / 1200.0), 0.001, 101.6),
             .sr = sr,
 
             // ── 调制包络（与音量包络同构；速率是“每秒”，延迟/保持是秒）──
@@ -4122,11 +4210,13 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             .mod_hold_left = mod_hold_s,
             // Q12（§8.1.2 #28/#30）：调制包络在 **0..1 线性域**、固定速率 1/该阶段时间；
             // sustain 只是终点（实际时长 = decay_s × (1 − sustain_level)）
-            .mod_decay_rate = 1.0 / @max(0.001, mod_decay_s) / sr,
+            // 速率单位是**每秒**（`updateSf2Mod` 里乘 `dt`），不能除 `sr`——
+            // 以前多了个 `/ sr` → 调制包络的 decay/release 慢了 48000 倍（实测 bug）。
+            .mod_decay_rate = 1.0 / @max(0.001, mod_decay_s),
             .mod_sustain = z.mod_env_sustain,
-            .mod_release_rate = 1.0 / @max(0.001, z.mod_env_release) / sr,
+            .mod_release_rate = 1.0 / @max(0.001, z.mod_env_release),
             .mod_env_to_pitch = @floatFromInt(z.mod_env_to_pitch),
-            .mod_env_to_fc = @floatFromInt(z.modenv_to_fc),
+            .mod_env_to_fc = @as(f32, @floatFromInt(z.modenv_to_fc)) + mod_env_fc,
 
             // ── LFO（三角波；延迟期间输出 0）──
             .mod_lfo_hz = z.mod_lfo_freq_hz,
@@ -4139,9 +4229,9 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             .vib_lfo_to_pitch = @floatFromInt(z.vib_lfo_to_pitch),
 
             // ── 滤波 ──
-            .vel_to_fc = vel_to_fc,
+            .vel_to_fc = 0, // 已由默认调制器 #8 在 `mod_fc` 里叠加进 `fc_base`
             .fc_base = fc_base,
-            .q_cb = @floatFromInt(z.filter_q_cb),
+            .q_cb = std.math.clamp(@as(f32, @floatFromInt(z.filter_q_cb)) + mod_q, 0.0, 960.0),
 
             .excl = z.exclusive_class,
         };
@@ -4187,7 +4277,7 @@ pub fn mixSf2(
     const k16: f32 = 1.0 / 32768.0; // i16 → ±1.0
     // 24-bit（`sm24` 存在时）：值 = (hi16 << 8) | lo8 → 除 2^23
     const k24: f32 = 1.0 / 8388608.0;
-    const has_lo = table.samples_lo.len == table.samples.len;
+    const has_lo = table.samples_lo.len > 0 and table.samples_lo.len == table.samples.len;
     const sr: f32 = @floatFromInt(params.sample_rate);
     // 效果输入暂存（本块）：声部按字体 send 加权累加，块尾统一跑一次混响/合唱
     const fx_n: usize = @min(frames, engine.sf2_rev_in.len);
@@ -4206,12 +4296,6 @@ pub fn mixSf2(
 
         // 子块长度（帧）：调制在子块边界上更新（滤波系数要重算 tan/pow，逐样本太贵）
         const sub_frames: usize = 32;
-        var sub_left: usize = 0;
-        // 子块内的当前调制输出（频率倍率 / 音量倍率 / SVF 系数）
-        var pitch_mul: f32 = 1.0;
-        var pitch_mul_step: f32 = 0;
-        var vol_mul: f32 = 1.0;
-        var vol_mul_step: f32 = 0;
 
         var k: usize = 0;
         while (k < n_samples) : (k += 2) {
@@ -4219,18 +4303,30 @@ pub fn mixSf2(
                 v.active = false;
                 break;
             }
-            if (sub_left == 0) {
-                sub_left = sub_frames;
+            if (v.mod_sub_left == 0) {
+                v.mod_sub_left = sub_frames;
                 updateSf2Mod(v, sr, @as(f32, @floatFromInt(sub_frames)) / @max(1.0, sr));
-                // 音高/音量倍率：**子块间线性插值**（不逐样本算 pow）
-                pitch_mul = v.pitch_ratio;
-                pitch_mul_step = (v.pitch_ratio_new - v.pitch_ratio) / @as(f32, @floatFromInt(sub_frames));
-                v.pitch_ratio = v.pitch_ratio_new;
-                vol_mul = v.vol_mul;
-                vol_mul_step = (v.vol_mul_new - v.vol_mul) / @as(f32, @floatFromInt(sub_frames));
-                v.vol_mul = v.vol_mul_new;
+                // 音高/音量倍率：**子块间线性插值**（不逐样本算 pow）。
+                // 步进基于**声部里持久化的当前值**（见 `Sf2Voice.pitch_mul` 的注释），
+                // 所以块长不是子块整数倍时不会跳台阶。
+                const inv_sub = 1.0 / @as(f32, @floatFromInt(sub_frames));
+                v.pitch_mul_step = (v.pitch_mul_target - v.pitch_mul) * inv_sub;
+                v.vol_mul_step = (v.vol_mul_target - v.vol_mul) * inv_sub;
             }
-            sub_left -= 1;
+            v.mod_sub_left -= 1;
+            // **§8.1.2 #33 `delayVolEnv`：延迟阶段只走时间，采样指针必须停在原地。**
+            // 以前 pos 照常推进 → 每颗音都被吃掉开头约 1 ms（默认 −12000 tc ≈ 47 帧 @48k）
+            // 的采样：鼓/拨弦的瞬态直接变软；显式写了长 delay 的叠层还会在静音里把样本
+            // 整个走完 → 那一层彻底无声。
+            if (v.stage == .delay) {
+                v.delay_left -= 1;
+                if (v.delay_left <= 0) v.stage = .attack;
+                // 子块插值的尾摆动要跟上（否则延迟结束时跳一个台阶）
+                v.pitch_mul += v.pitch_mul_step;
+                v.vol_mul += v.vol_mul_step;
+                continue;
+            }
+
             // **循环折返要在读取之前**（否则读到 len 末尾就先判“结束”了 → 循环永远不生效，
             // 实测：循环音只响一个采样长度）。
             // modes==1：总循环；modes==3：只有未进入 release 时循环。
@@ -4247,11 +4343,11 @@ pub fn mixSf2(
                 }
             }
             const t: f32 = @as(f32, @floatFromInt(k / 2)) * inv_frames;
-            const gg = (g_a + (g_b - g_a) * t) * v.amp * vol_mul;
+            const gg = (g_a + (g_b - g_a) * t) * v.amp * v.vol_mul;
             const bl = bl_a + (bl_b - bl_a) * t;
             const br = br_a + (br_b - br_a) * t;
             // 弯音：块内频率倍率（1.0 = 不弯）插值——与增益/平衡同口径，避免台阶噪声
-            const bm = (bend_a + (bend_b - bend_a) * t) * pitch_mul;
+            const bm = (bend_a + (bend_b - bend_a) * t) * v.pitch_mul;
 
             // 采样读取（**4 点 Catmull-Rom 插值**：线性插值在移调时会明显变闷/带毛刺；
             // 两端夹到边界，不越界）
@@ -4270,7 +4366,7 @@ pub fn mixSf2(
                 const ll = v.loop_l;
                 const lr = v.loop_r;
                 const llen = lr - ll + 1;
-                if (im1 < ll) im1 = lr; // 循环左边界：前一个样本 = 循环末尾
+                if (pos_i == ll) im1 = lr; // 循环左边界：前一个样本 = 循环末尾（含 ll == 0 的情形）
                 if (ip1 > lr) ip1 = ll + (ip1 - lr - 1) % llen;
                 if (ip2 > lr) ip2 = ll + (ip2 - lr - 1) % llen;
             } else {
@@ -4312,10 +4408,7 @@ pub fn mixSf2(
 
             // 包络推进
             switch (v.stage) {
-                .delay => {
-                    v.delay_left -= 1;
-                    if (v.delay_left <= 0) v.stage = .attack;
-                },
+                .delay => {}, // 延迟阶段已在上面提前 `continue`（不推 pos、不读样本）
                 .attack => {
                     v.lvl += v.attack_rate;
                     if (v.lvl >= 1.0) {
@@ -4334,8 +4427,19 @@ pub fn mixSf2(
                         v.lvl = v.sustain;
                         v.stage = .sustain;
                     }
+                    // sustain 本身已经低到 −96 dB 以下（一些循环音色把 sustainVolEnv 写成 1000/1440 cB，
+                    // 靠 decay 自然衰到静音）→ 直接结束声部，否则会永远占着声部池。
+                    if (v.lvl <= 0.0000158) {
+                        v.lvl = 0;
+                        v.stage = .idle;
+                    }
                 },
-                .sustain => {},
+                .sustain => {
+                    if (v.lvl <= 0.0000158) {
+                        v.lvl = 0;
+                        v.stage = .idle;
+                    }
+                },
                 .release => {
                     v.lvl *= v.release_mul;
                     if (v.lvl <= 0.0000158) { // −96 dB（规范/EMU8000：到这里直接跳零）
@@ -4348,8 +4452,8 @@ pub fn mixSf2(
 
             // 采样位置推进（折返已在上面做过）+ 弯音/调制包络/LFO 的频率倍率
             v.pos += v.inc * @as(f64, bm);
-            pitch_mul += pitch_mul_step;
-            vol_mul += vol_mul_step;
+            v.pitch_mul += v.pitch_mul_step;
+            v.vol_mul += v.vol_mul_step;
         }
     }
 
@@ -4382,25 +4486,50 @@ const steal_fade_s: f32 = 0.005;
 /// ——这是字体的定义：播放器不该另外叠一层自己的包络去“美化”它。
 inline fn sf2EnterRelease(v: *Sf2Voice, seconds: f32) void {
     v.stage = .release;
-    const secs = tcToSecS(seconds);
+    // 调制包络也必须进入 release（以前漏了 → 松键后调制包络永远停在 sustain/decay，
+    // 比如滤波就永远不“关回去”）。
+    if (v.mod_stage != .idle) v.mod_stage = .release;
+    // 与 `sf2NoteOn` 里的 `.release_mul` **同一口径**：钳到 §8.1.2 #38 上限 8000 tc（= 101.6 s）。
+    // 以前这里不钳：调制器把 release 拉长时 `100 / secs` 下溢成 0 → `release_mul == 1.0`
+    // → 掽上下面那个 `0.9999` 兵底 → 反而变成约 2 s 的释放。
+    const secs = std.math.clamp(tcToSecS(seconds), 0.001, 101.6);
     // **固定斜率 100 dB / 释放时间**（规范 §8.1.2 #38 + §9.1.7），从当前电平起算
 
     v.release_mul = std.math.pow(f32, 10.0, -(100.0 / @max(0.001, secs)) / 20.0 / @max(1.0, v.sr));
     if (!(v.release_mul < 1.0)) v.release_mul = 0.9999;
 }
 
-/// 力度 → **衰减增益**（规范 §8.4.1 默认调制器：960 cB 范围、**凹曲线**、负单极性源）
-/// 推导：源 = 127−vel 的凹映射 ⇒ `atten_cb = 960 × (−20/96) × log10(vel/127)
-/// = 200 × log10(127/vel)`；`gain = 10^(−atten_cb/200) = vel/127`（**线性振幅**）。
-/// 参考值：vel64 ≈ −6 dB，vel1 ≈ −42 dB（旧实现用 `(v/127)²`，中等力度偏轻 6 dB）。
-fn velocityGain(velocity: u8) f32 {
-    const vel: f32 = @floatFromInt(@min(@max(velocity, 1), 127));
-    // **规范 §8.4.1**：源枚举 0x0502 = type 1（**concave**）+ 负向单极；Amount = 960 cB。
-    // §12 术语表把 concave 定义为 “**amplitude squared characteristic**” → 端到端就是**振幅 ∝ vel²**：
-    //   vel 127 → 0 dB、100 → −4.15、64 → −11.90、32 → −23.95、1 → −84（vmax=127）。
-    // 曾用线性 `vel/127`（与内置合成器同口径）：中等力度偏高 6 dB、低力度偏高十几 dB。
-    const x = vel / 127.0;
-    return x * x;
+/// `initialAttenuation` 的**缩放系数**（源码开关；不进 UI、不进存档）
+///
+/// - `1.0` = **规范**（§8.1.2 #48：单位 cB，有效范围 0..1440）
+/// - `0.4` = 部分播放器沿用的**历史惯例**：把衰减打 0.4 折再施加 → **整体更响**
+///   （200 cB 从 −20 dB 变成 −8 dB，即 +12 dB；最重衰减 1440 cB 最多能差 +57 dB）
+/// 副作用：热字体更容易削顶（我们在 `sf2_voice_gain = 1.0` 时实测 `worst_peak` 已 2.49），
+/// 且会改变**力度层/叠层之间**的相对配比（各层静态衰减不同时打折后比例会变）。
+pub const sf2_atten_scale: f32 = 1.0;
+
+/// 力度→振幅曲线 / 力度→滤波截止的开关已**移到 `sf2_mod.zig`**（`velocity_squared` / `vel_to_fc`）：
+/// 这两条现在是**默认调制器表**里的条目（#48 / #8），字体可以用 `imod` 同键覆盖它们。
+/// 旧的硬编码函数与开关已删除。
+/// 力度 → **衰减增益**（规范 §8.4.1 默认调制器：源 `0x0502` = **concave** + 负向单极，Amount 960 cB）
+/// 端到端等价于 **振幅 ∝ (vel/127)²**；按 cB 写则是：
+/// `atten_cB = −400 · log10(vel/127)`（= 960 × 凹映射），再 `gain = 10^(−atten_cB/200)`。
+/// ⚠ **不是** `960 × (1 − x²)`（那样 vel64 会算成 −72 dB，错得很远）。
+/// 参考值（vmax=127）：vel 100 → −4.15 dB、64 → −11.90、32 → −23.95、1 → −84
+/// 线性模式（`sf2_velocity_squared = false`）：64 → −5.94 dB、32 → −11.97、1 → −42.06
+/// 调制器源求值（**只支持 力度 / 键号**；其它源返回 null → 调用方**跳过整条调制器**）。
+/// 注意：`src == 0`（无控制器）作为**副源**时语义是 1.0，但它不会进到这里——
+/// 调用方对 `amt_src == 0` 直接乘 1.0。
+fn evalModSource(raw: u16, key: u8, vel: u8) ?f32 {
+    const s = sf2_mod.Src.decode(raw);
+    if (s.is_cc) return null; // CC 源暂不支持（未接 CC 通路）
+    const v: u8 = switch (s.index) {
+        0 => return 1.0, // No Controller（§8.2.1：常量 1.0）
+        2 => vel, // Note-On Velocity
+        3 => key, // Note-On Key Number
+        else => return null,
+    };
+    return sf2_mod.curve(s.curve, s.negative, s.bipolar, v);
 }
 
 test "audio: SF2 释音——必须按**秒**换算（回归：曾经快 sr 倍 → 一个样本就断，带爆音）" {
@@ -4518,6 +4647,155 @@ test "audio: SF2 声像律（§9.1.5 等功率；|pan| ≥ 500 硬声像）" {
     const hard_r = sf2PanGains(0.5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), hard_r[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), hard_r[1], 1e-4);
+}
+
+test "audio: SF2 块长无关——宿主分块不是 32 帧的整数倍时，输出必须与大块一致（回归：局部插值变量跨越块边界被重置）" {
+    // 回归：`pitch_mul`/`vol_mul` 曾是 `mixSf2` 的局部变量。宿主把长渲染切成短块（事件切分）时，
+    // 一次调用会在调制子块**中途**返回，下次进来 `mod_sub_left > 0` 不重算调制 → 倍率弹回 1.0
+    // ⇒ 每个块边界上颤音/震音都跳一个台阶（周期性喀答声）。
+    const alloc = std.testing.allocator;
+    var samples: [2048]i16 = undefined;
+    for (&samples, 0..) |*s, k| s.* = if ((k / 3) % 2 == 0) 12000 else -12000;
+    const zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 2047,
+        .loop_start = 200,
+        .loop_end = 2000,
+        .modes = 1,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+        .filter_fc = 13500,
+        // 让调制真的动起来：±50 音分颤音 + 100 cB 震音（§8.1.2 #6/#13）
+        .mod_lfo_to_pitch = 50,
+        .mod_lfo_to_vol_cb = 100,
+        .mod_lfo_freq_hz = 5.0,
+    }};
+
+    const frames: usize = 4096;
+    const start = struct {
+        fn f(a: std.mem.Allocator, engine: *Engine, params: *Params, table: *sf2.Table) !void {
+            _ = a;
+            params.instrument_kind[0].store(4, .monotonic);
+            params.instrument_sf2_table[0].store(@ptrCast(table), .release);
+            sf2NoteOn(engine, params, 0, 60, 100, 0.5, 0);
+        }
+    }.f;
+
+    const big = try alloc.alloc(f32, frames * 2);
+    defer alloc.free(big);
+    @memset(big, 0);
+    {
+        var params = Params{};
+        try params.initCapacity(alloc, 1, 1, 0);
+        defer params.deinit(alloc);
+        params.sample_rate = 48000;
+        var engine = Engine{ .params = &params };
+        engine.allocator = alloc;
+        try engine.setCapacity(1, 1, 0);
+        defer engine.deinit();
+        var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+        try start(alloc, &engine, &params, &table);
+        // 一次 4096 帧
+        mixSf2(&engine, &params, big.ptr, frames * 2, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+    }
+
+    const chopped = try alloc.alloc(f32, frames * 2);
+    defer alloc.free(chopped);
+    @memset(chopped, 0);
+    {
+        var params = Params{};
+        try params.initCapacity(alloc, 1, 1, 0);
+        defer params.deinit(alloc);
+        params.sample_rate = 48000;
+        var engine = Engine{ .params = &params };
+        engine.allocator = alloc;
+        try engine.setCapacity(1, 1, 0);
+        defer engine.deinit();
+        var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+        try start(alloc, &engine, &params, &table);
+        // 故意切成不是 32 的整数倍的小块（含 1 帧块）：7/13/1/29/5/11…
+        const pat = [_]usize{ 7, 13, 1, 29, 5, 11, 19, 3 };
+        var done: usize = 0;
+        var pi: usize = 0;
+        while (done < frames) {
+            const want = @min(pat[pi % pat.len], frames - done);
+            pi += 1;
+            mixSf2(&engine, &params, chopped.ptr + done * 2, want * 2, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+            done += want;
+        }
+    }
+
+    var max_diff: f32 = 0;
+    for (big, chopped) |a, b| max_diff = @max(max_diff, @abs(a - b));
+    try std.testing.expect(max_diff < 1e-6);
+}
+
+test "audio: SF2 池满抢声——同一音符的多个 zone 必须成组抢（不能只抢掉立体声对的一半）" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [1024]i16 = @splat(9000);
+    var zones = [_]sf2.Zone{
+        .{ .start = 0, .end = 1023, .loop_start = 0, .loop_end = 1023, .modes = 1, .sample_rate = 48000, .root_key = 60, .key_lo = 0, .key_hi = 127, .env_attack = 0.001, .env_sustain = 1.0, .filter_fc = 13500, .pan = 500 },
+        .{ .start = 0, .end = 1023, .loop_start = 0, .loop_end = 1023, .modes = 1, .sample_rate = 48000, .root_key = 60, .key_lo = 0, .key_hi = 127, .env_attack = 0.001, .env_sustain = 1.0, .filter_fc = 13500, .pan = -500 },
+    };
+    var table = sf2.Table{ .allocator = alloc, .zones = &zones, .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    // 每次 Note-On 占 2 个槽（池 32）→ 连敲 40 个不同键，必然反复抢声
+    for (0..40) |k| sf2NoteOn(&engine, &params, 0, @intCast(60 + (k % 40)), 100, 0.5, 0);
+    // 混 60 ms 让被抢组的 5 ms 短淡出跑完
+    var buf: [4800]f32 = @splat(0);
+    var t: usize = 0;
+    while (t < 24) : (t += 1) {
+        @memset(&buf, 0);
+        mixSf2(&engine, &params, &buf, buf.len, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+    }
+    // 每个 `note_seq` 的活跃声部数必须是 2（或被整组抢光）——绝不能剩 1
+    for (engine.sf2_voices[0]) |v| {
+        if (!v.active) continue;
+        var n: usize = 0;
+        for (engine.sf2_voices[0]) |w| {
+            if (w.active and w.note_seq == v.note_seq) n += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), n);
+    }
+}
+
+test "audio: SF2 exclusiveClass——闭镲要切开正在余响的开镲（§8.1.2 #57）" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [512]i16 = @splat(8000);
+    var zones = [_]sf2.Zone{
+        .{ .start = 0, .end = 511, .loop_start = 0, .loop_end = 511, .modes = 1, .sample_rate = 48000, .root_key = 46, .key_lo = 46, .key_hi = 46, .env_attack = 0.001, .env_sustain = 1.0, .filter_fc = 13500, .exclusive_class = 1 },
+        .{ .start = 0, .end = 511, .loop_start = 0, .loop_end = 511, .modes = 1, .sample_rate = 48000, .root_key = 42, .key_lo = 42, .key_hi = 42, .env_attack = 0.001, .env_sustain = 1.0, .filter_fc = 13500, .exclusive_class = 1 },
+    };
+    var table = sf2.Table{ .allocator = alloc, .zones = &zones, .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+
+    sf2NoteOn(&engine, &params, 0, 46, 100, 0.5, 0); // 开镲
+    try std.testing.expect(engine.sf2_voices[0][0].active);
+    sf2NoteOn(&engine, &params, 0, 42, 100, 0.5, 0); // 闭镲（同 exclusiveClass）
+    try std.testing.expectEqualStrings("release", @tagName(engine.sf2_voices[0][0].stage));
 }
 
 test "audio: SF2 #46/#47——强制键号锁定音高、强制力度取消力度响应" {
@@ -4908,6 +5186,11 @@ fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
     }
 
     // ② 两个 LFO（延迟期间输出 0）
+    // `_now` = **本子块起点**（上一子块末尾算出的值，存在声部里）；下面只推进一次 → `v.*_val` = 子块**终点**。
+    // ⚠ 以前先推进一次再在 ③ 里又用 `phase + hz*dt` 预测，等于把“终点”算成了 t+2dt（超前一个子块），
+    // 且第一个子块从 1.0 直接跳到 t+2dt 的值 → 起音处颤音斜率翻倍。
+    const mod_lfo_now = v.mod_lfo_val;
+    const vib_lfo_now = v.vib_lfo_val;
     if (v.mod_lfo_delay_left > 0) {
         v.mod_lfo_delay_left -= dt;
         v.mod_lfo_val = 0;
@@ -4925,30 +5208,30 @@ fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
         v.vib_lfo_val = lfoTri(v.vib_lfo_phase);
     }
 
-    // ③ 两个 LFO 在**下一个**边界的预测值（给子块内线性插值用）
-    const mod_lfo_next = if (v.mod_lfo_delay_left > 0) v.mod_lfo_val else lfoTri(v.mod_lfo_phase + v.mod_lfo_hz * dt);
-    const vib_lfo_next = if (v.vib_lfo_delay_left > 0) v.vib_lfo_val else lfoTri(v.vib_lfo_phase + v.vib_lfo_hz * dt);
+    // ③ 子块**终点**值（子块内线性插值用）
+    const mod_lfo_next = v.mod_lfo_val;
+    const vib_lfo_next = v.vib_lfo_val;
 
-    // ④ 音高：调制包络 + LFO1 + LFO2（音分）→ 频率倍率
-    const cents_now = v.mod_env_to_pitch * v.mod_lvl +
-        v.mod_lfo_to_pitch * v.mod_lfo_val + v.vib_lfo_to_pitch * v.vib_lfo_val;
+    // ④ 音高：调制包络 + LFO1 + LFO2（音分）→ 频率倍率（起点值已在上一子块的 `pitch_mul_target` 里）
     const cents_next = v.mod_env_to_pitch * v.mod_lvl +
         v.mod_lfo_to_pitch * mod_lfo_next + v.vib_lfo_to_pitch * vib_lfo_next;
-    v.pitch_ratio_new = centsToRatio(cents_next);
-    _ = cents_now; // 起点倍率已在上一子块记入 `v.pitch_ratio`
+    v.pitch_mul_target = centsToRatio(cents_next);
 
     // ⑤ 音量（modLfoToVolume，cB）
-    const vol_cb_now = v.mod_lfo_to_vol_cb * v.mod_lfo_val;
     const vol_cb_next = v.mod_lfo_to_vol_cb * mod_lfo_next;
-    _ = vol_cb_now;
+    _ = vib_lfo_now; // 仅用于音高，音量只用 LFO1
     // §8.1.2 #13：**正值 = LFO 正半周增大音量**（原来符号反了：+100 cB 会被算成 −10 dB）
-    v.vol_mul_new = std.math.pow(f32, 10.0, vol_cb_next / 200.0);
+    v.vol_mul_target = std.math.pow(f32, 10.0, vol_cb_next / 200.0);
 
     // ⑥ 低通滤波：截止 = 基准 + 包络×modEnvToFc + LFO1×modLfoToFc（音分）
-    const fc = std.math.clamp(v.fc_base + v.mod_env_to_fc * v.mod_lvl + v.mod_lfo_to_fc * v.mod_lfo_val, 1500.0, 13500.0);
+    const fc = std.math.clamp(v.fc_base + v.mod_env_to_fc * v.mod_lvl + v.mod_lfo_to_fc * mod_lfo_now, 1500.0, 13500.0);
     // 规范的旁路判据：截止 ≥ 20 kHz 且无谐振 → 滤波器对信号无影响
     if (fc >= 13499.0 and v.q_cb <= 0.0) {
+        // 旁路时顺手清掉 SVF 状态：调制把截止扫上去再扫回来时，残留的 ic1/ic2
+        // 会让重入瞬间跳一个台阶（喀答声）。
         v.filt_on = false;
+        v.ic1 = 0;
+        v.ic2 = 0;
         return;
     }
     v.filt_on = true;
@@ -5122,7 +5405,7 @@ test "audio: SF2 调制——调制包络扫截止 / 颤音 LFO 改变音高 / �
         @memset(&b, 0);
         mixSf2(&engine, &params, &b, b.len, 0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707, 1.0, 1.0);
         if (@abs(v.vib_lfo_val) > 0.2) saw_lfo = true;
-        if (v.pitch_ratio > 1.01 or v.pitch_ratio < 0.99) saw_pitch = true;
+        if (v.pitch_mul > 1.01 or v.pitch_mul < 0.99) saw_pitch = true;
     }
     try std.testing.expect(saw_lfo);
     try std.testing.expect(saw_pitch);
@@ -5217,6 +5500,46 @@ test "audio: SF2 声部——起音出声/循环续命/释音收尾/换表释放
     try std.testing.expectEqual(Sf2Stage.release, engine.sf2_voices[0][0].stage);
 }
 
+test "audio: SF2 delayVolEnv——延迟阶段不得消耗采样（§8.1.2 #33）" {
+    // 回归：延迟阶段以前照常推 pos（默认 −12000 tc ≈ 48 帧 @48k）→ 每颗音被吃掉开头
+    // 约 1 ms 的采样（鼓/拨弦瞬态变软）；写长延迟的叠层还会在静音里把样本走完 → 整层无声。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+    params.sample_rate = 48000;
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(1, 1, 0);
+    defer engine.deinit();
+    params.instrument_kind[0].store(4, .monotonic);
+
+    var samples: [4096]i16 = @splat(6000);
+    const zones = [_]sf2.Zone{.{
+        .start = 0,
+        .end = 4095,
+        .sample_rate = 48000,
+        .root_key = 60,
+        .env_delay = 0.01, // 10 ms = 480 帧
+        .env_attack = 0.001,
+        .env_sustain = 1.0,
+    }};
+    var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
+    params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+    params.instrument_pitch[0].store(0.5, .monotonic);
+
+    sf2NoteOn(&engine, &params, 0, 60, 100, 0.5, 0);
+    var buf: [800]f32 = @splat(0); // 400 帧
+    mixSf2(&engine, &params, &buf, buf.len, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+    try std.testing.expectEqual(@as(f64, 0.0), engine.sf2_voices[0][0].pos); // 采样指针原地等
+    try std.testing.expectEqual(Sf2Stage.delay, engine.sf2_voices[0][0].stage);
+    for (buf) |s| try std.testing.expectEqual(@as(f32, 0.0), s); // 延迟期必须真静音
+
+    var buf2: [400]f32 = @splat(0); // 再 200 帧（总计 600 > 480）
+    mixSf2(&engine, &params, &buf2, buf2.len, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+    try std.testing.expect(engine.sf2_voices[0][0].pos > 100.0); // 延迟结束后才开始走
+}
+
 test "audio: SF2 弯音——`instrument_pitch`（自动化音高列）必须改变播放速率" {
     // 回归：SF2 声部必须像内置合成器一样**连续**消费 `instrument_pitch`
     // （不能只在起音时锁一个静态失谐）。这里直接看声部 `pos` 的推进速度。
@@ -5239,6 +5562,7 @@ test "audio: SF2 弯音——`instrument_pitch`（自动化音高列）必须改
         .end = 999,
         .sample_rate = 48000,
         .root_key = 60,
+        .env_delay = 0, // 这条测的是音高倍率：不要被规范默认的 1 ms 延迟吃掉前 48 帧
         .env_attack = 0.001,
         .env_sustain = 1.0,
         .env_release = 0.02,
