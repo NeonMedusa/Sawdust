@@ -71,13 +71,20 @@ pub const Zone = struct {
     coarse: i16 = 0,
     fine: i16 = 0,
     scale: i16 = 100,
-    /// 衰减（cB，合并后**钳 [0,1440]**：规范 §8.1.3/#48 不允许负值“提升”）+ 声像（0.1%，-500..500）
-    atten_cb: i32 = 0,
+    /// 衰减（cB）、声像（0.1%）、效果发送（0.1%）与滤波参数（截止 绝对音分 / 谐振 cB）。
+    ///
+    /// **钳制策略（全字段统一）**：解析期 `inst + preset` 求和后**钳一次**（`applyPresetRelToGens`），
+    /// `audio.zig` 叠加完调制器/包络/LFO 后再**钳一次**（§10.5 的最终求和节点）。
+    /// 不在 `applyGen` 读 inst 级时就钳 —— 否则 preset 用负值抵消 inst 正值的合法写法会被吃掉。
+    /// + 为什么不把第一次钳制推到最终节点：实测底鼓写了 `initialAttenuation = −260`，
+    /// 净负值透传到最终节点会吃掉力度调制器（整层丧失力度响应 + 峰值过 1.0）；
+    /// 声像/Q/发送同理（会出现“拧不动”的死区）。
+    /// 衰减 cB [0,1440]、声像 0.1% [−500,500]、效果发送 0.1% [0,1000]、
+    /// 截止绝对音分 [1500,13500]、Q cB [0,960]。钳过所以都是紧凑类型。
+    atten_cb: u16 = 0,
     pan: i16 = 0,
-    /// **效果发送**（§8.1.2 #15/#16，单位 0.1%：0..1000；preset 级已按 §8.5 相加）
     reverb_send: u16 = 0,
     chorus_send: u16 = 0,
-    // ── 低通滤波（规范 §8.1.2 #8/#9/#10/#11）──
     /// 截止频率（绝对音分；13500 = 20 kHz = 全开，即规范说的“不起作用”）
     filter_fc: u16 = 13500,
     /// 谐振峰高（cB；0 = 无谐振）
@@ -497,12 +504,12 @@ const ZoneGens = struct {
     fine: i16 = 0,
     scale: i16 = 100,
     atten_cb: i32 = 0,
-    pan: i16 = 0,
-    /// 效果发送（0.1% 单位，0..1000；preset 级与 instrument 级**相加**）
-    reverb_send: i16 = 0,
-    chorus_send: i16 = 0,
-    filter_fc: i16 = 13500,
-    filter_q_cb: i16 = 0,
+    pan: i32 = 0,
+    /// 效果发送（0.1% 单位；preset 级与 instrument 级**相加**，不提前钳）
+    reverb_send: i32 = 0,
+    chorus_send: i32 = 0,
+    filter_fc: i32 = 13500,
+    filter_q_cb: i32 = 0,
     modenv_to_fc: i16 = 0,
     modlfo_to_fc: i16 = 0,
     // 音高/音量调制（音分 / cB）
@@ -1046,18 +1053,14 @@ fn applyGen(g: *ZoneGens, kind: GeneratorKind, val: GenVal) void {
         .endloop_addrs_offset => g.endloop_addrs_off = genI16(val),
         .start_addrs_coarse => g.start_addrs_coarse = genI16(val),
         .end_addrs_coarse => g.end_addrs_coarse = genI16(val),
-        // §8.1.2 #15/#16 效果发送（0.1% 单位，钳 0..1000）
-        .chorus_send => g.chorus_send = std.math.clamp(genI16(val), 0, 1000),
-        .reverb_send => g.reverb_send = std.math.clamp(genI16(val), 0, 1000),
+        // §8.1.2 #15/#16 效果发送（0.1% 单位）—— 这里只存原值；
+        // 钳制在 `applyPresetRelToGens` 的“inst + preset”之和处（§8.1.2 的范围作用于生成器值）
+        .chorus_send => g.chorus_send = genI16(val),
+        .reverb_send => g.reverb_send = genI16(val),
         .pan => g.pan = genI16(val),
-        .initial_filter_fc => {
-            const v = genI16(val);
-            g.filter_fc = std.math.clamp(v, 1500, 13500);
-        },
-        .initial_filter_q => {
-            const v = genI16(val);
-            g.filter_q_cb = std.math.clamp(v, 0, 960);
-        },
+        // §8.1.2 #8/#9：同理只存原值（preset 可以用负值抵消 inst 的正值）
+        .initial_filter_fc => g.filter_fc = genI16(val),
+        .initial_filter_q => g.filter_q_cb = genI16(val),
         .modlfo_to_filter_fc => g.modlfo_to_fc = genI16(val),
         .modenv_to_filter_fc => g.modenv_to_fc = genI16(val),
         .modlfo_to_pitch => g.modlfo_to_pitch = genI16(val),
@@ -1138,12 +1141,12 @@ const PresetRel = struct {
     coarse: i16 = 0,
     fine: i16 = 0,
     scale: i16 = 0,
-    atten_cb: i16 = 0,
-    pan: i16 = 0,
-    reverb_send: i16 = 0,
-    chorus_send: i16 = 0,
-    filter_fc: i16 = 0,
-    filter_q_cb: i16 = 0,
+    atten_cb: i32 = 0,
+    pan: i32 = 0,
+    reverb_send: i32 = 0,
+    chorus_send: i32 = 0,
+    filter_fc: i32 = 0,
+    filter_q_cb: i32 = 0,
     modlfo_to_fc: i16 = 0,
     modenv_to_fc: i16 = 0,
     modlfo_to_pitch: i16 = 0,
@@ -1177,9 +1180,8 @@ const PresetRel = struct {
 
 /// 两个相对量叠加（多个全局 zone 时用；字段全为加性）
 fn mergeRel(dst: *PresetRel, src: PresetRel) void {
-    const s = @typeInfo(PresetRel).@"struct";
-    inline for (s.field_names, s.field_types) |fname, FType| {
-        _ = FType;
+    const info = @typeInfo(PresetRel).@"struct";
+    inline for (info.field_names) |fname| {
         @field(dst, fname) = @field(dst, fname) +| @field(src, fname);
     }
 }
@@ -1241,11 +1243,14 @@ fn applyPresetRelToGens(g: *ZoneGens, r: PresetRel) void {
     // preset 叠 instrument（如各 +60 的失谐叠层）必须得到 +120，钳 ±99 会直接走音 21 音分。
     // 采样头 `chPitchCorrection` 也在 `zoneFromGens` 里不钳地叠上去。
     g.scale = addClamp(g.scale, r.scale, 0, 1200);
+    // 六个“求和后钳一次”的字段（§8.1.2 的范围作用于 inst + preset 之和）：
+    // `applyGen` 读 inst 级时**不钳**（否则 preset 负值抵消 inst 正值的写法会失效），
+    // 在这里相加后统一钳；`audio.zig` 再在叠加完调制器后钳第二次（§10.5）。
     g.atten_cb = @intCast(std.math.clamp(@as(i64, g.atten_cb) + r.atten_cb, 0, 1440));
-    g.pan = addClamp(g.pan, r.pan, -500, 500);
-    g.reverb_send = addClamp(g.reverb_send, r.reverb_send, 0, 1000);
-    g.chorus_send = addClamp(g.chorus_send, r.chorus_send, 0, 1000);
-    g.filter_fc = addClamp(g.filter_fc, r.filter_fc, 1500, 13500);
+    g.pan = @intCast(std.math.clamp(@as(i64, g.pan) + r.pan, -500, 500));
+    g.reverb_send = @intCast(std.math.clamp(@as(i64, g.reverb_send) + r.reverb_send, 0, 1000));
+    g.chorus_send = @intCast(std.math.clamp(@as(i64, g.chorus_send) + r.chorus_send, 0, 1000));
+    g.filter_fc = @intCast(std.math.clamp(@as(i64, g.filter_fc) + r.filter_fc, 1500, 13500));
     g.filter_q_cb = @intCast(std.math.clamp(@as(i64, g.filter_q_cb) + r.filter_q_cb, 0, 960));
     g.modlfo_to_fc = addClamp(g.modlfo_to_fc, r.modlfo_to_fc, -12000, 12000);
     g.modenv_to_fc = addClamp(g.modenv_to_fc, r.modenv_to_fc, -12000, 12000);
@@ -1336,8 +1341,9 @@ fn zoneFromGens(g: ZoneGens, headers: []const SampleHeader) ?Zone {
         .coarse = g.coarse,
         // `scaleTuning`：**0 是合法值**（“不跟随键高”，鼓类采样常用）；规范范围 0..1200
         .scale = std.math.clamp(g.scale, 0, 1200),
-        .atten_cb = @intCast(std.math.clamp(g.atten_cb, 0, 1440)), // §8.1.3/§10.5：合并后越界钳到最近边界
-        .pan = std.math.clamp(g.pan, -500, 500),
+        // 六个字段在这里再钳一次作保险（主钳制在 `applyPresetRelToGens` 的和处）
+        .atten_cb = @intCast(std.math.clamp(g.atten_cb, 0, 1440)),
+        .pan = @intCast(std.math.clamp(g.pan, -500, 500)),
         .reverb_send = @intCast(std.math.clamp(g.reverb_send, 0, 1000)),
         .chorus_send = @intCast(std.math.clamp(g.chorus_send, 0, 1000)),
         .filter_fc = @intCast(std.math.clamp(g.filter_fc, 1500, 13500)),
@@ -1884,15 +1890,17 @@ test "sf2: preset 级相对量相加（全局 zone 的 filterFc = −3986 → 95
     var g = ZoneGens{};
     const r = PresetRel{ .filter_fc = -3986, .atten_cb = -120, .pan = 200, .coarse = -12 };
     applyPresetRelToGens(&g, r);
-    try std.testing.expectEqual(@as(i16, 9514), g.filter_fc); // 13500 − 3986
-    try std.testing.expectEqual(@as(i32, 0), g.atten_cb); // −120 钳到 0（不静音、也不提升）
-    try std.testing.expectEqual(@as(i16, 200), g.pan);
+    try std.testing.expectEqual(@as(i32, 9514), g.filter_fc); // 13500 − 3986
+    // 负 attenuation **在合并时已钳到 0**（不能推到最终节点：会让鼓组丧失力度响应，
+    // 见 `Zone.atten_cb` 的注释），所以这里就是最终的 0 dB —— 不做提升。
+    try std.testing.expectEqual(@as(i32, 0), g.atten_cb);
+    try std.testing.expectEqual(@as(i32, 200), g.pan);
     try std.testing.expectEqual(@as(i16, -12), g.coarse);
     // 多个全局 zone → 字段叠加
     var acc = PresetRel{};
     mergeRel(&acc, .{ .filter_fc = -2000 });
     mergeRel(&acc, .{ .filter_fc = -1986 });
-    try std.testing.expectEqual(@as(i16, -3986), acc.filter_fc);
+    try std.testing.expectEqual(@as(i32, -3986), acc.filter_fc);
 }
 
 // ───────────────────── 音色库元数据（扫描/列举用；**不读采样数据**）─────────────────────
@@ -1960,6 +1968,8 @@ pub fn parseMeta(allocator: std.mem.Allocator, src: Src, fallback_name: []const 
     var name_len: usize = 0;
     // §5.1：`ifil` 缺失或 < 2.04 → `sm24` 必须被忽略（与 `parseInner` 同口径）
     var meta_ifil_ok = false;
+    // `smpl`/`sm24` 的长度校验结果（最终 `has_sm24` 在顶层循环之后才算，见函数尾）
+    var meta_sm24_len_ok = false;
     var pdta_block: ?[]u8 = null;
     defer if (pdta_block) |p| allocator.free(p);
     var pdta: []const u8 = &.{};
@@ -2027,7 +2037,10 @@ pub fn parseMeta(allocator: std.mem.Allocator, src: Src, fallback_name: []const 
                     }
                     const frames = smpl_bytes / 2;
                     const len_ok = sm24_bytes == frames or (frames % 2 == 1 and sm24_bytes == frames + 1);
-                    meta.has_sm24 = sm24_bytes > 0 and len_ok and meta_ifil_ok;
+                    // ⚠ 只记下长度校验结果，**循环结束后**再结合 `ifil` 定论：规范里 `INFO` 总在前面，
+                    // 但脏文件可能把 `sdta` 放前面 → 当场判定会读到还没解析的 `ifil`
+                    // （也会与裸 `INFO` 容错分支的判定不一致）。
+                    meta_sm24_len_ok = sm24_bytes > 0 and len_ok;
                 } else if (std.mem.eql(u8, &lt, "pdta")) {
                     // pdta 通常几十 KB～几 MB：整段读（上限 32 MiB 防御）
                     const n: usize = @intCast(@min(sz - 4, 32 * 1024 * 1024));
@@ -2074,6 +2087,10 @@ pub fn parseMeta(allocator: std.mem.Allocator, src: Src, fallback_name: []const 
             meta.sample_rate = if (sr == 0) 44100 else sr;
         }
     }
+
+    // §5.1/§6.2：`sm24` 的最终判定放在顶层循环之后——与 `ifil` 的扫描顺序解耦，
+    // 也与 `parseInner` 同口径（`ifil >= 2.04` + 长度精确为 `n` 或奇数帧 `n+1`）。
+    meta.has_sm24 = meta_sm24_len_ok and meta_ifil_ok;
 
     const final_name = if (name_len > 0) name_buf[0..name_len] else fallback_name;
     meta.name = allocator.dupe(u8, final_name) catch return ParseError.OutOfMemory;
@@ -2155,35 +2172,43 @@ test "sf2: 采样/循环偏移生成器必须接受**负值**（fine 与 coarse 
     try std.testing.expectEqual(@as(i64, 2 * 32768 + 100), offOf(g.end_addrs_off, g.end_addrs_coarse));
 }
 
-test "sf2: 效果 send 解析——instrument 级 + preset 级**相加**（§8.5），钳 0..1000" {
+test "sf2: 效果 send 解析——instrument 级 + preset 级**相加**（§8.5），合并期钳 0..1000" {
     // 真实字体：Timbres of Heaven 0:29 电吉他的 C4 层
     //   preset 全局 zone: reverb=250 / chorus=50；inst[71] 层: reverb=+70 / chorus=+50
     //   → 合计 reverb=320 / chorus=100（= 32% / 10%）
     var g = ZoneGens{};
     applyGen(&g, .reverb_send, .{ .lo = 70, .hi = 0 }); // instrument 级
     applyGen(&g, .chorus_send, .{ .lo = 50, .hi = 0 });
-    try std.testing.expectEqual(@as(i16, 70), g.reverb_send);
-    try std.testing.expectEqual(@as(i16, 50), g.chorus_send);
-    // preset 级（相对量）相加
+    try std.testing.expectEqual(@as(i32, 70), g.reverb_send);
+    try std.testing.expectEqual(@as(i32, 50), g.chorus_send); // preset 级（相对量）相加
     var r = PresetRel{};
     applyPresetRel(&r, .reverb_send, .{ .lo = 250, .hi = 0 });
     applyPresetRel(&r, .chorus_send, .{ .lo = 50, .hi = 0 });
     applyPresetRelToGens(&g, r);
-    try std.testing.expectEqual(@as(i16, 320), g.reverb_send);
-    try std.testing.expectEqual(@as(i16, 100), g.chorus_send);
-    // 越界钳制（规范范围 0..100%）
+    try std.testing.expectEqual(@as(i32, 320), g.reverb_send);
+    try std.testing.expectEqual(@as(i32, 100), g.chorus_send);
+    // 越界钳制（规范范围 0..100%）：**相加后**钳，不是在 `applyGen` 读 inst 时就钳
     var g2 = ZoneGens{};
-    applyGen(&g2, .reverb_send, .{ .lo = 0xFF, .hi = 0xFF }); // -1 → 钳 0
-    try std.testing.expectEqual(@as(i16, 0), g2.reverb_send);
+    applyGen(&g2, .reverb_send, .{ .lo = 0xFF, .hi = 0xFF }); // -1（inst 级不钳）
+    try std.testing.expectEqual(@as(i32, -1), g2.reverb_send);
+    applyPresetRelToGens(&g2, .{}); // 加上空的 preset 相对量 → 钳 0
+    try std.testing.expectEqual(@as(i32, 0), g2.reverb_send);
     var g3 = ZoneGens{};
     var r3 = PresetRel{};
     applyPresetRel(&r3, .reverb_send, .{ .lo = 0xE8, .hi = 0x03 }); // 1000
     applyGen(&g3, .reverb_send, .{ .lo = 0xE8, .hi = 0x03 }); // 1000
     applyPresetRelToGens(&g3, r3);
-    try std.testing.expectEqual(@as(i16, 1000), g3.reverb_send); // 相加后钳到 1000
+    try std.testing.expectEqual(@as(i32, 1000), g3.reverb_send); // 相加后钳到 1000
+    // preset 负值抵消 inst 正值是合法用法（inst 200 + preset −120 = 80），不能被吃掉
+    var g4 = ZoneGens{};
+    applyGen(&g4, .reverb_send, .{ .lo = 200, .hi = 0 });
+    var r4 = PresetRel{};
+    applyPresetRel(&r4, .reverb_send, .{ .lo = 0x88, .hi = 0xFF }); // -120
+    applyPresetRelToGens(&g4, r4);
+    try std.testing.expectEqual(@as(i32, 80), g4.reverb_send);
 }
 
-test "sf2: 负的 initialAttenuation → 钳到 0（不提升、也不当成 -144 dB 静音）" {
+test "sf2: 负的 initialAttenuation → 合并时钳到 0（不提升、也不当成 -144 dB 静音）" {
     var g = ZoneGens{};
     applyGen(&g, .initial_attenuation, .{ .lo = 0x88, .hi = 0xFF }); // -120
     try std.testing.expectEqual(@as(i32, -120), g.atten_cb); // 生成器本身有符号保留
@@ -2191,7 +2216,7 @@ test "sf2: 负的 initialAttenuation → 钳到 0（不提升、也不当成 -14
     applyPresetRel(&r, .initial_attenuation, .{ .lo = 0x74, .hi = 0xFF }); // -140（preset 全局 zone）
     applyPresetRelToGens(&g, r);
     try std.testing.expectEqual(@as(i32, 0), g.atten_cb); // 相加为负 → 钳 0
-    // 正衰减照旧（钳 0..1440 的上限）
+    // 正衰减同样在合并时钳上限 1440
     var g2 = ZoneGens{};
     applyGen(&g2, .initial_attenuation, .{ .lo = 0x10, .hi = 0x27 }); // 10000 cB（越界）
     const r2 = PresetRel{};
