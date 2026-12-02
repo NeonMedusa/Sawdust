@@ -3935,9 +3935,10 @@ pub const Sf2Voice = struct {
     vol_mul: f32 = 1.0,
     vol_mul_step: f32 = 0,
     vol_mul_target: f32 = 1.0,
-    /// 力度 → 截止的默认调制器结果（§8.4.2：−2400 音分 × (1 − vel/127)）
-    vel_to_fc: f32 = 0,
-
+    /// 力度/调制器求和后的**总衰减**（cB，已钳 [0,1440]）。
+    /// `amp` 里已经包含了它对应的静态增益；留着原始 cB 是为了给 `modLfoToVolume` 一个
+    /// **只衰减不提升的天花板**（§9.1.4：最终增益级在衰减域工作）。
+    atten_cb: f32 = 0,
     // ── 低通滤波（TPT SVF；系数按子块重算）──
     fc_base: f32 = 13500, // 绝对音分（已含力度默认调制）
     q_cb: f32 = 0,
@@ -3949,6 +3950,11 @@ pub const Sf2Voice = struct {
     filt_on: bool = false,
     ic1: f32 = 0,
     ic2: f32 = 0,
+    /// 是否已经发生过**至少一次**循环折返。
+    /// Catmull-Rom 在循环左边界要把左邻居换成 `loop_r`，但**首次**从起音段踏入 `loop_l`
+    /// 时真实的上一个样本还是 `loop_l − 1`（信号连续）——那里用 `loop_r` 会给
+    /// 不做边界平滑的脏字体添 1 帧毛刺。折返过一次之后才换成 `loop_r`。
+    has_wrapped: bool = false,
 
     /// 抢音组（§8.1.2 #57；0 = 不参予）
     excl: u8 = 0,
@@ -4186,8 +4192,8 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             // release 同样是固定斜率 100 dB / release 时间（从当前电平起算）
             .release_mul = std.math.pow(f32, 10.0, -(100.0 / std.math.clamp(z.env_release * std.math.pow(f32, 2.0, mod_release / 1200.0), 0.001, 101.6)) / 20.0 / sr),
             .amp = atten_gain * sf2_voice_gain,
-            .rev_send = @as(f32, @floatFromInt(z.reverb_send)) / 1000.0,
-            .cho_send = @as(f32, @floatFromInt(z.chorus_send)) / 1000.0,
+            .rev_send = @as(f32, @floatFromInt(std.math.clamp(z.reverb_send, 0, 1000))) / 1000.0,
+            .cho_send = @as(f32, @floatFromInt(std.math.clamp(z.chorus_send, 0, 1000))) / 1000.0,
             .pan_l = bg[0],
             .pan_r = bg[1],
             .loop_l = loop_l,
@@ -4201,6 +4207,7 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             .note_seq = my_note_seq,
             .zone_release = std.math.clamp(z.env_release * std.math.pow(f32, 2.0, mod_release / 1200.0), 0.001, 101.6),
             .sr = sr,
+            .atten_cb = atten_cb,
 
             // ── 调制包络（与音量包络同构；速率是“每秒”，延迟/保持是秒）──
             .mod_stage = if (z.mod_env_delay > 0.0) .delay else .attack,
@@ -4229,7 +4236,6 @@ pub fn sf2NoteOn(engine: *Engine, params: *Params, i: usize, pitch: u8, velocity
             .vib_lfo_to_pitch = @floatFromInt(z.vib_lfo_to_pitch),
 
             // ── 滤波 ──
-            .vel_to_fc = 0, // 已由默认调制器 #8 在 `mod_fc` 里叠加进 `fc_base`
             .fc_base = fc_base,
             .q_cb = std.math.clamp(@as(f32, @floatFromInt(z.filter_q_cb)) + mod_q, 0.0, 960.0),
 
@@ -4338,6 +4344,7 @@ pub fn mixSf2(
                 if (v.pos >= lr1) {
                     const loop_len: f64 = @floatFromInt(v.loop_r - v.loop_l + 1);
                     while (v.pos >= lr1) v.pos -= loop_len;
+                    v.has_wrapped = true;
                     const ll: f64 = @floatFromInt(v.loop_l);
                     if (v.pos < ll) v.pos = ll;
                 }
@@ -4366,7 +4373,7 @@ pub fn mixSf2(
                 const ll = v.loop_l;
                 const lr = v.loop_r;
                 const llen = lr - ll + 1;
-                if (pos_i == ll) im1 = lr; // 循环左边界：前一个样本 = 循环末尾（含 ll == 0 的情形）
+                if (pos_i == ll) im1 = if (v.has_wrapped or ll == 0) lr else pos_i - 1; // 首次进入循环仍取真实左邻
                 if (ip1 > lr) ip1 = ll + (ip1 - lr - 1) % llen;
                 if (ip2 > lr) ip2 = ll + (ip2 - lr - 1) % llen;
             } else {
@@ -4507,6 +4514,18 @@ inline fn sf2EnterRelease(v: *Sf2Voice, seconds: f32) void {
 /// 副作用：热字体更容易削顶（我们在 `sf2_voice_gain = 1.0` 时实测 `worst_peak` 已 2.49），
 /// 且会改变**力度层/叠层之间**的相对配比（各层静态衰减不同时打折后比例会变）。
 pub const sf2_atten_scale: f32 = 1.0;
+
+/// 低通滤波器 Q 的 **Butterworth 偏置**（源码开关，dB；不进 UI、不进存档）。
+///
+/// 规范 §8.1.2 #9 自相矛盾，两句话无法同时满足：
+/// - 例子：`q_cb = 100` 时峰值比 DC 高 **10 dB**、DC 比统一增益低 5 dB（→ 峰值 = +5 dB）；
+/// - 同段：`q_cb = 0` 时“不共振，截止处增益**可能小于 0**”。
+///
+/// `Q = 10^(q/200)` 能满足例子，但 q=0 会得到 `Q = 1.0` → 截止处 **+1.25 dB 鼓包**（并不“平”）。
+/// 默认取**后半句**：减 3.01 dB 让 q=0 精确落到 `Q = 0.7071`（最大平坦），代价是高 Q 时
+/// 峰值比规范例子少 3.01 dB。想听规范例子的口径就把这里改成 `0.0`。
+/// `filt_dc` 始终按规范的“DC 减少一半指定增益”（−q_cb/20 dB），**不随这个开关变**。
+pub const sf2_q_butterworth_db: f32 = 3.01;
 
 /// 力度→振幅曲线 / 力度→滤波截止的开关已**移到 `sf2_mod.zig`**（`velocity_squared` / `vel_to_fc`）：
 /// 这两条现在是**默认调制器表**里的条目（#48 / #8），字体可以用 `imod` 同键覆盖它们。
@@ -4649,6 +4668,57 @@ test "audio: SF2 声像律（§9.1.5 等功率；|pan| ≥ 500 硬声像）" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), hard_r[1], 1e-4);
 }
 
+test "audio: SF2 modLfoToVolume——只能减少衰减，不得把总增益推过 0 dB（§9.1.4）" {
+    // 最终增益级在**衰减域**工作：LFO 正半周的效果是“少衰减一点”，而不是“正向放大”。
+    // 以前直接乘 `10^(cB/200)`：本来就没衰减（atten 0 dB）的音色会被 LFO 推到 0 dB 以上 → 叠层削顶。
+    // 这里用 +960 cB（规范上限）的 LFO：因为衰减预算就是 0，输出必须与 vol_cb = 0 时**完全一样**。
+    const alloc = std.testing.allocator;
+    const frames: usize = 2048;
+    const make = struct {
+        fn f(a: std.mem.Allocator, vol_cb: i16) ![]f32 {
+            var samples: [512]i16 = @splat(9000);
+            const zones = [_]sf2.Zone{.{
+                .start = 0,
+                .end = 511,
+                .loop_start = 0,
+                .loop_end = 511,
+                .modes = 1,
+                .sample_rate = 48000,
+                .root_key = 60,
+                .env_attack = 0.001,
+                .env_sustain = 1.0,
+                .filter_fc = 13500,
+                .mod_lfo_to_vol_cb = vol_cb,
+                .mod_lfo_freq_hz = 5.0,
+            }};
+            var params = Params{};
+            try params.initCapacity(a, 1, 1, 0);
+            defer params.deinit(a);
+            params.sample_rate = 48000;
+            var engine = Engine{ .params = &params };
+            engine.allocator = a;
+            try engine.setCapacity(1, 1, 0);
+            defer engine.deinit();
+            var table = sf2.Table{ .allocator = a, .zones = @constCast(&zones), .samples = &samples };
+            params.instrument_kind[0].store(4, .monotonic);
+            params.instrument_sf2_table[0].store(@ptrCast(&table), .release);
+            sf2NoteOn(&engine, &params, 0, 60, 127, 0.5, 0);
+            const out = try a.alloc(f32, frames * 2);
+            @memset(out, 0);
+            mixSf2(&engine, &params, out.ptr, frames * 2, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+            return out;
+        }
+    }.f;
+
+    const flat = try make(alloc, 0);
+    defer alloc.free(flat);
+    const trem = try make(alloc, 960);
+    defer alloc.free(trem);
+    var max_diff: f32 = 0;
+    for (flat, trem) |x, y| max_diff = @max(max_diff, @abs(x - y));
+    try std.testing.expect(max_diff < 1e-6);
+}
+
 test "audio: SF2 块长无关——宿主分块不是 32 帧的整数倍时，输出必须与大块一致（回归：局部插值变量跨越块边界被重置）" {
     // 回归：`pitch_mul`/`vol_mul` 曾是 `mixSf2` 的局部变量。宿主把长渲染切成短块（事件切分）时，
     // 一次调用会在调制子块**中途**返回，下次进来 `mod_sub_left > 0` 不重算调制 → 倍率弹回 1.0
@@ -4675,8 +4745,7 @@ test "audio: SF2 块长无关——宿主分块不是 32 帧的整数倍时，�
 
     const frames: usize = 4096;
     const start = struct {
-        fn f(a: std.mem.Allocator, engine: *Engine, params: *Params, table: *sf2.Table) !void {
-            _ = a;
+        fn f(engine: *Engine, params: *Params, table: *sf2.Table) void {
             params.instrument_kind[0].store(4, .monotonic);
             params.instrument_sf2_table[0].store(@ptrCast(table), .release);
             sf2NoteOn(engine, params, 0, 60, 100, 0.5, 0);
@@ -4696,7 +4765,7 @@ test "audio: SF2 块长无关——宿主分块不是 32 帧的整数倍时，�
         try engine.setCapacity(1, 1, 0);
         defer engine.deinit();
         var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
-        try start(alloc, &engine, &params, &table);
+        start(&engine, &params, &table);
         // 一次 4096 帧
         mixSf2(&engine, &params, big.ptr, frames * 2, 0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
     }
@@ -4714,7 +4783,7 @@ test "audio: SF2 块长无关——宿主分块不是 32 帧的整数倍时，�
         try engine.setCapacity(1, 1, 0);
         defer engine.deinit();
         var table = sf2.Table{ .allocator = alloc, .zones = @constCast(&zones), .samples = &samples };
-        try start(alloc, &engine, &params, &table);
+        start(&engine, &params, &table);
         // 故意切成不是 32 的整数倍的小块（含 1 帧块）：7/13/1/29/5/11…
         const pat = [_]usize{ 7, 13, 1, 29, 5, 11, 19, 3 };
         var done: usize = 0;
@@ -5001,7 +5070,6 @@ test "audio: SF2 24-bit（`sm24`）——高 16 位全 0 时靠低 8 位也要�
     var hi: [64]i16 = @splat(0);
     var lo: [64]u8 = @splat(0);
     for (&lo, 0..) |*s, k| s.* = if ((k / 4) % 2 == 0) 0xFF else 0x00;
-    _ = &hi;
     var zones = [_]sf2.Zone{.{
         .start = 0,
         .end = 63,
@@ -5151,6 +5219,8 @@ inline fn centsToRatio(cents: f32) f32 {
 /// 推进一个子块（`dt` 秒）：调制包络 / 两个 LFO / 滤波系数，并算出下一边界的目标倍率
 fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
     // ① 调制包络（每秒速率 × 秒）
+    // `_now` = 子块起点（下面①会把 `mod_lvl` 推到 t+dt）：滤波要用**与 LFO 同一个时刻**的值。
+    const mod_lvl_now = v.mod_lvl;
     switch (v.mod_stage) {
         .delay => {
             v.mod_delay_left -= dt;
@@ -5190,7 +5260,6 @@ fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
     // ⚠ 以前先推进一次再在 ③ 里又用 `phase + hz*dt` 预测，等于把“终点”算成了 t+2dt（超前一个子块），
     // 且第一个子块从 1.0 直接跳到 t+2dt 的值 → 起音处颤音斜率翻倍。
     const mod_lfo_now = v.mod_lfo_val;
-    const vib_lfo_now = v.vib_lfo_val;
     if (v.mod_lfo_delay_left > 0) {
         v.mod_lfo_delay_left -= dt;
         v.mod_lfo_val = 0;
@@ -5217,14 +5286,17 @@ fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
         v.mod_lfo_to_pitch * mod_lfo_next + v.vib_lfo_to_pitch * vib_lfo_next;
     v.pitch_mul_target = centsToRatio(cents_next);
 
-    // ⑤ 音量（modLfoToVolume，cB）
+    // ⑤ 音量（modLfoToVolume，cB）——**只衰减不提升**：
+    // §9.1.4 的最终增益级在衰减域工作（总衰减 ≥ 0 dB）。LFO 正半周的效果是**减少衰减**，
+    // 所以先把它从总衰减里减掉再钳 [0,1440]，而不是直接乘一个可能 >1 的倍率
+    // （以前 `10^(cB/200)` 会让本来就没衰减的音色**超出 0 dB** → 叠层削顶）。
     const vol_cb_next = v.mod_lfo_to_vol_cb * mod_lfo_next;
-    _ = vib_lfo_now; // 仅用于音高，音量只用 LFO1
-    // §8.1.2 #13：**正值 = LFO 正半周增大音量**（原来符号反了：+100 cB 会被算成 −10 dB）
-    v.vol_mul_target = std.math.pow(f32, 10.0, vol_cb_next / 200.0);
+    const atten_next = std.math.clamp(v.atten_cb - vol_cb_next, 0.0, 1440.0);
+    // §8.1.2 #13：**正值 = LFO 正半周增大音量**（LFO1 正半周 → 衰减减小）
+    v.vol_mul_target = std.math.pow(f32, 10.0, -(atten_next - v.atten_cb) / 200.0);
 
     // ⑥ 低通滤波：截止 = 基准 + 包络×modEnvToFc + LFO1×modLfoToFc（音分）
-    const fc = std.math.clamp(v.fc_base + v.mod_env_to_fc * v.mod_lvl + v.mod_lfo_to_fc * mod_lfo_now, 1500.0, 13500.0);
+    const fc = std.math.clamp(v.fc_base + v.mod_env_to_fc * mod_lvl_now + v.mod_lfo_to_fc * mod_lfo_now, 1500.0, 13500.0);
     // 规范的旁路判据：截止 ≥ 20 kHz 且无谐振 → 滤波器对信号无影响
     if (fc >= 13499.0 and v.q_cb <= 0.0) {
         // 旁路时顺手清掉 SVF 状态：调制把截止扫上去再扫回来时，残留的 ic1/ic2
@@ -5241,7 +5313,7 @@ fn updateSf2Mod(v: *Sf2Voice, sr: f32, dt: f32) void {
     // §8.1.2 #9：`initialFilterQ`（cB）= 截止处共振峰比 **DC 增益** 高多少 dB。
     // 2 阶低通在单位 DC 增益下 |H(jωc)| = Q ⇒ Q = 10^((cB/10 − 3.01)/20)：减去 Butterworth 的
     // 3.01 dB 偏置，cB = 0 时得到 Q ≈ 0.7071（最大平坦、无共振）而不是 1.0（已有 +1.25 dB 鼓包）。
-    const q = std.math.pow(f32, 10.0, (v.q_cb * 0.1 - 3.01) / 20.0);
+    const q = std.math.pow(f32, 10.0, (v.q_cb * 0.1 - sf2_q_butterworth_db) / 20.0);
     const k = 1.0 / @max(0.5, q);
     v.filt_a1 = 1.0 / (1.0 + g * (g + k));
     v.filt_a2 = g * v.filt_a1;

@@ -104,10 +104,13 @@ pub const Modulator = struct {
         return a.src == b.src and a.dest == b.dest and a.amt_src == b.amt_src and a.transform == b.transform;
     }
 
-    /// 解析期过滤（§8.2.1/§8.2.4/§8.3）：不合法就忽略**整条**调制器。
+    /// 合并期过滤（§8.2.1/§8.2.4/§8.3）：不合法就忽略**整条**调制器。
+    /// 为什么不在解析期就丢：`parseMods` 必须与原始记录 **1:1 对齐**，否则 `wModNdx`
+    /// 切片会错位（丢一条就会把后面所有 zone 的调制器整体前移）。
     /// 注：`src == 0`（No Controller）是**合法源**（输出常量 1.0），不能当终止符。
     pub fn valid(self: Modulator) bool {
         if ((self.dest & 0x8000) != 0) return false; // 链接调制器
+        if (!destOk(self.dest)) return false; // 目标必须是能调制的生成器
         if (self.transform != 0 and self.transform != 2) return false; // 只支持 Linear / Absolute
         const s = Src.decode(self.src);
         if (!s.curve.known()) return false;
@@ -118,6 +121,32 @@ pub const Modulator = struct {
         return true;
     }
 };
+
+/// 合法调制目标（§8.1.1：目标只能是能影响声音的生成器）。
+///
+/// 用**白名单**而不是“排除几个”：现在这些非法目标本来就会被 `sf2NoteOn` 的 `switch` 忽略，
+/// 对声音**零影响**；但接 CC 通路后，非法 `imod` 若留在 `Program.mods` 里，会参与 §9.5.1 的
+/// 四元组匹配（同键的 preset 调制器会与它“相加”），到时候就是真 bug 了。现在定死成本最低。
+///
+/// **放行**：§8.1.2 的音频参数类（`#5–#13`、`#15–#40` 除保留号）+ 采样偏移类
+/// （`#0–#4`、`#12`、`#45`、`#50`；钢琴/鼓组真的用力度调 `#0` 裁音头）+ 调音类（`#51/#52`，
+/// 用 `modEnv → coarseTune` 做音高扫频是真实写法）。
+/// **拦掉**：结构类（`#41 instrument`、`#43 keyRange`、`#44 velRange`、`#46 keynum`、`#47 velocity`、
+/// `#53 sampleID`、`#54 sampleModes`、`#57 exclusiveClass`、`#58 overridingRootKey`、`#60 endOper`）、
+/// 保留/未定义号（`#14`、`#18–#20`、`#42`、`#49`、`#55`、`#59`）与超出 §8.1.2 表的编号。
+fn destOk(dest: u16) bool {
+    return switch (dest) {
+        // 采样/循环偏移（含 coarse 版）
+        0, 1, 2, 3, 4, 12, 45, 50 => true,
+        // 音高/滤波/音量/包络/LFO/力度-键号缩放/衰减/发送/调音
+        5, 6, 7, 8, 9, 10, 11, 13 => true,
+        15, 16, 17 => true,
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 => true,
+        33, 34, 35, 36, 37, 38, 39, 40 => true,
+        48, 51, 52, 56 => true,
+        else => false,
+    };
+}
 
 /// **力度→振幅曲线**开关（源码常量）：
 /// - `true`  = 规范凹曲线（§8.4.1 concave，默认调制器 #48 amount = 960 cB）→ 振幅 ∝ (v/127)²
