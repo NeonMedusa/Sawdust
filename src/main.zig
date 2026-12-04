@@ -1985,7 +1985,7 @@ fn loadVst3Preset(app: *App, io: std.Io, intent: PresetIntent, cat: usize, choic
             var sbuf2: [preset_mod.max_name_len + 96]u8 = undefined;
             const src = if (is_default) label else (std.fmt.bufPrint(&sbuf2, "{s}/{s}", .{ label, patch_name }) catch label);
             if (!app.kitLayerAddVst3(ref.instrument, ref.pitch, path, src)) {
-                app.setToastWith("添加失败（层数已满？上限 {d}）", .{audio.kit_max_layers});
+                app.setToastWith("添加失败（层数已满：槽位 {d}）", .{audio.kit_max_layers});
                 return;
             }
             if (has_state) {
@@ -2415,7 +2415,7 @@ fn createInstrumentChoice(app: *App, plugin: []const u8, file: ?*const preset_mo
 /// 鼓垫**加一个乐器**（层 = 乐器槽）
 fn addLayerChoice(app: *App, ref: PresetIntent.KitPadRef, patch: ?*const persist.SavedSynth, src: []const u8) void {
     if (!app.kitLayerAdd(ref.instrument, ref.pitch, patch, src)) {
-        app.setToastWith("添加失败（层数已满？上限 {d}）", .{audio.kit_max_layers});
+        app.setToastWith("添加失败（层数已满：槽位 {d} / 减法层 {d}）", .{ audio.kit_max_layers, audio.kit_max_synth_layers });
         return;
     }
     app.commitHistory("添加乐器");
@@ -4423,12 +4423,17 @@ fn dropAsStyles(app: *App, paths: []const []u8) usize {
     app.commitHistory("拖入音频样式");
     return created;
 }
-/// 扩展名是不是音频（与「+ 采样」对话框的过滤器同一份列表）。
+/// 扩展名是不是**导入**支持的音频（与「+ 采样」对话框的过滤器同一份列表）。
+///
+/// ⚠ 与**导出**格式表不同：导入只依赖 miniaudio 的解码器——wav/flac/mp3 内置，
+/// ogg-vorbis 靠我们 vendored 的 `libs/stb/stb_vorbis.c`（miniaudio 只在
+/// `STB_VORBIS_INCLUDE_STB_VORBIS_H` 定义时才编进 Vorbis 后端），
+/// **opus 仍不支持**（要 libopus），所以不在表里。
 /// 鼓组落点先筛一遭：`kitLayerAddSampler` 对解不了的文件**也会加一个 `load_failed` 层**，
 /// 拖个 .sf2/.mid 进去会留下一个坏层。
 fn isAudioPath(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
-    for ([_][]const u8{ ".wav", ".flac", ".mp3", ".ogg", ".opus" }) |e| {
+    for ([_][]const u8{ ".wav", ".flac", ".mp3", ".ogg" }) |e| {
         if (std.ascii.eqlIgnoreCase(ext, e)) return true;
     }
     return false;
@@ -4463,7 +4468,7 @@ fn handleDroppedFiles(app: *App, win: *window.Window, px: i32, py: i32, scr_w: i
             app.commitHistory("拖入采样层");
             app.setToastWith("已向垫 {d} 添加 {d} 个采样层", .{ pitch, added });
         } else {
-            app.setToast("添加失败（非音频文件/层数已满/采样加载失败）");
+            app.setToastWith("添加失败（非音频文件 / 层数已满：槽位 {d} / 采样读不出来）", .{audio.kit_max_layers});
         }
         return;
     }
@@ -4533,20 +4538,21 @@ fn applySf2Path(app: *App, index: usize, path: []const u8) void {
 }
 
 /// 把选到的采样装到鼓垫（换采样 / 新增层）
+/// 注：两者现在都是**异步**的（采样解码在 worker 上）——返回 true 只代表“已接受，导入中”。
 fn applySamplePath(app: *App, instrument: i32, pitch: u8, layer: ?usize, path: []const u8) void {
     if (layer) |li| {
         if (app.kitSamplerSetSample(instrument, pitch, li, path)) {
             app.commitHistory("更换采样");
-            app.setToast("已更换采样");
+            app.setToast("正在导入采样…（完成后自动生效）");
         } else {
             app.setToast("采样加载失败（格式不支持/文件过大）");
         }
     } else {
         if (app.kitLayerAddSampler(instrument, pitch, path)) {
             app.commitHistory("添加采样层");
-            app.setToast("已添加采样层 — 层行 [编辑] 打开采样器窗口");
+            app.setToast("已添加采样层（后台导入中）— 层行 [编辑] 打开采样器窗口");
         } else {
-            app.setToast("添加失败（层数已满/采样加载失败）");
+            app.setToastWith("添加失败（层数已满：槽位 {d} / 采样读不出来）", .{audio.kit_max_layers});
         }
     }
 }
@@ -6199,6 +6205,7 @@ test {
     _ = @import("view_synth.zig");
     _ = @import("view_mixer.zig");
     _ = @import("view_panels.zig");
+    _ = @import("view_drumkit.zig");
     _ = @import("vst_scan.zig");
     _ = @import("sched_stress.zig");
     _ = @import("snapshot.zig"); // A1：Pull 快照与 gatherRange 的逐事件对拍

@@ -3586,8 +3586,10 @@ pub const App = struct {
                     var path_buf2: [1024]u8 = undefined;
                     const resolved = self.resolveAudioPath(sl.asset_path, &path_buf2) orelse sl.asset_path;
                     layer.setAssetPath(resolved);
-                    layer.asset_idx = self.loadAudioAsset(resolved) orelse -1;
-                    layer.load_failed = layer.asset_idx < 0;
+                    // **异步解码**（与拖入同一套 worker）：层先以“导入中”出现，
+                    // 完成后再挂资产 —— 打开含大量采样层的工程不再“未响应”。
+                    layer.asset_idx = -1;
+                    layer.importing = true;
                     layer.trim_start = sl.trim_start;
                     layer.trim_len = sl.trim_len;
                     layer.speed = if (sl.speed > 0) sl.speed else 1.0;
@@ -3651,7 +3653,18 @@ pub const App = struct {
                     if (layer.plugin) |pl| self.retirePlugin(pl);
                     layer.clearPendingState(self.allocator);
                     self.allocator.free(src);
+                    continue;
                 };
+                // 采样层：**读完档案就触发异步导入**（不在这里解码；工程打开瞬完）
+                if (kind == .sampler) {
+                    const inst_uid2: u32 = self.instruments.items[@intCast(inst_idx orelse 0)].uid;
+                    const ok = self.audioImportAsyncFor(layer.assetPath(), .{ .kit_layer = .{ .instrument_uid = inst_uid2, .layer_uid = layer.uid } });
+                    if (!ok) {
+                        const ly = &pad.layers.items[pad.layers.items.len - 1];
+                        ly.importing = false;
+                        ly.load_failed = true;
+                    }
+                }
             }
             kit.pads.append(self.allocator, pad) catch {
                 self.deinitPadContents(&pad);
@@ -4398,13 +4411,14 @@ pub const App = struct {
 
     /// 给垫加一层（从预设副本或空层）。`saved` = 层参数（null = 默认空音色）。
     /// `source` = 来源预设名（`分类/名字`；空 = 手调）。返回 false = 失败。
-    /// 注：上限是**全组总层数**（音频侧槽位数 `audio.kit_max_layers`）——
-    /// 一个垫的多层占多个槽位。
+    /// 注：容量有**两道**——槽位（`audio.kit_max_layers`，所有层共用，128）与
+    /// **减法合成池**（`audio.kit_max_synth_layers`，只有减法层占，16——每层 9.6 KB 声部池）。
     pub fn kitLayerAdd(self: *App, inst_idx: i32, pitch: u8, saved: ?*const persist.SavedSynth, source: []const u8) bool {
         if (inst_idx < 0 or inst_idx >= @as(i32, @intCast(self.instruments.items.len))) return false;
         const inst = &self.instruments.items[@intCast(inst_idx)];
         const kit0 = inst.kit orelse return false;
-        if (kit0.totalLayers() >= @import("audio.zig").kit_max_layers) return false;
+        if (kit0.totalLayers() >= audio.kit_max_layers) return false;
+        if (kit0.countKind(.subtractive) >= audio.kit_max_synth_layers) return false;
         const pad = self.kitPadEnsure(inst_idx, pitch) orelse return false;
         const lp = self.allocator.create(synth.SynthParams) catch return false;
         lp.* = .{};
@@ -4424,7 +4438,7 @@ pub const App = struct {
         if (inst_idx < 0 or inst_idx >= @as(i32, @intCast(self.instruments.items.len))) return false;
         const inst = &self.instruments.items[@intCast(inst_idx)];
         const kit0 = inst.kit orelse return false;
-        if (kit0.totalLayers() >= @import("audio.zig").kit_max_layers) return false;
+        if (kit0.totalLayers() >= audio.kit_max_layers) return false;
         const pad = self.kitPadEnsure(inst_idx, pitch) orelse return false;
         const lp = self.allocator.create(synth.SynthParams) catch return false;
         lp.* = .{};
@@ -4490,7 +4504,7 @@ pub const App = struct {
             for (pad.layers.items, 0..) |_, li| {
                 if (pad.pitch == pitch and li == layer_idx) return slot;
                 slot += 1;
-                if (slot >= @import("audio.zig").kit_max_layers) return null;
+                if (slot >= audio.kit_max_layers) return null;
             }
         }
         return null;
@@ -4615,7 +4629,70 @@ pub const App = struct {
         return null;
     }
 
+    /// 把已有资产挂到目标（路径去重命中 / `finalizeImport` 共用）。
+    /// `ai < 0` = 导入失败（鼓组层标 `load_failed` 并退出“导入中”）。
+    /// 注：**不动 `dirty`**——资产是运行时数据，且播放表每帧重建（`main` 里 `rebuildAudioTable`）；
+    /// 否则刚打开工程时后台导入收尾会把“已保存”误标成已修改。
+    fn attachAssetToTarget(self: *App, target: audio_import.Target, ai: i32) void {
+        switch (target) {
+            .style => |si| {
+                if (si < self.audio_styles.items.len) self.audio_styles.items[si].asset = ai;
+            },
+            .kit_layer => |kl| {
+                const ii = self.instrumentIndexByUid(kl.instrument_uid) orelse return;
+                const loc = self.kitLayerByUid(ii, kl.layer_uid) orelse return;
+                const ly = &self.instruments.items[ii].kit.?.pads.items[loc.pad].layers.items[loc.layer];
+                ly.asset_idx = ai;
+                ly.load_failed = ai < 0;
+                ly.importing = false;
+            },
+        }
+    }
+
+    /// **异步导入**一个音频文件并挂到目标（音频样式 / 鼓组采样层）——与播放列表拖入同一套 worker。
+    ///
+    /// 返回 false 仅代表“连文件头都读不到”（调用方当加载失败处理）；真正解码失败会在
+    /// `finalizeImport` 里 toast，**不阻塞 UI**。
+    /// 注：同路径已有资产 → 直接挂；同路径已在排队/进行中 → **挂到那个 job 上**（只解一次）；
+    /// **无 io**（单测 / 异常初始化）→ 退回同步解码，保持确定性（生产环境 io 恒非空）。
+    pub fn audioImportAsyncFor(self: *App, path: []const u8, target: audio_import.Target) bool {
+        if (path.len == 0) return false;
+        if (self.findAssetByPath(path)) |ai| {
+            self.attachAssetToTarget(target, @intCast(ai));
+            return true;
+        }
+        const io = self.io orelse {
+            const ai = self.loadAudioAsset(path) orelse return false;
+            self.attachAssetToTarget(target, ai);
+            return true;
+        };
+        const eng_sr = self.engSampleRate();
+        const hdr = audio_import.Manager.probeFile(path, eng_sr) orelse return false;
+        return self.import_mgr.enqueue(self.allocator, io, path, target, hdr, eng_sr) != null;
+    }
+
+    /// 某个目标此刻的导入进度（未在导入 → null；样式 / 鼓组采样层共用）
+    pub fn importProgressForTarget(self: *const App, target: audio_import.Target) ?f32 {
+        if (!self.import_mgr.started) return null;
+        return self.import_mgr.progressForTarget(target);
+    }
+
+    /// **等导入跑完**（测试 / 同步语义的内部入口）：主循环每帧调 `pollImports`，
+    /// 这里给“必须等资产到位才能断言”的用例一个口子；最多等 `max_ms`。
+    pub fn pumpImports(self: *App, max_ms: u32) void {
+        const io = self.io orelse return;
+        var ms: u32 = 0;
+        while (self.import_mgr.busy() and ms < max_ms) : (ms += 2) {
+            self.pollImports();
+            std.Io.sleep(io, .fromMilliseconds(2), .awake) catch {};
+        }
+        self.pollImports();
+    }
+
     /// 解码音频文件进资产池（按路径去重）。
+    ///
+    /// **只给无 io 兜底 + 测试夹具用**：UI 路径（拖入 / 加层 / 开工程）一律走
+    /// `audioImportAsyncFor`（后台 worker）。
     ///
     /// **P3a**：存解码器**原生格式**（位深 ≤16 / 有损 → `i16`；24·32f / 未知 → `f32`）
     /// 与**原生声道数**（单声道不再强制上混）——内存 2~4×。
@@ -4682,23 +4759,49 @@ pub const App = struct {
         return null;
     }
 
-    /// 新建音频样式（同路径去重；名称缺省 = 文件名）
-    pub fn audioStyleAdd(self: *App, path: []const u8, name: []const u8) ?i32 {
-        if (self.audioStyleFindByPath(path)) |i| return @intCast(i);
+    /// 追加一条音频样式（名字/路径各自 dupe；失败 → null）。
+    /// 三个入口（同步测试版 / 拖入异步 / 开工程）共用这处分配。
+    fn audioStyleAppend(
+        self: *App,
+        name: []const u8,
+        path: []const u8,
+        asset: i32,
+        channel: i32,
+        gain: f32,
+        speed: f32,
+        frames_hint: u64,
+    ) ?usize {
         const a = self.allocator;
-        const nm = if (name.len > 0) name else std.fs.path.basename(path);
-        const nd = a.dupe(u8, nm) catch return null;
+        const nd = a.dupe(u8, name) catch return null;
         const pd = a.dupe(u8, path) catch {
             a.free(nd);
             return null;
         };
-        const ai = self.loadAudioAsset(path) orelse -1;
-        self.audio_styles.append(a, .{ .name = nd, .path = pd, .asset = ai, .channel = 0, .gain = 1.0 }) catch {
+        self.audio_styles.append(a, .{
+            .name = nd,
+            .path = pd,
+            .asset = asset,
+            .channel = channel,
+            .gain = gain,
+            .speed = speed,
+            .frames_hint = frames_hint,
+        }) catch {
             a.free(nd);
             a.free(pd);
             return null;
         };
-        return @intCast(self.audio_styles.items.len - 1);
+        return self.audio_styles.items.len - 1;
+    }
+
+    /// 新建音频样式（同路径去重；名称缺省 = 文件名）。
+    /// **同步版（测试/内部用）**：UI 拖入走 `audioStyleAddAsync`（后台解码）。
+    pub fn audioStyleAdd(self: *App, path: []const u8, name: []const u8) ?i32 {
+        if (self.audioStyleFindByPath(path)) |i| return @intCast(i);
+        const nm = if (name.len > 0) name else std.fs.path.basename(path);
+        const ai = self.loadAudioAsset(path) orelse -1;
+        const hint: u64 = if (ai >= 0) self.audio_assets.items[@intCast(ai)].data.engFrames() else 0;
+        const idx = self.audioStyleAppend(nm, path, ai, 0, 1.0, 1.0, hint) orelse return null;
+        return @intCast(idx);
     }
 
     /// 注入进程 Io（`main` 启动时调用；测试用 `std.testing.io`）
@@ -4721,35 +4824,23 @@ pub const App = struct {
         const io = self.io orelse return null;
         const eng_sr = self.engSampleRate();
         const hdr = audio_import.Manager.probeFile(path, eng_sr) orelse return null;
-        const a = self.allocator;
         const nm = if (name.len > 0) name else std.fs.path.basename(path);
-        const nd = a.dupe(u8, nm) catch return null;
-        const pd = a.dupe(u8, path) catch {
-            a.free(nd);
-            return null;
-        };
-        self.audio_styles.append(a, .{
-            .name = nd,
-            .path = pd,
-            .asset = -1,
-            .channel = 0,
-            .gain = 1.0,
-            .frames_hint = hdr.eng_frames,
-        }) catch {
-            a.free(nd);
-            a.free(pd);
-            return null;
-        };
-        const idx = self.audio_styles.items.len - 1;
+        // 池里已有同路径资产（先导入过）→ 直接挂，不入队
+        const existing: i32 = if (self.findAssetByPath(path)) |ai| @intCast(ai) else -1;
+        const idx = self.audioStyleAppend(nm, path, existing, 0, 1.0, 1.0, hdr.eng_frames) orelse return null;
         // 入队失败：样式保留（asset = -1 → 片段画“音频缺失”），不崩不泄
-        _ = self.import_mgr.enqueue(a, io, path, idx, hdr, eng_sr);
+        if (existing < 0) _ = self.import_mgr.enqueue(self.allocator, io, path, .{ .style = idx }, hdr, eng_sr);
         return @intCast(idx);
     }
 
     /// 该样式是否正在导入 → 返回 0..1 进度（未在导入 → null）
     pub fn styleImportProgress(self: *const App, style: usize) ?f32 {
-        if (!self.import_mgr.started) return null;
-        return self.import_mgr.progressFor(style);
+        return self.importProgressForTarget(.{ .style = style });
+    }
+
+    /// 某鼓组采样层是否正在导入 → 0..1（未在导入 → null）
+    pub fn kitLayerImportProgress(self: *const App, inst_uid: u32, layer_uid: u32) ?f32 {
+        return self.importProgressForTarget(.{ .kit_layer = .{ .instrument_uid = inst_uid, .layer_uid = layer_uid } });
     }
 
     /// 每帧：收尾已结束的导入（done → 过继缓冲；failed → toast）。
@@ -4802,11 +4893,14 @@ pub const App = struct {
                     return;
                 };
                 const ai: i32 = @intCast(self.audio_assets.items.len - 1);
-                if (job.style < self.audio_styles.items.len) self.audio_styles.items[job.style].asset = ai;
+                // 给**每个目标**挂同一份资产（一个 job 可服务多个样式/采样层）
+                for (job.targets.items) |t| self.attachAssetToTarget(t, ai);
             },
             .failed => {
                 // 用 job 记录的原因（打不开 / 解码失败）——比“导入失败”更能定位问题
                 const why = @as(audio_import.FailReason, @fromBackingInt(@intCast(job.fail_reason.load(.acquire)))).text();
+                // 所有目标统一走“挂失败”（                        -1）：鼓组层退出“导入中”并标缺失，样式保持 asset=-1
+                for (job.targets.items) |t| self.attachAssetToTarget(t, -1);
                 self.setToastWith("音频导入失败：{s}（{s}）", .{ std.fs.path.basename(job.path), why });
             },
             else => {},
@@ -5023,11 +5117,16 @@ pub const App = struct {
     }
 
     /// 添加 **采样器层**（一次性原速；v1 不跟随音高）。返回是否成功。
+    /// **采样解码是异步的**（与播放列表拖入同一套 worker）：层即时出现为“导入中”，
+    /// 完成后由 `finalizeImport` 挂上资产——打开含大量采样层的鼓组工程不再卡 UI。
+    /// 返回 false 只代表“连文件头都读不到 / 层数已满”（旧语义：加层失败）。
     pub fn kitLayerAddSampler(self: *App, inst_idx: i32, pitch: u8, path: []const u8) bool {
         if (inst_idx < 0 or inst_idx >= @as(i32, @intCast(self.instruments.items.len))) return false;
         const inst = &self.instruments.items[@intCast(inst_idx)];
         const kit0 = inst.kit orelse return false;
-        if (kit0.totalLayers() >= @import("audio.zig").kit_max_layers) return false;
+        if (kit0.totalLayers() >= audio.kit_max_layers) return false;
+        // **先读文件头**（毫秒级，不分配大缓冲）：读不到就不建层（保持“加失败”的可预期语义）
+        if (audio_import.Manager.probeFile(path, self.engSampleRate()) == null) return false;
         const pad = self.kitPadEnsure(inst_idx, pitch) orelse return false;
         const lp = self.allocator.create(synth.SynthParams) catch return false;
         lp.* = .{};
@@ -5035,33 +5134,55 @@ pub const App = struct {
         var layer = model.DrumLayer{ .kind = .sampler, .params = lp, .gain = 1.0, .source_preset = src };
         layer.uid = self.takeSlotUid();
         layer.setAssetPath(path);
-        layer.asset_idx = self.loadAudioAsset(path) orelse -1;
-        layer.load_failed = layer.asset_idx < 0;
+        layer.asset_idx = -1;
+        layer.importing = true; // 异步解码中
+        const layer_uid = layer.uid;
         pad.layers.append(self.allocator, layer) catch {
             self.retireSynth(lp);
             self.allocator.free(src);
             return false;
         };
+        // 入队失败（OOM / 探针二次失败）→ **回滚刚加的层**（不能留个“永远导不进”的层）
+        if (!self.audioImportAsyncFor(path, .{ .kit_layer = .{ .instrument_uid = inst.uid, .layer_uid = layer_uid } })) {
+            if (pad.layers.pop()) |pl| {
+                self.retireSynth(pl.params);
+                self.allocator.free(pl.source_preset);
+            }
+            self.dirty = true;
+            return false;
+        }
         self.ensureKitSampler(@intCast(inst_idx));
         self.dirty = true;
         return true;
     }
 
-    /// 给已有采样器层换采样（对话框结果）：重置 trim；返回是否加载成功
+    /// 给已有采样器层换采样（对话框结果）：重置 trim。
+    /// **异步**（同 `kitLayerAddSampler`）：返回 false 只代表“头都读不到 / 不是采样层”。
     pub fn kitSamplerSetSample(self: *App, inst_idx: i32, pitch: u8, layer: usize, path: []const u8) bool {
         const ly = self.kitLayerPtr(inst_idx, pitch, layer) orelse return false;
         if (ly.kind != .sampler) return false;
+        if (audio_import.Manager.probeFile(path, self.engSampleRate()) == null) return false;
         ly.setAssetPath(path);
-        ly.asset_idx = self.loadAudioAsset(path) orelse -1;
-        ly.load_failed = ly.asset_idx < 0;
+        ly.asset_idx = -1;
+        ly.load_failed = false;
+        ly.importing = true;
         ly.trim_start = 0;
         ly.trim_len = 0;
         if (self.allocator.dupe(u8, std.fs.path.basename(path))) |nm| {
             self.allocator.free(ly.source_preset);
             ly.source_preset = nm;
         } else |_| {}
+        const inst_uid = self.instruments.items[@intCast(inst_idx)].uid;
+        const layer_uid = ly.uid;
+        if (!self.audioImportAsyncFor(path, .{ .kit_layer = .{ .instrument_uid = inst_uid, .layer_uid = layer_uid } })) {
+            // 入队失败：不留“永远导入中”的层
+            ly.importing = false;
+            ly.load_failed = true;
+            self.dirty = true;
+            return false;
+        }
         self.dirty = true;
-        return ly.asset_idx >= 0;
+        return true;
     }
 
     /// 取/建某乐器的鼓组采样器层状态（惰性；契约：设备暂停窗口内——同 `ensureKitPool`）
@@ -5622,62 +5743,11 @@ pub const App = struct {
     /// - 片段/音符/乐器等内容**立刻**建好 → 时间轴马上可见；
     /// - 音频片段在解码完成前画"载入 N%"（`styleImportProgress`），完成后自动出声；
     /// - `parsed` 的所有权**转移**进来（拷贝完就释放）；`path` 复制一份。
-    /// - 无 io（单测/异常）→ 退回同步解码（保持确定性）。
     pub fn beginProjectLoadAsync(self: *App, parsed: std.json.Parsed(persist.Project), path: ?[]const u8) void {
         const p = parsed.value;
         self.importProjectPrepare(p);
-        const eng_sr = self.engSampleRate();
-        const io_opt = self.io;
-        if (io_opt == null) {
-            for (p.audio_styles) |s| self.importAudioStyleOne(s);
-            self.importProjectBody(p);
-            if (path) |pth| self.setProjectPath(pth);
-            self.resetHistory("打开工程");
-            self.markSaved();
-            parsed.deinit();
-            return;
-        }
-        const io = io_opt.?;
-        const a = self.allocator;
-        // 音频样式：建样式（asset=-1）+ 入队（probe 只读头，毫秒级；失败 → 保持缺失态）
-        for (p.audio_styles) |s| {
-            var path_buf: [1024]u8 = undefined;
-            const resolved = self.resolveAudioPath(s.path, &path_buf) orelse s.path;
-            const nd = a.dupe(u8, s.name) catch continue;
-            const pd = a.dupe(u8, resolved) catch {
-                a.free(nd);
-                continue;
-            };
-            // 已经解过的文件（同一次加载里重复引用/池里已有）→ 直接挂上，不再重复解码
-            var ai: i32 = -1;
-            var hint: u64 = 0;
-            var hdr_opt: ?audio_import.Header = null; // **探测一次就够**（每多探一次就多开一次文件）
-            if (self.findAssetByPath(resolved)) |existing| {
-                ai = @intCast(existing);
-            } else if (audio_import.Manager.probeFile(resolved, eng_sr)) |hdr| {
-                hint = hdr.eng_frames;
-                hdr_opt = hdr;
-            }
-            self.audio_styles.append(a, .{
-                .name = nd,
-                .path = pd,
-                .asset = ai,
-                .channel = s.channel,
-                .gain = s.gain,
-                .speed = s.speed,
-                .frames_hint = hint,
-            }) catch {
-                a.free(nd);
-                a.free(pd);
-                continue;
-            };
-            if (ai < 0) {
-                if (hdr_opt) |hdr| {
-                    const style_idx = self.audio_styles.items.len - 1;
-                    _ = self.import_mgr.enqueue(a, io, pd, style_idx, hdr, eng_sr);
-                }
-            }
-        }
+        // 音频样式：建样式 + 入队（只读文件头，毫秒级）；解码在 worker（无 io → 同步兜底）
+        for (p.audio_styles) |s| self.importAudioStyleOne(s);
         self.importProjectBody(p);
         if (path) |pth| self.setProjectPath(pth);
         self.resetHistory("打开工程"); // 打开 = 新基线（旧历史作废）
@@ -5686,12 +5756,21 @@ pub const App = struct {
         parsed.deinit(); // 内容已拷进 App → 解析数据可立刻释放
     }
 
-    /// 还有多少个音频样式在后台解码（状态栏提示用）
+    /// 还有多少个音频在后台解码（状态栏提示用）：音频样式 + 鼓组采样层
     pub fn audioLoadPending(self: *const App) usize {
         if (!self.import_mgr.started) return 0;
         var n: usize = 0;
         for (0..self.audio_styles.items.len) |i| {
-            if (self.import_mgr.progressFor(i) != null) n += 1;
+            if (self.import_mgr.progressForTarget(.{ .style = i }) != null) n += 1;
+        }
+        for (self.instruments.items) |inst| {
+            const kit = inst.kit orelse continue;
+            for (kit.pads.items) |pad| {
+                for (pad.layers.items) |ly| {
+                    if (!ly.importing) continue;
+                    n += 1;
+                }
+            }
         }
         return n;
     }
@@ -9053,7 +9132,7 @@ pub const App = struct {
                     for (pad.layers.items) |ly| {
                         if (slot == ref.b) return ly.plugin;
                         slot += 1;
-                        if (slot >= @import("audio.zig").kit_max_layers) return null;
+                        if (slot >= audio.kit_max_layers) return null;
                     }
                 }
                 return null;
@@ -11400,7 +11479,7 @@ pub const App = struct {
     }
 
     /// 用存档替换当前工程内容（先清空旧数据）——**同步一条到底**（测试/内部用）。
-    /// 界面里走 `beginProjectLoad()` + 每帧 `stepProjectLoad()`（同一套代码分段执行）。
+    /// 界面里走 `beginProjectLoadAsync`（音频解码在后台；其余内容同一套代码）。
     pub fn importProject(self: *App, p: persist.Project) void {
         self.importProjectPrepare(p);
         for (p.audio_styles) |s| self.importAudioStyleOne(s);
@@ -11431,27 +11510,32 @@ pub const App = struct {
         }
     }
 
-    /// 阶段 2：**单个**音频样式（含同步解码——这是加载最慢的部分；分帧时一次只做一个）
+    /// 阶段 2：**单个**音频样式（只建样式 + 入队；解码在 worker 上）
+    ///
+    /// - 池里已有同路径资产（别的样式/采样层解过）→ 直接挂，不探文件也不解码；
+    /// - 否则探测**一次**文件头：既给 `frames_hint`（解码完成前片段长度就对），也给入队用；
+    /// - 无 io（单测/异常）→ 同步兜底（保持确定性）。
     fn importAudioStyleOne(self: *App, s: persist.SavedAudioStyle) void {
         var path_buf: [1024]u8 = undefined;
         const resolved = self.resolveAudioPath(s.path, &path_buf) orelse s.path;
-        const nd = self.allocator.dupe(u8, s.name) catch return;
-        const pd = self.allocator.dupe(u8, resolved) catch {
-            self.allocator.free(nd);
-            return;
-        };
-        const ai = self.loadAudioAsset(resolved) orelse -1;
-        self.audio_styles.append(self.allocator, .{
-            .name = nd,
-            .path = pd,
-            .asset = ai,
-            .channel = s.channel,
-            .gain = s.gain,
-            .speed = s.speed,
-        }) catch {
-            self.allocator.free(nd);
-            self.allocator.free(pd);
-        };
+        const a = self.allocator;
+        const eng_sr = self.engSampleRate();
+        const existing: i32 = if (self.findAssetByPath(resolved)) |ai| @intCast(ai) else -1;
+        const hdr: ?audio_import.Header = if (existing >= 0) null else audio_import.Manager.probeFile(resolved, eng_sr);
+        const hint: u64 = if (existing >= 0)
+            self.audio_assets.items[@intCast(existing)].data.engFrames()
+        else if (hdr) |h|
+            h.eng_frames
+        else
+            0;
+        const idx = self.audioStyleAppend(s.name, resolved, existing, s.channel, s.gain, s.speed, hint) orelse return;
+        if (hdr) |h| {
+            if (self.io) |io| {
+                _ = self.import_mgr.enqueue(a, io, resolved, .{ .style = idx }, h, eng_sr);
+            } else if (self.loadAudioAsset(resolved)) |real| {
+                self.attachAssetToTarget(.{ .style = idx }, real);
+            }
+        }
     }
 
     /// 阶段 3：其余内宇（片段/音符/乐器/全局设置；毫秒级）
@@ -14569,6 +14653,7 @@ test "app: 音频资产/样式/片段——解码/去重/播放表/撤销/采样
     }
 
     var app = App{ .allocator = alloc };
+    app.io = io; // 导入走异步 worker（需要 io）
     app.sel.song_mode = true; // 音频片段只在 SONG 模式发声/入表（PAT 发布空表）
     defer app.clips.deinit(alloc);
     defer app.notes.deinit(alloc);
@@ -14651,21 +14736,25 @@ test "app: 音频资产/样式/片段——解码/去重/播放表/撤销/采样
     try std.testing.expect(app.undo());
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), app.audio_styles.items[@intCast(style)].gain, 1e-6);
 
-    // 采样器层
+    // 采样器层（采样解码是**异步**的：加层即时返回，资产稍后由 worker 挂上）
     const inst = app.addDrumkit("鼓组");
     try std.testing.expect(app.kitLayerAddSampler(inst, 35, wav_path));
+    app.pumpImports(5000);
     const ly = &app.instruments.items[0].kit.?.find(35).?.layers.items[0];
     try std.testing.expect(ly.kind == .sampler);
     try std.testing.expect(ly.asset_idx >= 0);
+    try std.testing.expect(!ly.importing); // 导入已收尾
 
-    // 存档往返（绝对路径保留；样式/片段/层均重建）
+    // 存档往返（绝对路径保留；样式/片段/层均重建——同样异步，pump 后资产到位）
     const proj = try app.exportProject();
     defer app.freeProject(proj);
     var app2 = App{ .allocator = alloc };
+    app2.io = io;
     defer app2.clips.deinit(alloc);
     defer app2.notes.deinit(alloc);
     defer app2.deinitAll();
     app2.importProject(proj);
+    app2.pumpImports(5000);
     try std.testing.expectEqual(@as(usize, 1), app2.audio_styles.items.len);
     var found_audio_clip = false;
     for (app2.clips.items) |c| {
@@ -17278,27 +17367,150 @@ test "app: 鼓组——层增删/来源名、撤销恢复、存档往返（二�
     try std.testing.expect(app3.instruments.items[0].kit == null);
 }
 
-test "app: 鼓组——层数上限（全组 16 槽位）" {
-    var app = App{ .allocator = std.testing.allocator };
+test "app: 鼓组采样层**异步**导入——加层不阻塞（导入中），pump 后资产到位且同路径只解一次" {
+    // 回归：以前 `kitLayerAddSampler` 在 UI 线程同步解码整个文件；
+    // 工程里采样层一多（或单个文件很长）就“程序未响应”。现在与播放列表拖入同一套 worker。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_path = try std.fmt.allocPrint(alloc, "{s}/loop.wav", .{dirp});
+    defer alloc.free(wav_path);
+    {
+        var w = std.ArrayListUnmanaged(u8).empty;
+        defer w.deinit(alloc);
+        const frames: u32 = 48000; // 1s @48k 立体声
+        const data_bytes: u32 = frames * 4;
+        try w.appendSlice(alloc, "RIFF");
+        try w.appendSlice(alloc, std.mem.asBytes(&(@as(u32, 36) + data_bytes)));
+        try w.appendSlice(alloc, "WAVEfmt ");
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u32, 16)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 1)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 2)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u32, 48000)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u32, 48000 * 4)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 4)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 16)));
+        try w.appendSlice(alloc, "data");
+        try w.appendSlice(alloc, std.mem.asBytes(&data_bytes));
+        try w.appendNTimes(alloc, 0, data_bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wav_path, .data = w.items });
+    }
+
+    var app = App{ .allocator = alloc };
+    app.io = io;
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const inst = app.addDrumkit("鼓组");
+
+    // ① 加两层（同一路径）→ **立刻返回 true**，此时资产还没解出来
+    try std.testing.expect(app.kitLayerAddSampler(inst, 36, wav_path));
+    try std.testing.expect(app.kitLayerAddSampler(inst, 38, wav_path));
+    const kit = app.instruments.items[0].kit.?;
+    for (kit.pads.items) |pad| {
+        for (pad.layers.items) |ly| {
+            try std.testing.expect(ly.importing); // 导入中（不是“坏层”）
+            try std.testing.expect(ly.asset_idx < 0); // 根本没有同步解码
+            try std.testing.expect(!ly.load_failed);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), app.audioLoadPending());
+
+    // ② pump 到空 → 两层都挂上资产，而且**同一路径只解了一次**（资产池里只有 1 份）
+    app.pumpImports(10000);
+    try std.testing.expectEqual(@as(usize, 1), app.audio_assets.items.len);
+    var a0: i32 = -2;
+    for (app.instruments.items[0].kit.?.pads.items) |pad| {
+        for (pad.layers.items) |ly| {
+            try std.testing.expect(!ly.importing);
+            try std.testing.expect(ly.asset_idx >= 0);
+            if (a0 == -2) a0 = ly.asset_idx else try std.testing.expectEqual(a0, ly.asset_idx);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), app.audioLoadPending());
+}
+
+test "app: 鼓组层容量——槽位 128（所有层）/ 减法池 16（只有减法层）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // 采样层现在**异步导入**，但入口先要能读到文件头 → 造一个真 WAV
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_path = try std.fmt.allocPrint(alloc, "{s}/a.wav", .{dirp});
+    defer alloc.free(wav_path);
+    {
+        var w = std.ArrayListUnmanaged(u8).empty;
+        defer w.deinit(alloc);
+        const data_bytes: u32 = 480 * 4; // 10ms @48k 立体声 16bit
+        try w.appendSlice(alloc, "RIFF");
+        try w.appendSlice(alloc, std.mem.asBytes(&(@as(u32, 36) + data_bytes)));
+        try w.appendSlice(alloc, "WAVEfmt ");
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u32, 16)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 1)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 2)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u32, 48000)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u32, 48000 * 4)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 4)));
+        try w.appendSlice(alloc, std.mem.asBytes(&@as(u16, 16)));
+        try w.appendSlice(alloc, "data");
+        try w.appendSlice(alloc, std.mem.asBytes(&data_bytes));
+        try w.appendNTimes(alloc, 0, data_bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wav_path, .data = w.items });
+    }
+
+    var app = App{ .allocator = alloc };
+    app.io = io;
     defer app.clips.deinit(app.allocator);
     defer app.notes.deinit(app.allocator);
     defer app.deinitAll();
     app.resetPatterns(1);
     app.resetMixerChannels(default_mixer_channels);
     const inst = app.addDrumkit("鼓组");
+    const K = @import("audio.zig");
 
-    // 16 层全给同一垫（同一音高）：第 17 个被拒绝
+    // ① **减法层**卡在合成池预算（16）：第 17 个被拒（每层一个 9.6 KB 声部池）
     var i: usize = 0;
-    while (i < @import("audio.zig").kit_max_layers) : (i += 1) {
+    while (i < K.kit_max_synth_layers) : (i += 1) {
         try std.testing.expect(app.kitLayerAdd(inst, 36, null, ""));
     }
-    try std.testing.expectEqual(@as(usize, @import("audio.zig").kit_max_layers), app.instruments.items[0].kit.?.totalLayers());
-    try std.testing.expect(!app.kitLayerAdd(inst, 36, null, "")); // 满 → 拒绝
-    try std.testing.expect(!app.kitLayerAdd(inst, 50, null, "")); // 别的音高也拒绝（槽位是**全组**共享）
+    try std.testing.expect(!app.kitLayerAdd(inst, 36, null, "")); // 减法池满
+    try std.testing.expect(!app.kitLayerAdd(inst, 50, null, "")); // 别的音高也拒（合成池是**全组**共享）
 
-    // 删一层后又能加
+    // ② **采样器层**不受合成池限制：能一直加到**槽位**上限（128）——
+    // 这才是“给每个垫加一个采样”的路径（回归：以前槽位与合成池是同一个 16，第 17 个垫就满了）
+    try std.testing.expect(app.kitLayerAddSampler(inst, 38, wav_path));
+    try std.testing.expectEqual(K.kit_max_synth_layers + 1, app.instruments.items[0].kit.?.totalLayers());
+    while (app.instruments.items[0].kit.?.totalLayers() < K.kit_max_layers) {
+        try std.testing.expect(app.kitLayerAddSampler(inst, 38, wav_path));
+    }
+    try std.testing.expectEqual(K.kit_max_layers, app.instruments.items[0].kit.?.totalLayers());
+    try std.testing.expect(!app.kitLayerAddSampler(inst, 39, wav_path)); // 槽位满
+
+    // ③ 删一层后又能加（减法层删掉后预算也回退）
+    try std.testing.expect(app.kitLayerRemove(inst, 38, 0));
+    try std.testing.expect(app.kitLayerAddSampler(inst, 39, wav_path));
     try std.testing.expect(app.kitLayerRemove(inst, 36, 0));
-    try std.testing.expect(app.kitLayerAdd(inst, 50, null, ""));
+    try std.testing.expect(app.kitLayerAdd(inst, 36, null, "")); // 合成池腾出来了
+
+    // ④ 同一路径的层共用一个后台解码（只解一次）→ pump 后全部挂上资产
+    app.pumpImports(5000);
+    var n_ok: usize = 0;
+    for (app.instruments.items[0].kit.?.pads.items) |pad| {
+        for (pad.layers.items) |ly| {
+            if (ly.kind != .sampler) continue;
+            try std.testing.expect(!ly.importing);
+            try std.testing.expect(ly.asset_idx >= 0);
+            n_ok += 1;
+        }
+    }
+    try std.testing.expect(n_ok >= 100); // 100+ 个采样层都拿到了同一份资产
 }
 
 test "app: 鼓组编辑器——垫重命名（含空名清除）、文本输入提交、来源名更新" {
@@ -19872,15 +20084,9 @@ fn writeSineWavForTest(io: std.Io, alloc: std.mem.Allocator, path: []const u8, f
     return writeWavForTest(io, alloc, path, frames, sample_rate, 2, 16);
 }
 
-/// 测试用：等异步导入收尾（UI 侧 poll；最多 5 s）
-fn waitImportsIdleForTest(app: *App, io: std.Io) void {
-    var spins: usize = 0;
-    while (app.import_mgr.busy() and spins < 5000) : (spins += 1) {
-        app.pollImports();
-        if (!app.import_mgr.busy()) break;
-        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
-    }
-    app.pollImports();
+/// 测试用：等异步导入收尾（转调 `App.pumpImports`，最多 5 s）
+fn waitImportsIdleForTest(app: *App) void {
+    app.pumpImports(5000);
 }
 
 test "P2 异步导入：立刻返回占位 → 完成后资产入池 + 播放表出现该行" {
@@ -19914,7 +20120,7 @@ test "P2 异步导入：立刻返回占位 → 完成后资产入池 + 播放表
     const fps: u64 = app.framesPerStep();
     try std.testing.expectEqual(@as(i32, @intCast(@max(1, 9600 / fps))), app.clips.items[ci].len);
 
-    waitImportsIdleForTest(&app, io);
+    waitImportsIdleForTest(&app);
 
     // 完成后：资产入池、样式挂上、峰值有内容
     try std.testing.expect(app.audio_styles.items[si].asset >= 0);
@@ -19927,6 +20133,51 @@ test "P2 异步导入：立刻返回占位 → 完成后资产入池 + 播放表
     const tbl = app.params.audio_table.load(.monotonic).?;
     try std.testing.expectEqual(@as(usize, 1), tbl.rows.len);
     try std.testing.expect(tbl.rows[0].asset != null);
+}
+
+test "app: 8 kHz 素材的音频片段在 48 kHz 引擎里**响满整段**（回归：clipSpan 把采样帧当引擎帧）" {
+    // 用户实测：1 s 的 8 kHz ogg 拖进播放列表只响 ~1/6（后面全静音），
+    // 但波形试听/鼓组采样层都正常（那两条路不用 ratio）。
+    // 根因在 `audio.clipSpan` 的可听时长（`tlen_play`）——这里走真路径验到表行。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_path = try std.fmt.allocPrint(alloc, "{s}/k8.wav", .{dirp});
+    defer alloc.free(wav_path);
+    try writeWavForTest(io, alloc, wav_path, 8000, 8000, 1, 16); // 1 s / 8 kHz / 单声道
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+
+    const s = app.audioStyleAdd(wav_path, "") orelse return error.StyleFailed;
+    const si: usize = @intCast(s);
+    // 时长按引擎率换算：8000 采样帧 @ 8 kHz = 48000 引擎帧 = 1 s
+    try std.testing.expectEqual(@as(u64, 48000), app.audio_styles.items[si].frames_hint);
+    _ = app.audioClipAdd(s, 0, 0) orelse return error.ClipFailed;
+    app.rebuildAudioTable();
+    const tbl = app.params.audio_table.load(.monotonic).?;
+    try std.testing.expectEqual(@as(usize, 1), tbl.rows.len);
+    const row = tbl.rows[0];
+    const asset = row.asset.?;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 6.0), asset.ratio, 1e-6);
+    try std.testing.expectEqual(@as(usize, 48000), asset.engFrames());
+
+    // 尾段（0.9 s 之后的渲染块）必须仍然有声：
+    // 旧实现的可听时长 = 8000 引擎帧（0.167 s）→ 这里直接 null。
+    const fps: f64 = @floatFromInt(app.framesPerStep());
+    const sp = audio.clipSpan(43200, 12000, 0, 0, fps, row.start, row.len, row.trim_start, row.trim_len, row.speed, asset.ratio, asset.engFrames()) orelse
+        return error.TailSilent;
+    try std.testing.expectEqual(@as(usize, 4800), sp.w1); // 素材最后 4800 引擎帧仍可写
+    try std.testing.expectApproxEqAbs(@as(f64, 7200.0), sp.pos0, 0.5); // 43200 × 1/6
 }
 
 test "P2 异步导入：取消 → 缓冲释放、样式保持缺失态（无泄漏）" {
@@ -19952,7 +20203,7 @@ test "P2 异步导入：取消 → 缓冲释放、样式保持缺失态（无泄
     const si: usize = @intCast(s);
     app.import_mgr.cancelAll();
     app.import_mgr.drain(); // 等 worker 收手（正常 1 ms 级）
-    waitImportsIdleForTest(&app, io);
+    waitImportsIdleForTest(&app);
 
     try std.testing.expectEqual(@as(i32, -1), app.audio_styles.items[si].asset);
     try std.testing.expectEqual(@as(usize, 0), app.audio_assets.items.len);
@@ -20005,7 +20256,7 @@ test "app: 新建空工程 → 音频样式与资产池一并清空（含异步�
     // 导入 + 放片段（模拟用户刚拖进来的音频）
     const s = app.audioStyleAddAsync(wav_path, "将随工程消失") orelse return error.StyleFailed;
     _ = app.audioClipAdd(s, 0, 0) orelse return error.ClipFailed;
-    waitImportsIdleForTest(&app, io);
+    waitImportsIdleForTest(&app);
     try std.testing.expectEqual(@as(usize, 1), app.audio_styles.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.audio_assets.items.len);
     app.rebuildAudioTable();
@@ -20209,7 +20460,7 @@ test "工程加载（异步解码）：工程立刻可见，音频随后就位" 
     try std.testing.expectEqual(@as(usize, 1), a2.history.items.len);
 
     // 等后台解码收尾 → 两个资产都挂上
-    waitImportsIdleForTest(&a2, io);
+    waitImportsIdleForTest(&a2);
     try std.testing.expectEqual(@as(usize, 2), a2.audio_assets.items.len);
     try std.testing.expect(a2.audioStyleAsset(0) != null);
     try std.testing.expect(a2.audioStyleAsset(1) != null);
