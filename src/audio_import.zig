@@ -133,11 +133,37 @@ const chunk_frames: usize = 65536;
 /// 峰值目标桶数（与历史实现保持一致，UI 波形数量感不变）
 const peak_buckets: usize = 4096;
 
+/// 导入**目标**（一个 job 可以服务多个目标：工程里多个垫/样式引用同一采样时只解一次）。
+///
+/// 为什么用 union：播放列表要挂到**样式下标**（`audio_styles`），而鼓组采样层要挂到
+/// **层 uid**（层可被增删/重排，下标不稳）。以前 Job 只有 `style: usize`，
+/// 所以鼓组那条路只能同步解码（在 UI 线程上拉——工程里采样一多就“未响应”）。
+pub const Target = union(enum) {
+    /// 音频样式（`App.audio_styles` 下标）
+    style: usize,
+    /// 鼓组采样层（乐器与层各自用 **uid**）
+    kit_layer: struct { instrument_uid: u32, layer_uid: u32 },
+
+    /// 两个目标是否指向同一处（union 不能直接 `==`）
+    pub fn eql(a: Target, b: Target) bool {
+        return switch (a) {
+            .style => |si| switch (b) {
+                .style => |sj| si == sj,
+                else => false,
+            },
+            .kit_layer => |ka| switch (b) {
+                .kit_layer => |kb| ka.instrument_uid == kb.instrument_uid and ka.layer_uid == kb.layer_uid,
+                else => false,
+            },
+        };
+    }
+};
+
 pub const Job = struct {
     /// 源文件路径（job 独占；UI 线程 dup/free）
     path: []u8 = &.{},
-    /// 目标音频样式下标（完成前该样式的 `asset == -1`）
-    style: usize = 0,
+    /// 完成后要“挂资产”的所有目标（UI 线程维护；worker 不碰）
+    targets: std.ArrayListUnmanaged(Target) = .empty,
     native_sr: u32 = 0,
     eng_sr: u32 = 0,
     total_frames: u64 = 0,
@@ -165,6 +191,12 @@ pub const Job = struct {
         if (total == 0) return 0;
         const done = @min(self.done_frames.load(.acquire), total);
         return @floatCast(@as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(total)));
+    }
+
+    /// 本 job 是否服务于某个目标
+    pub fn hasTarget(self: *const Job, t: Target) bool {
+        for (self.targets.items) |x| if (x.eql(t)) return true;
+        return false;
     }
 };
 
@@ -202,7 +234,14 @@ pub const Manager = struct {
         if (ch_out == 0) ch_out = 2; // 防御：个别后端不给声道信息
         var total: ma.ma_uint64 = 0;
         if (ma.ma_decoder_get_length_in_pcm_frames(&dec, &total) != ma.MA_SUCCESS) return null;
-        if (total == 0) return null;
+        if (total == 0) {
+            // **Vorbis 恒返回 0**（stb_vorbis 在 push 模式下没法给总长，miniaudio 文档明写）
+            // → 用 stb_vorbis 自己读**末页**拿帧数（瞬时，不解码）。
+            // 其它“拿不到长度”的来源（如流式 mp3）这里也会失败 → 保持旧行为（拒载）。
+            const n = oggFrames(w);
+            if (n <= 0) return null;
+            total = @intCast(n);
+        }
 
         // 存储计划：位深 ≤ 16 / 有损 → i16；24·32f / 未知 → f32。声道 ≥ 2 一律存 2。
         const plan: Plan = .{
@@ -304,16 +343,22 @@ pub const Manager = struct {
     }
 
     // ── 阶段 A：入队（UI 线程）──
+    /// 入队（或**挂到同路径的未完成 job 上**——同一采样被多个目标引用时只解一次）。
     pub fn enqueue(
         self: *Manager,
         allocator: std.mem.Allocator,
         io: std.Io,
         path: []const u8,
-        style: usize,
+        target: Target,
         hdr: Header,
         eng_sr: u32,
     ) ?*Job {
         self.ensureStarted(allocator, io);
+        // 同路径已在排队/进行中 → 直接追加目标
+        if (self.findPending(path)) |job| {
+            job.targets.append(self.allocator, target) catch {};
+            return job;
+        }
         const job = self.allocator.create(Job) catch return null;
         const p = self.allocator.dupe(u8, path) catch {
             self.allocator.destroy(job);
@@ -321,19 +366,31 @@ pub const Manager = struct {
         };
         job.* = .{
             .path = p,
-            .style = style,
             .native_sr = hdr.native_sr,
             .eng_sr = @max(1, eng_sr),
             .total_frames = hdr.total_frames,
             .eng_frames = hdr.eng_frames,
             .plan = hdr.plan,
         };
+        job.targets.append(self.allocator, target) catch {};
         self.queue.append(self.allocator, job) catch {
+            job.targets.deinit(self.allocator);
             self.allocator.free(p);
             self.allocator.destroy(job);
             return null;
         };
         return job;
+    }
+
+    /// 同路径的未完成 job（排队中或进行中）
+    fn findPending(self: *Manager, path: []const u8) ?*Job {
+        if (self.active) |a| {
+            if (std.mem.eql(u8, a.path, path)) return a;
+        }
+        for (self.queue.items) |q| {
+            if (std.mem.eql(u8, q.path, path)) return q;
+        }
+        return null;
     }
 
     /// UI 每帧：取走**已结束**的 active（done/failed/cancelled），交给 App 收尾。
@@ -388,13 +445,13 @@ pub const Manager = struct {
         return self.active != null or self.queue.items.len > 0;
     }
 
-    /// 某个音频样式的导入进度（含排队中的：按 0% 处理）
-    pub fn progressFor(self: *const Manager, style: usize) ?f32 {
+    /// 某个目标（样式 / 鼓组采样层）的导入进度（含排队中的：按 0% 处理）
+    pub fn progressForTarget(self: *const Manager, target: Target) ?f32 {
         if (self.active) |a| {
-            if (a.style == style) return a.progress();
+            if (a.hasTarget(target)) return a.progress();
         }
         for (self.queue.items) |q| {
-            if (q.style == style) return 0;
+            if (q.hasTarget(target)) return 0;
         }
         return null;
     }
@@ -403,7 +460,7 @@ pub const Manager = struct {
     pub fn cancelStyle(self: *Manager, style: usize) void {
         var i: usize = 0;
         while (i < self.queue.items.len) {
-            if (self.queue.items[i].style == style) {
+            if (self.queue.items[i].hasTarget(.{ .style = style })) {
                 const job = self.queue.orderedRemove(i);
                 self.destroyJob(job);
                 continue;
@@ -411,19 +468,34 @@ pub const Manager = struct {
             i += 1;
         }
         if (self.active) |a| {
-            if (a.style == style) a.cancel.store(true, .release);
+            if (a.hasTarget(.{ .style = style })) a.cancel.store(true, .release);
         }
     }
 
-    /// 删除音频样式后修索引：引用被删样式的 job 取消，更大索引的 job 前移
+    /// 删除音频样式后修索引：引用被删样式的目标取消，更大索引的目标前移
+    /// （`.kit_layer` 目标按 uid，不受样式下标变动影响）
     pub fn remapAfterRemove(self: *Manager, removed: usize) void {
         if (!self.started) return;
         self.cancelStyle(removed);
-        for (self.queue.items) |job| {
-            if (job.style > removed) job.style -= 1;
-        }
-        if (self.active) |a| {
-            if (a.style > removed) a.style -= 1;
+        for (self.queue.items) |job| remapJobTargets(job, removed);
+        if (self.active) |a| remapJobTargets(a, removed);
+    }
+
+    /// 单个 job 的样式类目标重定位（删样式用；两处共用，不碰 Manager 状态）
+    fn remapJobTargets(job: *Job, removed: usize) void {
+        var i: usize = 0;
+        while (i < job.targets.items.len) {
+            switch (job.targets.items[i]) {
+                .style => |si| {
+                    if (si == removed) {
+                        _ = job.targets.orderedRemove(i);
+                        continue;
+                    }
+                    if (si > removed) job.targets.items[i] = .{ .style = si - 1 };
+                },
+                .kit_layer => {},
+            }
+            i += 1;
         }
     }
 
@@ -502,6 +574,7 @@ pub const Manager = struct {
         freeFrames(self.allocator, job);
         if (job.peaks.len > 0) self.allocator.free(job.peaks);
         if (job.path.len > 0) self.allocator.free(job.path);
+        job.targets.deinit(self.allocator);
         self.allocator.destroy(job);
     }
 
@@ -573,6 +646,16 @@ pub const Manager = struct {
 const WideChar = if (builtin.os.tag == .windows) u16 else u32;
 const wide_cap: usize = 1024;
 
+/// Vorbis 总帧数（stb_vorbis 读**末页**，瞬时、不解码；失败/非 ogg → ≤ 0）。
+/// 实现在 `libs/stb/stb_vorbis_impl.c`——因为 miniaudio 的
+/// `ma_decoder_get_length_in_pcm_frames` 对 Vorbis **恒返回 0**。
+extern fn sawdust_ogg_frames_u16(path: [*c]const u16) c_longlong;
+extern fn sawdust_ogg_frames_u32(path: [*c]const u32) c_longlong;
+inline fn oggFrames(w: []WideChar) c_longlong {
+    if (builtin.os.tag == .windows) return sawdust_ogg_frames_u16(widePtr(w));
+    return sawdust_ogg_frames_u32(@ptrCast(widePtr(w)));
+}
+
 /// UTF-8 → 宽字符（含 NUL）；失败 null。
 fn toWide(path: []const u8, wbuf: []WideChar) ?[]WideChar {
     if (builtin.os.tag == .windows) {
@@ -607,7 +690,7 @@ fn openDecoder(path: []const u8, plan: Plan, dec: *ma.ma_decoder) bool {
     return ma.ma_decoder_init_file_w(widePtr(w), &cfg, dec) == ma.MA_SUCCESS;
 }
 
-/// 同步解码结果（同步路径用：采样器层 / 旧工程 / 测试夹具）
+/// 同步解码结果（**只给无 io 兜底 + 测试夹具**；UI 路径走异步 worker 的 `Job`）
 pub const Decoded = struct {
     frames: audio.SampleFrames,
     plan: Plan,
@@ -663,9 +746,14 @@ fn decodeInto(
             .s16 => |v| @ptrCast(@constCast(v.ptr) + got_total * nch),
             .f32 => |v| @ptrCast(@constCast(v.ptr) + got_total * nch),
         };
-        if (ma.ma_decoder_read_pcm_frames(&dec, dst, @intCast(want), &got) != ma.MA_SUCCESS) {
-            return .decode_failed;
-        }
+        const rc = ma.ma_decoder_read_pcm_frames(&dec, dst, @intCast(want), &got);
+        // **`MA_AT_END` 不是错误**：头里声明的长度可能只是**估计值**（VBR 的 Xing/Info 帧数、
+        // CBR 按文件大小/码率反推的长度都会被“改过的/拼接过的”文件欺骗）。
+        // 实际比声明短是合法情况：读到多少算多少，尾部峰值桶补 0。
+        // 以前一律当 `decode_failed` → 用户看到“解码失败或内存不足”
+        //（实测：Michael Jackson《Give In to Me》这类 VBR 文件必挂）。
+        if (rc != ma.MA_SUCCESS and rc != ma.MA_AT_END) return .decode_failed;
+        if (got == 0) break;
         if (got == 0) break;
         const s0 = got_total;
         const s1 = got_total + @as(usize, @intCast(got));
@@ -719,4 +807,117 @@ pub fn decodeAll(allocator: std.mem.Allocator, path: []const u8, eng_sr: u32) ?D
         },
     }
     return out;
+}
+
+test "audio_import: 头声明长度 > 实际长度时仍能导入（回归：VBR 的 Xing 帧数只是估计值）" {
+    // 实测事故：用户导入 Michael Jackson《Give In to Me》→ toast「解码失败或内存不足」。
+    // 根因不是解码失败：VBR 文件头（Xing/Info）里声明的帧数只是**估计值**，实际数据比它短，
+    // `ma_decoder_read_pcm_frames` 读到末尾返回 **`MA_AT_END`**（以前一律当成 `decode_failed`）。
+    // 修法：`MA_AT_END` 视为正常结束（读到多少算多少，尾部峰值桶补 0）。
+    //
+    // ⚠ 夹具在 `src/testdata/tiny_vbr.mp3`——**别删**（删了就只剩片测试报错）：
+    //   Vorbis/MP3 都要编码器才能生成，测试里造不出来；说明见 `src/testdata/README.md`。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+
+    // 夹具：1 秒 440 Hz 单声道 44.1k VBR（`ffmpeg -f lavfi -i sine -ar 44100 -ac 1 -c:a libmp3lame -q:a 0`）
+    const base = @embedFile("testdata/tiny_vbr.mp3").*;
+    // 把 Xing 里的 frames 字段改大（模拟“声明比实际长”）：tag + flags(bit0=frames) + 4 字节
+    var patched = base;
+    const tag_at = std.mem.indexOf(u8, &patched, "Xing") orelse {
+        testdataHint("tiny_vbr.mp3 里没有 Xing 头", &.{
+            "夹具被换过了：用 `-q:a 0`（VBR）重生，**不要**用固定码率（不写 Xing）",
+            "重生命令见 src/testdata/README.md",
+        });
+        return error.NoXing;
+    };
+    const flags = std.mem.readInt(u32, patched[tag_at + 4 ..][0..4], .big);
+    try std.testing.expect((flags & 1) != 0); // 有 frames 字段
+    const frames_at = tag_at + 8;
+    const frames = std.mem.readInt(u32, patched[frames_at..][0..4], .big);
+    std.mem.writeInt(u32, patched[frames_at..][0..4], frames + 1000, .big); // +1000 帧 ≈ +26 秒
+
+    const p_base = "tmp/import_test_vbr.mp3";
+    const p_over = "tmp/import_test_vbr_over.mp3";
+    try cwd.writeFile(io, .{ .sub_path = p_base, .data = &base });
+    defer cwd.deleteFile(io, p_base) catch {};
+    try cwd.writeFile(io, .{ .sub_path = p_over, .data = &patched });
+    defer cwd.deleteFile(io, p_over) catch {};
+
+    const h_base = Manager.probeFile(p_base, 44100) orelse return error.ProbeFailed;
+    const h_over = Manager.probeFile(p_over, 44100) orelse return error.ProbeFailed;
+    // 声明变长了（probeFile 直接信头里的数）
+    try std.testing.expect(h_over.total_frames > h_base.total_frames + 1000000);
+
+    // 两个都能解出**同样**的帧数（真实数据一样）——旧代码里被改过的这个会直接 `null`
+    var d_base = decodeAll(alloc, p_base, 44100) orelse return error.DecodeFailedBase;
+    defer d_base.deinit(alloc);
+    var d_over = decodeAll(alloc, p_over, 44100) orelse {
+        testdataHint("声明比实际长的 VBR 解不出来（本测试守的就是这条）", &.{
+            "`decodeInto` 是否把 `MA_AT_END` 当成 decode_failed？它应视为“正常读完末尾”",
+            "升过 miniaudio？确认 `ma_decoder_read_pcm_frames` 的末尾语义没变",
+        });
+        return error.DecodeFailedOverDeclared;
+    };
+    defer d_over.deinit(alloc);
+    // 两个都能解出来（旧代码里被改过的这个会直接 `null`）；帧数不等是**正常的**：
+    // 正常文件在“声明的长度”处就停（实测 Xing 帧数比实际少 ~875 帧 = 20 ms），
+    // 而被改过的那个能一直读到真实末尾 → **只会多不会少**。
+    try std.testing.expect(d_base.frame_count > 40000); // 1 秒 @44.1k
+    try std.testing.expect(d_over.frame_count >= d_base.frame_count);
+    try std.testing.expect(d_over.frame_count < 46000); // 不能因为“声明长”就凭空补出更多数据
+}
+
+test "audio_import: Ogg Vorbis 能探测到时长（回归：miniaudio 对 Vorbis 恒返回 0）" {
+    // 背景：`ma_decoder_get_length_in_pcm_frames` 对 **Vorbis 恒返回 0**（stb_vorbis push 模式
+    // 拿不到总长），而 `probeFile` 以前把 `total == 0` 当“打不开” → **ogg 永远导入失败**，
+    // 而 UI/文档（`filedialog.audio_filter`）却写着支持。现在 total == 0 时转调
+    // `stb_vorbis_stream_length_in_samples`（读末页，瞬时）。
+    //
+    // ⚠ 夹具在 `src/testdata/tiny_vorbis.ogg`——**别删**（删了就只剩片测试报错）：
+    //   Vorbis 要编码器才能生成，测试里造不出来；说明见 `src/testdata/README.md`。
+    // 这条测试同时守住**构建配置**：`MA_HAS_VORBIS` 只在
+    //   `#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H` 里生效 → C 源列表一改就静默丢功能。
+    // 生成：ffmpeg -f lavfi -i "sine=frequency=440:duration=1" -ar 8000 -ac 1 -c:a libvorbis -q:a 0
+    // 放 `src/testdata/` 而不是仓库根 `tests/`：`@embedFile` 不能跨出模块根目录（`src/`）。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const path = "tmp/import_test_tiny.ogg";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = @embedFile("testdata/tiny_vorbis.ogg") });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const hdr = Manager.probeFile(path, 48000) orelse {
+        testdataHint("ogg 夹具探测失败（本测试守的是“构建配置里 Vorbis 后端还在”）", &.{
+            "`build.zig` 里还有 `libs/stb/stb_vorbis_impl.c` 这个 C 源吗？",
+            "`libs/miniaudio/miniaudio_impl.c` 是否还 #define STB_VORBIS_INCLUDE_STB_VORBIS_H？",
+            "`probeFile` 的 `total == 0` 分支是否还在调 `oggFrames()`？",
+        });
+        return error.ProbeFailed;
+    };
+    try std.testing.expectEqual(@as(u32, 8000), hdr.native_sr);
+    try std.testing.expectEqual(@as(u8, 1), hdr.plan.channels);
+    // 1 秒 @8k → 8000 帧（容器帧数与引擎帧数各自换算）
+    try std.testing.expect(@as(i64, @intCast(hdr.total_frames)) > 7900);
+    try std.testing.expect(@as(i64, @intCast(hdr.total_frames)) < 8100);
+    try std.testing.expectEqual(@as(u64, 48000), hdr.eng_frames);
+
+    // 能真解码出样本（不是只有头）
+    var dec = decodeAll(alloc, path, 48000) orelse {
+        testdataHint("ogg 夹具能探测但解不出来", &.{
+            "`decodeInto` 是否把 `MA_AT_END` 当成 decode_failed？（应视为正常读完末尾）",
+            "`stb_vorbis` 的 TU 是否还在 `libs/stb/stb_vorbis_impl.c` 里被链接？",
+        });
+        return error.DecodeFailed;
+    };
+    defer dec.deinit(alloc);
+    try std.testing.expect(dec.frame_count > 7900);
+    try std.testing.expect(dec.peaks.len > 0);
+}
+
+/// 夹具相关断言失败时的**诊断提示**（错误本身只有名字，不写会“看不懂为什么红”）。
+/// 仅测试用；`title` 说明守的是什么，`lines` 是排查步骤。
+fn testdataHint(title: []const u8, lines: []const []const u8) void {
+    std.debug.print("\n[夹具诊断] {s}\n  夹具目录：src/testdata/（说明与重生命令见该目录 README.md，勿删）\n", .{title});
+    for (lines) |l| std.debug.print("  - {s}\n", .{l});
 }
