@@ -1178,6 +1178,21 @@ if (ui.iconButton(200, if (playing) .pause else .play, ...)) { ... }
 `font.advanceLogical(0x2026) > 0` 才用它，否则退回 `"..."`（三个 ASCII 点）。
 反正 `…` 和 `...` 在大多数字体下宽度都≈一个字，换着看几乎无差。
 
+### “搜到了宏” ≠ “宏生效了”：条件块里的 `#define`
+
+事故（2026-12，用户反馈“mp3/ogg 导不进来”）：`docs/audio-files.md` 写着
+`MA_HAS_VORBIS ✓ 早已编进每个构建`——实际上 miniaudio 里那句
+`#define MA_HAS_VORBIS` 包在 `#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H` 里，
+而那个宏**永远没人定义**（miniaudio 自己不带 stb_vorbis）→ 整块被跳过。
+`grep MA_HAS_VORBIS` 能搜到 → 误判为“支持”；真实表现是 ogg 导入永远失败，
+而 UI 的文件过滤器还写着 `*.ogg;*.opus`。
+
+**教训**：验证“某能力编进去了”只能看**构建产物**或**运行时行为**（打开一个夹具文件），
+不能看头文件里有没有那行字；同理，UI 里列出的格式必须是**真测过**的。
+进一步：即便能打开，**长度查询**也可能不可用——`ma_decoder_get_length_in_pcm_frames`
+对 Vorbis **恒返回 0**（stb_vorbis push 模式），拿到 0 时必须走
+`stb_vorbis_stream_length_in_samples`（读末页，瞬时）而不是当成“文件坏了”。
+
 ### 定长名字缓冲：**按字节截断会切出非法 UTF-8**
 
 症状：用默认乐器名自动命名曲线（`减法合成器 · 音量` = **25 字节**）
@@ -2374,3 +2389,24 @@ X11 侧没有这个消息，靠 `RESOURCE_MANAGER` / `_XSETTINGS_SETTINGS` 的 `
 - **推广（同类不变式）**：任何“把槽位从插件改回非插件”的路径都必须退役实例。
   目前 `changeInstrumentKind` / `relocate*` / `applyVst3Instrument` / 效果链重建（`importMixerChannels`
   整链重建后统一退役旧槽）/ 鼓组层（`importDrumKit` 救援表 + 未用到即退役）都已覆盖。
+
+## 音频：**引擎帧** vs **采样帧**——一步算错 = 片段只响 1/6（2026-12 用户实测）
+
+- **复现**：`src/testdata/tiny_vorbis.ogg`（1 s / **8 kHz** / 单声道）拖进播放列表 → 点播放只响
+  约 0.17 s 就静音；但同一文件在**波形窗试听**正常，导入**鼓组采样层**也正常。MP3 夹具
+  （44.1 kHz）听不出问题。
+- **根因**：`audio.clipSpan` 的“可听时长”算错域——
+  `tlen_n = tlen × ratio`（采样帧）又被当成**引擎帧**用：
+  `tlen_play = tlen_n / speed`。ratio = 原生率/引擎率 = 8000/48000 = 1/6，
+  于是片段只播 1/6 就停了（后面的渲染块 `clipSpan` 直接返回 null）。
+    - 试听/鼓组采样层不用这条路（它们用 `engFrames()` + `× kr` 自己换域）→ 正常；
+    - MP3 夹具 44.1 kHz → ratio 0.919 → **只短 8%**，继续藏了一年多。
+- **修法**：可听时长就是 `tlen / speed`（`tlen` 本来就是引擎帧）；`ratio` **只在取样时**乘：
+  `step = speed × ratio`（每引擎帧前进多少采样帧）、`pos0 = trim_start × ratio`。
+- **顺带修**：`SampleData.engFrames()` 原本是**截断**，f32 的 ratio 让“1 s”变 47999 帧 →
+  所有时长端点差一帧；改成 `@round`。
+- **测试**：`audio: clipSpan……`（补 ratio 0.5 / 1÷6 的尾段回归）+ 
+  `app: 8 kHz 素材的音频片段在 48 kHz 引擎里**响满整段**`（走真路径到播放表行）。
+- **推广（不变式）**：`clip.trim_*` / `clip.len` / `style.frames_hint` / `engFrames()`
+  全部是**引擎帧域**；只有 `SampleData` 内部的 `frame_count`/`frames` 是**采样帧域**。
+  跨域时只有两个地方会出现 `ratio`：取样（`sampleStereoAt` 的 pos/step）与峰值桶换算。

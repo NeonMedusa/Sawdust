@@ -99,10 +99,20 @@ pub const mixer_channels = 32;
 pub const effect_slots = 32;
 /// 每槽 EQ 段数（与 eq.band_count 一致）
 pub const eq_bands = eq.band_count;
-/// 鼓组每乐器的**层槽位上限**（槽位 = 一份合成器参数 + 绑定的音高；
-/// 一个垫的多层占多个槽位；见 `docs/drumkit.md` §3.2/3.3）。
-/// 内存：层声部池 32 声部 ≈ 9.6KB/层 → 16 层 ≈ 155KB/套（预分配大块）。
-pub const kit_max_layers = 16;
+/// 鼓组每乐器的**层槽位上限**（槽位 = 一份层参数 + 绑定的音高；一个垫的多层占多个槽位）。
+///
+/// 为什么是 128：GM 鼓组最多 **61 个垫**（27..87），加上自定义音高与“某个垫上叠几层”的
+/// 常见用法，128 够用；而**槽位本身很便宜**（采样器状态 320 B/层、VST3 事件缓冲 ~6 KB/层，
+/// 且都按乐器**惰性**分配）——以前卡在 16 是因为把“槽位”和“贵的减法合成池”绑成了一个数，
+/// 结果“给每个垫加一个采样”到第 17 个垫就报“层数已满”。
+/// 减法合成池单独限在 `kit_max_synth_layers`（见下），两者由 `kitSynthSlot` 映射。
+pub const kit_max_layers = 128;
+
+/// **减法合成池**上限（每乐器）。这个才是贵的：每层 `KitLayerSynth`（32 声部 ≈ 9.6 KB），
+/// 16 层 ≈ 155 KB/套——所以它**不跟槽位数一起涨**。
+/// 槽位 → 池下标 = “按槽位顺序数减法层”（`kitSynthSlot`），超出预算的减法层
+/// 由 `App` 在添加时拒绝（采样器/VST3 层不受此限）。
+pub const kit_max_synth_layers = 16;
 
 /// UI ↔ 音频线程共享的参数（原子，无锁）
 /// **一阶极点一步**（自动化平滑的唯一实现）：
@@ -1748,19 +1758,38 @@ pub const Engine = struct {
         }
     }
 
-    /// 取鼓组层池的第 l 层（未分配 → null；测试也用它直取层池）
+    /// 取鼓组层池的第 l **槽位**的合成器（不是减法层 / 超出合成池预算 → null；测试也用它直取层池）
     pub fn kitSynth(self: *const Engine, i: usize, l: usize) ?*synth.KitLayerSynth {
         const kp = kitPool(self, i) orelse return null;
-        if (l >= kit_max_layers) return null;
-        return &kp.*[l];
+        const sl = kitSynthSlot(self.params, i, l) orelse return null;
+        return &kp.*[sl];
     }
 };
 
-/// 鼓组层声部池：每乐器一池（`kit_max_layers` 层 × 每层 32 声部）
-pub const KitPool = [kit_max_layers]synth.KitLayerSynth;
+/// 鼓组层声部池：每乐器一池（`kit_max_synth_layers` 层 × 每层 32 声部）
+pub const KitPool = [kit_max_synth_layers]synth.KitLayerSynth;
 
 /// 鼓组采样器层的每层声部数（快滚奏时重叠一次性采样）
 pub const kit_sampler_voices = 8;
+
+/// 层**槽位** → **合成池下标**（`null` = 这层不用合成池：采样器/VST3 层，或超出
+/// `kit_max_synth_layers` 预算的减法层）。
+///
+/// 规则 = **按槽位顺序数减法层**（与 `App` 发布 `kit_layer_kind` 时同一份数据派生，
+/// 不需要额外状态）；所以层增删后映射会自动重算——池是纯声部状态，
+/// 重排只会让“正在响的尾巴”换个槽位继续渲染，听不出区别。
+fn kitSynthSlot(params: *const Params, i: usize, l: usize) ?usize {
+    if (i >= params.kit_layer_kind.len or l >= kit_max_layers) return null;
+    const kinds = params.kit_layer_kind[i];
+    const synth_kind: i32 = @backingInt(model.LayerKind.subtractive);
+    var n: usize = 0;
+    for (kinds[0 .. l + 1], 0..) |kd, k| {
+        if (kd.load(.monotonic) != synth_kind) continue;
+        if (k == l) return if (n < kit_max_synth_layers) n else null;
+        n += 1;
+    }
+    return null;
+}
 
 /// 采样器声部（v1：一次性、原速；`step` 预留变速）
 pub const SamplerVoice = struct {
@@ -1839,9 +1868,11 @@ pub const SampleData = struct {
     const k16: f32 = 1.0 / 32768.0;
 
     /// 引擎帧域长度（UI/trim 域：= frame_count / ratio）
+    /// **四舍五入**（不是截断）：ratio 是 f32（8000/48000 这类除不尽的值），
+    /// 截断会让“1 s”变 47999 帧——所有按它算的时长端点都差一帧。
     pub inline fn engFrames(self: *const SampleData) usize {
         if (self.ratio <= 0.0) return self.frame_count;
-        return @intFromFloat(@as(f64, @floatFromInt(self.frame_count)) / @as(f64, self.ratio));
+        return @intFromFloat(@round(@as(f64, @floatFromInt(self.frame_count)) / @as(f64, self.ratio)));
     }
 
     /// 取第 `i` 采样帧的立体声样本（单声道自动展开到 L/R）。
@@ -1941,9 +1972,13 @@ pub fn clipSpan(
     if (tlen <= 0) tlen = @as(i64, @intCast(eng_frames)) - tstart;
     if (tlen <= 0 or tstart < 0 or @as(u64, @intCast(tstart)) >= eng_frames) return null;
     const tstart_n: i64 = @intFromFloat(@as(f64, @floatFromInt(tstart)) * r);
-    const tlen_n: i64 = @intFromFloat(@as(f64, @floatFromInt(tlen)) * r);
     const spd: f64 = @max(0.25, @min(4.0, @as(f64, speed)));
-    const tlen_play: i64 = @intFromFloat(@as(f64, @floatFromInt(tlen_n)) / spd);
+    // 播放占用时长（**引擎帧**）= 素材长度 / 速度。
+    // **不要**先 ×r 再 /spd：`tlen` 本来就是引擎帧，`tlen_n`（采样帧）只用于取样。
+    // 拿采样帧当引擎帧会把“原生率 ≠ 引擎率”的素材截短 r 倍
+    // （实测：8 kHz 的 ogg 在 48 kHz 引擎里只响 1/6 段，后面全静音；44.1k 的 mp3
+    //   只短 8%，听不出来 → bug 藏了很久）。
+    const tlen_play: i64 = @intFromFloat(@as(f64, @floatFromInt(tlen)) / spd);
     // 时间轴 → 绝对帧（**先 f64 乘、最后取整**：不要“每步取整后再乘步数”）
     const clip_s: i64 = start_frame + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(row_start - start_step)) * step_frames)));
     const span_all: i64 = @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(row_len)) * step_frames)));
@@ -7087,6 +7122,33 @@ const KitTestEnv = struct {
     }
 };
 
+test "audio: 鼓组槽位→合成池映射（采样器/VST3 层不占合成池；超出 16 层预算的减法层不发声）" {
+    // 回归：槽位上限从 16 提到 128（为了“每个垫一个采样”），但减法层的 9.6 KB 声部池
+    // **不能**跟着涨 → 槽位与池之间要一层映射，规则 = “按槽位顺序数减法层”。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 1, 0);
+    defer params.deinit(alloc);
+
+    // 槽位 0=减法 1=采样器 2=减法 3=VST3
+    params.kit_layer_kind[0][0].store(0, .monotonic);
+    params.kit_layer_kind[0][1].store(3, .monotonic);
+    params.kit_layer_kind[0][2].store(0, .monotonic);
+    params.kit_layer_kind[0][3].store(2, .monotonic);
+    try std.testing.expectEqual(@as(?usize, 0), kitSynthSlot(&params, 0, 0));
+    try std.testing.expectEqual(@as(?usize, null), kitSynthSlot(&params, 0, 1)); // 采样器层
+    try std.testing.expectEqual(@as(?usize, 1), kitSynthSlot(&params, 0, 2)); // 第 2 个减法层
+    try std.testing.expectEqual(@as(?usize, null), kitSynthSlot(&params, 0, 3)); // VST3 层
+
+    // 超出合成池预算：前 16 个减法层有池，第 17 个 → null（App 侧不会让你加进来）
+    var k: usize = 0;
+    while (k < kit_max_layers) : (k += 1) params.kit_layer_kind[0][k].store(0, .monotonic);
+    try std.testing.expectEqual(@as(?usize, kit_max_synth_layers - 1), kitSynthSlot(&params, 0, kit_max_synth_layers - 1));
+    try std.testing.expectEqual(@as(?usize, null), kitSynthSlot(&params, 0, kit_max_synth_layers));
+    // 越界槽位 → null（不越界读）
+    try std.testing.expectEqual(@as(?usize, null), kitSynthSlot(&params, 0, kit_max_layers));
+}
+
 test "audio: 鼓组——on 按音高分发（同音多层全触发）、off 全层、高亮并集" {
     const alloc = std.testing.allocator;
     var env: KitTestEnv = undefined;
@@ -7918,6 +7980,17 @@ test "audio: clipSpan——按段坐标计算（多段渲染不越界、不重�
     // 速度 2×：每输出帧前进 2 个采样帧
     const s5 = clipSpan(0, 64, 0, 0, step_frames, 0, 48, 0, 0, 2.0, 1.0, eng_frames).?;
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), s5.step, 1e-9);
+
+    // **回归（域混淆）**：`tlen_play` 必须是**引擎帧**（素材长度/速度），
+    // 不能拿采样帧（×ratio）当引擎帧——否则原生率 < 引擎率的素材被截短 ratio 倍。
+    // 旧实现：tlen_n=2400 当引擎帧 → 第 2400 帧以后全静音。
+    const s6 = clipSpan(4700, 100, 0, 0, step_frames, 0, 48, 0, 0, 1.0, 0.5, eng_frames).?;
+    try std.testing.expectEqual(@as(usize, 100), s6.w1); // 段 [4700,4800) 仍完整有声
+    try std.testing.expectApproxEqAbs(@as(f64, 2350.0), s6.pos0, 1e-9); // 4700 × 0.5
+    // 实测形状：8 kHz 的 ogg（1 s = 8000 采样帧）在 48 kHz 引擎里 = 48000 引擎帧
+    const s7 = clipSpan(47000, 1000, 0, 0, 1000.0, 0, 48, 0, 0, 1.0, 1.0 / 6.0, 48000).?;
+    try std.testing.expectEqual(@as(usize, 1000), s7.w1);
+    try std.testing.expectApproxEqAbs(1.0 / 6.0, s7.step, 1e-6);
 }
 
 test "audio: SampleData 取样——s16/f32 × 单声道/立体声 + 插值与 clamp" {

@@ -26,6 +26,9 @@ const Target = struct {
     name: []const u8,
     /// 采样器层：可换采样（片段无此项）
     layer_ref: ?app_mod.WaveLayerRef = null,
+    /// **异步导入中**的进度（null = 不在导入）：采样层/样式/片段均可能遇到——
+    /// 以前只区分“有资产 / 没资产”，异步化后“没资产”还可能是“正在解码”，不能报“缺失”。
+    import_progress: ?f32 = null,
 };
 
 fn resolveTarget(app: *App) ?Target {
@@ -39,6 +42,7 @@ fn resolveTarget(app: *App) ?Target {
         if (st.asset < 0) {
             return .{
                 .asset = -1,
+                .import_progress = app.styleImportProgress(@intCast(c.audio_style)),
                 .trim_start = &c.trim_start,
                 .trim_len = &c.trim_len,
                 .gain = &st.gain,
@@ -62,8 +66,13 @@ fn resolveTarget(app: *App) ?Target {
     if (ww.layer) |ref| {
         const ly = app.kitLayerPtr(ref.instrument, ref.pitch, ref.layer) orelse return null;
         if (ly.kind != .sampler) return null;
+        const inst_uid: u32 = if (ref.instrument >= 0 and ref.instrument < @as(i32, @intCast(app.instruments.items.len)))
+            app.instruments.items[@intCast(ref.instrument)].uid
+        else
+            0;
         return .{
             .asset = ly.asset_idx,
+            .import_progress = if (ly.importing) app.kitLayerImportProgress(inst_uid, ly.uid) else null,
             .trim_start = &ly.trim_start,
             .trim_len = &ly.trim_len,
             .gain = &ly.gain,
@@ -82,6 +91,7 @@ fn resolveTarget(app: *App) ?Target {
         const st = &app.audio_styles.items[si];
         return .{
             .asset = st.asset,
+            .import_progress = if (st.asset < 0) app.styleImportProgress(si) else null,
             .trim_start = &app.wave_trim_dummy[0],
             .trim_len = &app.wave_trim_dummy[1],
             .gain = &st.gain,
@@ -272,7 +282,13 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         else
             null;
         if (asset == null) {
-            ui.labelCentered("（音频未加载——文件缺失或格式不支持）", wave_x, wave_y, wave_h, ui.theme.danger);
+            if (tgt.import_progress) |p| {
+                var pb: [64]u8 = undefined;
+                const msg = std.fmt.bufPrint(&pb, "正在导入音频… {d}%", .{@as(i32, @intFromFloat(p * 100.0))}) catch "正在导入音频…";
+                ui.labelCentered(msg, wave_x, wave_y, wave_h, ui.theme.text_dim);
+            } else {
+                ui.labelCentered("（音频未加载——文件缺失或格式不支持）", wave_x, wave_y, wave_h, ui.theme.danger);
+            }
         } else {
             const total: i32 = @intCast(asset.?.data.frame_count);
             // 游标/定位用**引擎帧域**（trim/pos 的单位）；绘图用原生帧域

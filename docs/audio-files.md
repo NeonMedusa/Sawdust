@@ -13,23 +13,60 @@
 
 ## 2. 编解码（调研定稿：零新依赖）
 
-已 vendored 的 **miniaudio v0.11.25** 内置解码器（宏实测）：
-`MA_HAS_WAV` / `MA_HAS_FLAC` / `MA_HAS_MP3` / `MA_HAS_VORBIS` ✓ —— 且
-`miniaudio_impl.c` 无任何禁用宏 → **早已编进每个构建**（ReleaseFast ≈ 3.19MB 已含）。
+已 vendored 的 **miniaudio v0.11.25** 内置解码器：
+`MA_HAS_WAV` / `MA_HAS_FLAC` / `MA_HAS_MP3` ✓ 一直都能用。
 
-| 格式 | 来源 | 许可 | 结论 |
+⚠ **`MA_HAS_VORBIS` 曾经是个假象**（2026-12 修正）：miniaudio 自己**不带** Vorbis 解码器，
+头文件里那句 `#define MA_HAS_VORBIS` 在 `#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H` 里——
+宏不定义就整块跳过（`grep MA_HAS_VORBIS` 能搜到，但它并不在编译结果里）。
+结果：ogg-vorbis 与 opus 都无法导入，而 UI/文档却写着支持（亮着给你报“格式不支持”）。
+现在：
+
+- **ogg-vorbis ✅**：vendored `libs/stb/stb_vorbis.c`（公有领域），以 **header-only** 方式接进
+  `libs/miniaudio/miniaudio_impl.c`，实现放单独的 `libs/stb/stb_vorbis_impl.c`
+  （它的实现段有一批短宏 `TRUE`/`FALSE`/`MALLOC`…，与 miniaudio 同 TU 会污染 `winnt.h`）。
+  **回归夹具**：`src/testdata/tiny_vorbis.ogg` 守“构建配置里 Vorbis 后端还在”——
+  策略与重生命令见 `src/testdata/README.md`（**别把 `libs/stb/*` 当死代码删**）。
+- **opus ❌ 不支持**（要 libopus，非单头文件能解决）：已从 `filedialog.audio_filter`
+  与 `main.isAudioPath()` 摧掉，UI 不再承诺；`audio_export` 的 **.opus 导出**（走 ffmpeg）不受影响。
+
+| 格式 | 导入 | 来源 | 许可 |
 |---|---|---|---|
-| WAV / FLAC / MP3 / OGG-Vorbis | miniaudio 内置 | PD / MIT-0 | ✅ v1 |
-| Opus | libopus+opusfile（BSD-3；源码编进 exe 或自定义后端） | BSD-3 | 以后 |
-| AAC | faad2=GPL / FDK-AAC=专有条款 | ✗ | **放弃**（提示用户转码） |
-| AIFF/CAF | miniaudio 无 | — | 跳过（以后可自写 PCM 解析） |
+| WAV / FLAC / MP3 | ✅ | miniaudio 内置 | PD / MIT-0 |
+| OGG-Vorbis | ✅ | miniaudio + vendored stb_vorbis | public domain |
+| Opus | ❌（导出可） | 导入需 libopus+opusfile | BSD-3 | 以后 |
+| AAC | ❌ | faad2=GPL / FDK-AAC=专有条款 | ✗ | **放弃**（提示用户转码） |
+| AIFF/CAF | ❌ | miniaudio 无 | — | 跳过（以后可自写 PCM 解析） |
 
 API 要点（`audio.zig` 已 `@cImport` miniaudio.h）：
 - **`ma_decoder_init_file_w`（宽字符路径）必用**——中文路径老坑（见 `pitfalls.md`）；
 - `ma_decoder_config_init(f32, 2, 0)` → **不重采样**（原生率直出）；播放侧靠 `SampleData.ratio`（原生/引擎）换算采样帧——导入更快，且改引擎采样率不再需要重解码；
 - `ma_decoder_get_length_in_pcm_frames`（时长/波形）；`ma_data_converter_*` 留给流式（以后）。
+  - ⚠ **这个长度只是“声明值”，不一定等于真实帧数**：VBR 的 Xing/Info 帧数、CBR 按文件大小/码率反推的值，
+    都会被“改过/拼接过的”文件欺骗（实测：用户那首 VBR《Give In to Me》声明比实际长 → 解码读到末尾返回
+    **`MA_AT_END`**，旧代码当“解码失败”报“解码失败或内存不足”）。
+  - 所以 `decodeInto` 把 **`MA_AT_END` 当正常结束**（读到多少算多少，尾部峰值桶补 0）；
+    反向（声明比实际**短**）会**截掉尾部**——实测 Xing 帧数比真实少 ~875 帧 = 20 ms，可忽略；
+    真要修得让缓冲可增长（解码→超额→重分配重解），目前判断不值得。
+  - Vorbis 则整个是 0（stb_vorbis push 模式），走 `stb_vorbis_stream_length_in_samples`（见 §2）。
 
-文件拖入：窗口层补 `DragAcceptFiles` + `WM_DROPFILES`（尚未支持）；另有"浏览文件…"入口。
+文件拖入：窗口层补 `DragAcceptFiles` + `WM_DROPFILES`（Windows）/ XDND（Linux）；另有"浏览文件…"入口。
+
+**所有音频解码都走同一个后台 worker**（`audio_import.Manager`：单 worker + 队列 + 原子进度）：
+
+| 入口 | 以前 | 现在 |
+|---|---|---|
+| 拖入播放列表 / 样式“浏览…” | 异步 | 异步 |
+| 鼓组 `+ 采样` / 拖入 / 换采样 | **同步（阻塞 UI）** | 异步（层行先以 `加载中 42% · kick.wav` 出现） |
+| 打开工程（音频样式 + 鼓组采样层） | **同步（逐个解码；采样一多就“未响应”）** | 异步（只读头 + 入队） |
+
+- job 可以挂**多个目标**（`.style` / `.kit_layer`），所以同一路径被多个垫/样式引用时**只解一次**；
+- `probeFile` 仍是同步的，但**只读文件头**（毫秒级）；拖放/加层的“能否打开”就靠它先行判定；
+- **取消**：删样式/删采样层/新建或打开工程 → `cancelAll` + `drain`（worker 每块检查），
+  不会有“旧工程的导入挂到新工程上”（样式目标存的是**下标**）；
+- **无 io**（单测/异常初始化）→ 退回同步解码，保持确定性（生产环境 io 恒非空）；
+- UI 上的“没有资产”现在要分两种：**导入中**（显示进度）与**失败/缺失**（红色提示）——
+  波形窗与鼓组层行都已区分（以前只会报“音频未加载——文件缺失或格式不支持”，异步后会误导）。
 
 ## 3. 资产层（AudioAsset）
 
@@ -145,6 +182,12 @@ AudioClip = { 轨道, 时间轴起止（步）, 采样内起点/终点（帧 tri
 - **不重采样**：`ma_decoder_config_init(f32, 2, 0)` 原生率直出；`SampleData.ratio`
   （原生/引擎）+ `engFrames()`；引擎侧取样本处乘 ratio（片段扫描/试听/采样器声部），
   UI 与 trim 仍为引擎帧域。改引擎采样率不再需要重解码。
+  ⚠ **两个帧域不能混用**（`docs/pitfalls.md`「引擎帧 vs 采样帧」）：
+  `clip.trim_*` / `clip.len` / `style.frames_hint` / `engFrames()` 都是**引擎帧**；
+  `SampleData.frame_count` / `frames` 是**采样帧**。`ratio` 只出现在**取样**处：
+  `pos0 = trim_start × ratio`、`step = speed × ratio`；而**时长**（可听多长）是
+  `tlen / speed`（引擎帧，**不再乘 ratio**）——乘了就会把“原生率 < 引擎率”的素材
+  截短 ratio 倍（实测：8 kHz 的 ogg 只响 1/6 段）。
 - **峰值与解码单遍**：桶 > 32 帧时按 `bucket/16` 步长抽样（只影响显示精度）。
 - 效果：省掉整遍 SRC 与整遍峰值遍历；**窗口仍会阻塞**（解码本身还在 UI 线程）。
 
@@ -174,8 +217,9 @@ AudioClip = { 轨道, 时间轴起止（步）, 采样内起点/终点（帧 tri
   一开始就是对的（不靠默认 4 步）。
 - 测试：`app.zig` 的 P2 三条（完成 → 资产/播放表、取消 → 无泄漏、非音频 → 不建样式），
   用现成的正弦 WAV 生成器 + `std.testing.io`。
-- **工程加载**：走**后台解码**（`beginProjectLoadAsync`）——只读头建样式 + 入队，
-  时间轴**立刻**可见（片段画"载入 N%"），解码由 worker 陆续完成；状态栏另显示"后台载入音频 (n)…"。
+- **工程加载**：走**后台解码**（`beginProjectLoadAsync`）——只读头建样式/层 + 入队，
+  时间轴**立刻**可见（片段画"载入 N%"，鼓组层行画 `加载中 42% · 文件名`），解码由 worker 陆续完成；
+  状态栏另显示"后台载入音频 (n)…"（样式 + 鼓组采样层都在计数内）。
   ⚠️ 单线程 UI 里"弹模态进度窗"是行不通的：解码还在 UI 线程时，窗口消息循环被占住，
   连标题栏都拖不动（实测反馈）——**必须交给工作线程**，进度窗只是可选的 UI 糖。
   未做（后续）：加载期**禁止播放**（用户提到"避免播到不完整的音乐"）可做成一个

@@ -261,6 +261,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             if (layers.len == 0) {
                 ui.labelClipped("（无层）用下方按钮添加；上方点「试听」暂无声", rx + 4, ry2 + 6, rw - 12, ui.theme.text_dim);
             }
+            const inst_uid = app.instruments.items[@intCast(dw.instrument)].uid;
             for (layers, 0..) |*layer, li| {
                 const rry = ry2 + @as(i32, @intCast(li)) * layer_row_h - dw.layer_scroll;
                 if (rry + layer_row_h < ry2 or rry > ry2 + list_h) continue;
@@ -271,16 +272,25 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 var ib: [16]u8 = undefined;
                 const it = std.fmt.bufPrint(&ib, "{d}", .{li + 1}) catch "";
                 ui.labelCentered(it, rx + 4, rry, layer_row_h - 2, ui.theme.text_dim);
-                var lb: [96]u8 = undefined;
+                // **异步导入中**：层行必须**带文件名**——否则多行都是“导入中 42%”，
+                // 用户根本分不出哪一层在加载（旧文案：`采样器 · 导入中 42%`）。
                 const pdisp = if (layer.kind == .vst3) layer.source_preset else presetDisplayName(layer.source_preset);
-                const full = if (pdisp.len > 0)
-                    (std.fmt.bufPrint(&lb, "{s} · {s}", .{ layer.kind.displayName(), pdisp }) catch pdisp)
+                const imp_pct: i32 = if (layer.importing)
+                    @intFromFloat(100.0 * (app.kitLayerImportProgress(inst_uid, layer.uid) orelse 0.0))
                 else
-                    (std.fmt.bufPrint(&lb, "{s} · （默认音色）", .{layer.kind.displayName()}) catch "（默认音色）");
-                var eb: [128]u8 = undefined;
+                    0;
+                var lb: [320]u8 = undefined;
+                const full = layerLabel(&lb, layer.kind.displayName(), pdisp, layer.importing, layer.load_failed, imp_pct);
+                var eb: [320]u8 = undefined;
                 const shown = util.middleEllipsis(ui, &eb, full, @max(40, rw - 216));
                 if (shown.len > 0) {
-                    ui.labelClipped(shown, rx + 24, rry + 3, @max(40, rw - 216), if (pdisp.len > 0) ui.theme.text else ui.theme.text_dim);
+                    const col = if (layer.load_failed)
+                        ui.theme.danger
+                    else if (layer.importing or pdisp.len == 0)
+                        ui.theme.text_dim
+                    else
+                        ui.theme.text;
+                    ui.labelClipped(shown, rx + 24, rry + 3, @max(40, rw - 216), col);
                 }
 
                 // **双击层行**（名称区；排除右侧增益/编辑/×）→ 打开该层乐器面板
@@ -420,6 +430,47 @@ fn drawChromeMenu(ui: *Ui, app: *App, acts: []const util.ChromeAct, collapsed: b
 fn presetDisplayName(src: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, src, '/')) |i| return src[i + 1 ..];
     return src;
+}
+
+/// 层行左栏文字（纯函数；返回值指向 `buf`，长度不足 → 退化成最短形式）。
+///
+/// 三种状态都**带上名字**——多行同状态时用户靠名字区分：
+/// - 导入中 → `加载中 42% · kick.wav`（进度在前、名字在后，不遮掉关键信息）
+/// - 失败   → `采样缺失 · kick.wav`
+/// - 正常   → `采样器 · kick.wav`
+fn layerLabel(buf: []u8, kind: []const u8, name: []const u8, importing: bool, failed: bool, pct: i32) []const u8 {
+    if (importing) {
+        return if (name.len > 0)
+            (std.fmt.bufPrint(buf, "加载中 {d}% · {s}", .{ pct, name }) catch "加载中…")
+        else
+            (std.fmt.bufPrint(buf, "加载中 {d}%", .{pct}) catch "加载中…");
+    }
+    if (failed) {
+        return if (name.len > 0)
+            (std.fmt.bufPrint(buf, "采样缺失 · {s}", .{name}) catch "采样缺失")
+        else
+            "采样缺失";
+    }
+    return if (name.len > 0)
+        (std.fmt.bufPrint(buf, "{s} · {s}", .{ kind, name }) catch name)
+    else
+        (std.fmt.bufPrint(buf, "{s} · （默认音色）", .{kind}) catch "（默认音色）");
+}
+
+test "view_drumkit: 层行文字——**导入中也显示文件名**（回归：只有“采样器 · 导入中 42%”）" {
+    var buf: [320]u8 = undefined;
+    try std.testing.expectEqualStrings("加载中 42% · kick.wav", layerLabel(&buf, "采样器", "kick.wav", true, false, 42));
+    // 名字未知（罕见：纯探针失败前的瞬时态）→ 至少给出进度
+    try std.testing.expectEqualStrings("加载中 0%", layerLabel(&buf, "采样器", "", true, false, 0));
+    try std.testing.expectEqualStrings("采样缺失 · snare.wav", layerLabel(&buf, "采样器", "snare.wav", false, true, 0));
+    try std.testing.expectEqualStrings("采样器 · kick.wav", layerLabel(&buf, "采样器", "kick.wav", false, false, 0));
+    try std.testing.expectEqualStrings("减法合成器 · （默认音色）", layerLabel(&buf, "减法合成器", "", false, false, 0));
+    // 超长名字：仍完整占入缓冲（显示层再 `middleEllipsis`，不在这里截）
+    var long: [204]u8 = @splat('a');
+    @memcpy(long[200..], ".wav");
+    const got = layerLabel(&buf, "采样器", &long, true, false, 100);
+    try std.testing.expect(std.mem.endsWith(u8, got, ".wav"));
+    try std.testing.expectEqual(@as(usize, "加载中 100% · ".len + 204), got.len);
 }
 
 /// 百分比格式（增益单元格用）

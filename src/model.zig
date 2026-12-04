@@ -288,6 +288,9 @@ pub const DrumLayer = struct {
     asset_path_len: u16 = 0,
     /// 运行时资产下标（`App.audio_assets`；-1 = 未加载/失败）
     asset_idx: i32 = -1,
+    /// **正在异步导入**（瞬态，不存档）：这层要先以“导入中”出现，
+    /// 完成后由 `App.finalizeImport` 挂上 `asset_idx`（不再在 UI 线程同步解码）。
+    importing: bool = false,
     /// 采样内起点（帧）
     trim_start: i32 = 0,
     /// 采样内长度（帧；<= 0 = 到素材末尾）
@@ -365,6 +368,18 @@ pub const DrumKit = struct {
     pub fn totalLayers(self: *const DrumKit) usize {
         var n: usize = 0;
         for (self.pads.items) |pad| n += pad.layers.items.len;
+        return n;
+    }
+
+    /// 指定类型的层数（全组）：减法层要额外占一个**合成池**（`audio.kit_max_synth_layers`，
+    /// 比槽位贵得多）——添层时按它判容量。
+    pub fn countKind(self: *const DrumKit, kind: LayerKind) usize {
+        var n: usize = 0;
+        for (self.pads.items) |pad| {
+            for (pad.layers.items) |ly| {
+                if (ly.kind == kind) n += 1;
+            }
+        }
         return n;
     }
 

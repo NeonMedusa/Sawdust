@@ -46,6 +46,13 @@ pub fn build(b: *std.Build) void {
         .file = b.path("libs/miniaudio/miniaudio_impl.c"),
         .flags = &.{"-std=c99"},
     });
+    // stb_vorbis：Ogg Vorbis 解码（公有领域）。**单独一个 TU**——它的实现段定义了一批短宏
+    // （`TRUE`/`FALSE`/`MALLOC`…），跟 miniaudio 放同一个 TU 会污染 windows.h 等系统头。
+    // miniaudio 那边只需 header-only 声明（见 `libs/miniaudio/miniaudio_impl.c`）。
+    exe.root_module.addCSourceFile(.{
+        .file = b.path("libs/stb/stb_vorbis_impl.c"),
+        .flags = &.{"-std=c99"},
+    });
 
     // Windows 系统库（窗口 + GDI 软件渲染 + 文件对话框 + shell（文件夹选择／插件管理）
     // + miniaudio 的 WASAPI 后端）
