@@ -756,22 +756,35 @@ pub fn main(init: std.process.Init) !u8 {
                     if (k.code == 0x2E) app.pending_edit_op = .delete_selected;
                     // Shift+方向键：移动选中音符（上下半音 / 左右当前网格）；
                     // Ctrl+方向键：八度 / 一小节；两者同按 → Ctrl 优先。
-                    // 仅钢琴窗（有当前样式）有效；钳制在 App.moveSelectedNotes 侧。
-                    if (app.piano.pattern != null and (k.ctrl or k.shift) and
+                    // 钢琴窗有当前样式 → 移动**音符**；否则为播放列表 → 移动**选中片段**
+                    // 上下一律 = 1 轨（轨道没有“八度”这种粗粒度），钳制在 App 侧：
+                    // 音符 `moveSelectedNotes`/`nudgeSelectedNotesExact`，
+                    // 片段 `moveSelectedClips`/`nudgeSelectedClipsExact`（组级，保持相对间距）。
+                    if ((k.ctrl or k.shift) and
                         (k.code == 0x25 or k.code == 0x26 or k.code == 0x27 or k.code == 0x28))
                     {
                         const big = k.ctrl;
-                        var mv = app.pending_move orelse MoveReq{};
-                        const grid: i32 = @max(1, model.snapSteps(app.piano.snap));
-                        mv.exact = mv.exact or big; // Ctrl 粗移 = 全有或全无（见 App.nudgeSelectedNotesExact）
-                        switch (k.code) {
-                            0x26 => mv.d_pitch += if (big) 12 else 1,
-                            0x28 => mv.d_pitch -= if (big) 12 else 1,
-                            0x25 => mv.d_step -= if (big) app.steps_per_bar else grid,
-                            0x27 => mv.d_step += if (big) app.steps_per_bar else grid,
-                            else => {},
+                        if (app.piano.pattern != null) {
+                            var mv = app.pending_move orelse MoveReq{};
+                            const grid: i32 = @max(1, model.snapSteps(app.piano.snap));
+                            mv.exact = mv.exact or big; // Ctrl 粗移 = 全有或全无（见 App.nudgeSelectedNotesExact）
+                            switch (k.code) {
+                                0x26 => mv.d_pitch += if (big) 12 else 1,
+                                0x28 => mv.d_pitch -= if (big) 12 else 1,
+                                0x25 => mv.d_step -= if (big) app.steps_per_bar else grid,
+                                0x27 => mv.d_step += if (big) app.steps_per_bar else grid,
+                                else => {},
+                            }
+                            app.pending_move = mv;
+                        } else {
+                            // 片段（播放列表）：↑/↓ = 一轨（**↑ 是上一轨 = track 减小**，见 `clipArrowMove`）
+                            const one = App.clipArrowMove(@intCast(k.code), big, @max(1, model.snapSteps(app.playlist.snap)), app.steps_per_bar);
+                            var mv = app.pending_clip_move orelse MoveReq{};
+                            mv.d_step += one.d_step;
+                            mv.d_pitch += one.d_pitch;
+                            mv.exact = mv.exact or one.exact;
+                            app.pending_clip_move = mv;
                         }
-                        app.pending_move = mv;
                     }
                     if (k.ctrl and (k.code == 'B' or k.code == 'b')) app.pending_edit_op = .clone_right;
                     if (k.ctrl and (k.code == 'C' or k.code == 'c')) app.pending_edit_op = .copy;
@@ -1389,7 +1402,7 @@ pub fn main(init: std.process.Init) !u8 {
             // 拖放坐标是**物理像素** → 转成逻辑像素再参与命中
             const dp_lx: ?i32 = if (dp) |p| i2l(p.x, scale) else null;
             const dp_ly: ?i32 = if (dp) |p| i2l(p.y, scale) else null;
-            handleDroppedFiles(&app, &win, dp_lx orelse ui.mouse_x, dp_ly orelse ui.mouse_y);
+            handleDroppedFiles(&app, &win, dp_lx orelse ui.mouse_x, dp_ly orelse ui.mouse_y, ui.renderer.logicalWidth(), ui.renderer.logicalHeight());
         }
         if (app.pending_load_sample) |pls| {
             app.pending_load_sample = null;
@@ -2844,6 +2857,45 @@ fn sortWinEntries(items: []WinEntry) void {
         while (j > 0 and items[j - 1].zp.* > key.zp.*) : (j -= 1) items[j] = items[j - 1];
         items[j] = key;
     }
+}
+
+/// 某浮动窗口此刻是否显示 + 它的 z（`null` = 没显示）。
+/// 与 `winRectOf` 共用同一张窗口表（拖放落点判定 / 遮挡判断用）。
+fn winOpenZ(app: *App, kind: app_mod.WinKind) ?i32 {
+    return switch (kind) {
+        .rack => if (app.rack.open) app.rack.z else null,
+        .synth => if (app.synth_win.open) app.synth_win.z else null,
+        .drumkit => if (app.drumkit_win.open) app.drumkit_win.z else null,
+        .mixer => if (app.mixer_win.open) app.mixer_win.z else null,
+        .effect => if (app.mixer_win.panel != null) app.effect_win.z else null,
+        .help => if (app.help_win.open) app.help_win.z else null,
+        .settings => if (app.settings_win.open) app.settings_win.z else null,
+        .plugin_mgr => if (app.plugin_mgr.open) app.plugin_mgr.z else null,
+        .auto => if (app.auto_win.open) app.auto_win.z else null,
+        .vst_auto => if (app.vst_auto.open) app.vst_auto.z else null,
+        .tap => if (app.tap_win.open) app.tap_win.z else null,
+    };
+}
+
+/// 该点上**最靠前的浮动窗口**是不是 `kind`（**拖放落点判定**用）。
+///
+/// 为什么要判最靠前：窗口是浮动的，鼓组编辑器经常盖在播放列表上——拖进去应该算
+/// “给鼓垫加采样”；反过来如果它被别的窗口压着（看不见），就不能默默吃掉拖放
+/// （用户看到的是上层窗口，“拖到看不见的窗口上没反应”比“没命中”更难理解）。
+/// 波形窗固定盖在所有浮动窗之上（不进 z 序）→ 光标在它里面时也不算。
+fn winIsTopAt(app: *App, kind: app_mod.WinKind, px: i32, py: i32, scr_w: i32, scr_h: i32) bool {
+    const my_z = winOpenZ(app, kind) orelse return false;
+    const me = winRectOf(app, kind, scr_w, scr_h);
+    if (!util.inRect(px, py, me.x, me.y, me.w, me.h)) return false;
+    if (app.wave_win.open and util.inRect(px, py, app.wave_win.x, app.wave_win.y, app.wave_win.w, app.wave_win.h)) return false;
+    for ([_]app_mod.WinKind{ .rack, .synth, .drumkit, .mixer, .effect, .help, .settings, .plugin_mgr, .auto, .vst_auto, .tap }) |k| {
+        if (k == kind) continue;
+        const z = winOpenZ(app, k) orelse continue;
+        if (z < my_z) continue; // 在下面：不可能挡住
+        const r = winRectOf(app, k, scr_w, scr_h);
+        if (util.inRect(px, py, r.x, r.y, r.w, r.h)) return false;
+    }
+    return true;
 }
 
 /// **点击置顶**：一次点击只提升**光标下最上层**的那一个窗口（`items` 需按 z 升序）。
@@ -4371,7 +4423,18 @@ fn dropAsStyles(app: *App, paths: []const []u8) usize {
     app.commitHistory("拖入音频样式");
     return created;
 }
-fn handleDroppedFiles(app: *App, win: *window.Window, px: i32, py: i32) void {
+/// 扩展名是不是音频（与「+ 采样」对话框的过滤器同一份列表）。
+/// 鼓组落点先筛一遭：`kitLayerAddSampler` 对解不了的文件**也会加一个 `load_failed` 层**，
+/// 拖个 .sf2/.mid 进去会留下一个坏层。
+fn isAudioPath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".wav", ".flac", ".mp3", ".ogg", ".opus" }) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    }
+    return false;
+}
+
+fn handleDroppedFiles(app: *App, win: *window.Window, px: i32, py: i32, scr_w: i32, scr_h: i32) void {
     var paths: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (paths.items) |p| app.allocator.free(p);
@@ -4380,8 +4443,30 @@ fn handleDroppedFiles(app: *App, win: *window.Window, px: i32, py: i32) void {
     while (win.takeDropped()) |p| paths.append(app.allocator, p) catch app.allocator.free(p);
     if (paths.items.len == 0) return;
     if (app.export_wav != null) return; // 导出期间不接编辑
-    // **只有两片**：播放列表网格内（→ 样式 + 片段）/ 网格外（→ 只建样式）。
-    // 网格外不再"静默丢弃"（实测：松手偏一点就毫无反应，而文件管理器已显示“复制成功”，很容易误会）。
+    // **三片**：鼓组编辑器窗口内（→ 该垫 `+ 采样` 快捷方式）/ 播放列表网格内
+    // （→ 样式 + 片段）/ 其它（→ 只建样式）。最后一片不再“静默丢弃”
+    // （实测：松手偏一点就毫无反应，而文件管理器已显示“复制成功”，很容易误会）。
+    // 顺序重要：鼓组窗口是**浮在**播放列表上的，先判它（且要求它是该点上最靠前的窗口）。
+    if (winIsTopAt(app, .drumkit, px, py, scr_w, scr_h) and app.drumKitWindowKit() != null) {
+        const dw = &app.drumkit_win;
+        if (dw.sel_pitch < 0) {
+            app.setToast("先在左侧选一个垫，再把音频拖进来");
+            return;
+        }
+        const pitch: u8 = @intCast(std.math.clamp(dw.sel_pitch, 0, 127));
+        var added: usize = 0;
+        for (paths.items) |p| {
+            if (!isAudioPath(p)) continue;
+            if (app.kitLayerAddSampler(dw.instrument, pitch, p)) added += 1;
+        }
+        if (added > 0) {
+            app.commitHistory("拖入采样层");
+            app.setToastWith("已向垫 {d} 添加 {d} 个采样层", .{ pitch, added });
+        } else {
+            app.setToast("添加失败（非音频文件/层数已满/采样加载失败）");
+        }
+        return;
+    }
     const hit = view_playlist.hitAt(app, px, py) orelse {
         const n = dropAsStyles(app, paths.items);
         if (n > 0) app.setToastWith("已导入 {d} 个音频样式（拖到播放列表网格内可直接放片段）", .{n});
@@ -6319,6 +6404,39 @@ test "main: 拖放只有两片——播放列表网格内 vs 网格外" {
     // 没有几何（未绘制/布局未初始化）→ 一律无落点
     app.playlist.geom = .{};
     try std.testing.expect(view_playlist.hitAt(&app, 400, 200) == null);
+}
+
+test "main: 拖放落点——鼓组编辑器只有在它是该点最上层窗口时才算命中" {
+    // 回归：编组窗口是**浮在**播放列表上的；拖音频文件进去应该等价于该垫的 `+ 采样`，
+    // 但被别的窗口压着时（看不见）就不能默默吃掉拖放——用户看到的是上层窗口。
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+
+    app.drumkit_win = .{ .open = true, .x = 100, .y = 100, .w = 400, .h = 300, .z = 50 };
+    // ① 只有鼓组窗 → 内部命中、外部不命中
+    try std.testing.expect(winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200));
+    try std.testing.expect(!winIsTopAt(&app, .drumkit, 600, 600, 2000, 1200));
+    // ② 窗口一关 → 不命中
+    app.drumkit_win.open = false;
+    try std.testing.expect(!winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200));
+    app.drumkit_win.open = true;
+    // ③ 被 z 更高的窗口（调音台）压住重叠区 → 不算命中（下层不吃拖放）
+    app.mixer_win = .{ .open = true, .x = 150, .y = 150, .w = 200, .h = 200, .z = 60 };
+    try std.testing.expect(!winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200)); // 重叠区
+    try std.testing.expect(winIsTopAt(&app, .drumkit, 110, 110, 2000, 1200)); // 未重叠区仍命中
+    // ④ 鼓组自己 z 更高 → 重叠区也算命中（就是“看得见的那一个”）
+    app.drumkit_win.z = 70;
+    try std.testing.expect(winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200));
+    // ⑤ z 更低（在后面）且不重叠的窗口不影响命中；波形窗固定盖在最上层 → 命中失效
+    app.mixer_win.z = 10;
+    try std.testing.expect(winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200));
+    app.wave_win = .{ .open = true, .x = 180, .y = 180, .w = 100, .h = 100 };
+    try std.testing.expect(!winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200));
+    app.wave_win.open = false;
+    try std.testing.expect(winIsTopAt(&app, .drumkit, 200, 200, 2000, 1200));
 }
 
 test "main: 大字号字体 = 普通字号的 4×（逻辑度量一致，不串 px_scale）" {
