@@ -1996,6 +1996,9 @@ pub const App = struct {
     pending_edit_op: ?EditOp = null,
     /// 键盘移动选中音符（Shift/Ctrl+方向键；本帧累加、音符视图消费）
     pending_move: ?MoveReq = null,
+    /// 片段键盘移动（Shift/Ctrl+方向键；**播放列表**上下文）。
+    /// 复用 `MoveReq`：`d_step` = 时间轴步，`d_pitch` = **轨道号**。
+    pending_clip_move: ?MoveReq = null,
     /// 音符剪贴板（step 为相对最左音符的偏移）
     clipboard_notes: std.ArrayListUnmanaged(ClipboardNote) = .empty,
     /// 片段剪贴板（绝对坐标；粘贴时整体平移）
@@ -2633,6 +2636,66 @@ pub const App = struct {
         }
         if (changed) self.dirty = true;
         return changed;
+    }
+
+    /// 方向键 → **片段**位移（播放列表上下文）。
+    ///
+    /// ⚠ **↑ = 上一轨 = `track` 减小**：播放列表的轨道 0 在最上面，行号向下递增；
+    /// 音符那边的 `pitch` 正好相反（音高越大越往上），不能直接照搬那个符号。
+    /// 左右同音符口径：Shift = 当前网格，Ctrl = 一小节（Ctrl 粗移 = 全有或全无）。
+    pub fn clipArrowMove(code: u16, big: bool, grid: i32, steps_per_bar: i32) MoveReq {
+        const g: i32 = @max(1, grid);
+        const bar: i32 = @max(1, steps_per_bar);
+        const step: i32 = if (big) bar else g;
+        var mv = MoveReq{ .exact = big };
+        switch (code) {
+            0x26 => mv.d_pitch = -1, // ↑ 上一轨
+            0x28 => mv.d_pitch = 1, // ↓ 下一轨
+            0x25 => mv.d_step = -step,
+            0x27 => mv.d_step = step,
+            else => {},
+        }
+        return mv;
+    }
+
+    /// 键盘微调**选中片段**（Shift+方向键；播放列表上下文）。
+    ///
+    /// 与音符同源：快照 + `moveSelectedClips`（**组级钳制**：最左片段撞 step 0、
+    /// 最上片段撞轨道 0 → 全组一起停，保持相对间距；行轴向下无限延伸）。
+    /// 返回是否有变化。
+    pub fn nudgeSelectedClips(self: *App, d_step: i32, d_track: i32) bool {
+        self.beginClipBatchSnap();
+        const changed = self.moveSelectedClips(d_step, d_track);
+        self.batch_snap.clearRetainingCapacity(); // 非拖动上下文：用完即清
+        return changed;
+    }
+
+    /// 键盘**粗移**片段（Ctrl+←/→ = 一小节）：**全有或全无**，与音符同一约定。
+    /// 理由同 `nudgeSelectedNotesExact`：部分钳制会把“小节对齐”的片段推成半小节，
+    /// 破坏拍位；宁可拒绝也不半挪。
+    pub fn nudgeSelectedClipsExact(self: *App, d_step: i32, d_track: i32) bool {
+        if (d_step == 0 and d_track == 0) return false;
+        var min_step: i32 = std.math.maxInt(i32);
+        var min_track: i32 = std.math.maxInt(i32);
+        var n: usize = 0;
+        for (self.clips.items) |c| {
+            if (!c.selected) continue;
+            min_step = @min(min_step, c.start);
+            min_track = @min(min_track, c.track);
+            n += 1;
+        }
+        if (n == 0) return false;
+        if (min_step + d_step < 0) return false; // 左移越过时间轴 0 → 整组拒
+        if (min_track + d_track < 0) return false; // 上移越过轨道 0 → 整组拒（向下不限）
+        for (self.clips.items) |*c| {
+            if (!c.selected) continue;
+            const before = c.*;
+            c.start += d_step;
+            c.track += d_track;
+            self.anchorFollow(before, c.*);
+        }
+        self.dirty = true;
+        return true;
     }
 
     /// 开始片段批量操作快照（顺序 = 数组顺序；含 `offset`——左缘拉伸需要）
@@ -7253,6 +7316,10 @@ pub const App = struct {
     }
 
     /// 按**参数名**生成曲线名（`通道1 · 音量` / `主通道 · 音量` / `通道2 · 声像`），重名自动加 `(2)`。
+    ///
+    /// 超长时**优先保末尾的参数名**：SF2 乐器的自动名是 `音色名（库名）`（实测 47 字节），
+    /// 按整串截到 `Lane.name_cap`（32）会把 ` · 音量` 一起切掉 → 用户看到一条“没命名”的曲线
+    /// （VST 乐器名短，所以看不出问题）。这里改成只缩前缀、参数名原样保留。
     pub fn autoCurveNameFor(self: *App, target: view_lane.Target, buf: []u8) []const u8 {
         var tb: [96]u8 = undefined;
         const base: []const u8 = blk: {
@@ -7300,15 +7367,55 @@ pub const App = struct {
                 },
             }
         };
-        // 重名 → 追加 (2)/(3)…
-        var out = std.fmt.bufPrint(buf, "{s}", .{base}) catch return "曲线";
+        // 超长 → 只缩前缀，保住末尾的参数名（见函数文档）
+        var out = fitCurveName(buf, base);
         var dup: usize = 1;
         while (self.curveNameTaken(out)) {
             dup += 1;
-            out = std.fmt.bufPrint(buf, "{s}{d}", .{ base, dup }) catch return out;
             if (dup > 64) break;
+            var tb2: [128]u8 = undefined;
+            const num = std.fmt.bufPrint(&tb2, "{s}{d}", .{ base, dup }) catch break;
+            out = fitCurveName(buf, num);
         }
         return out;
+    }
+
+    /// 把完整标签装进曲线名容量（`view_lane.Lane.name_cap`），**末尾的 ` · 参数名` 不动**。
+    ///
+    /// 规则：
+    /// - 装得下 → 原样拷；
+    /// - 装不下 → 以**最后一个 ` · `** 为界（所有标签都是 `容器名 · 参数名`）：
+    ///   参数名（含分隔符）保留，前缀缩到还剩的位置并补 `…`；
+    /// - 没有分隔符（如 `速度（BPM）`）或参数名本身就超长 → 整串按**码点**回退截断。
+    fn fitCurveName(out: []u8, base: []const u8) []const u8 {
+        const cap = @min(out.len, view_lane.Lane.name_cap);
+        if (base.len <= cap) {
+            @memcpy(out[0..base.len], base);
+            return out[0..base.len];
+        }
+        if (std.mem.lastIndexOf(u8, base, " · ")) |sep| {
+            const tail = base[sep..]; // " · 音量"
+            const ell = "…";
+            if (tail.len + ell.len < cap) {
+                const head = base[0..sep];
+                const hn = utf8Floor(head, cap - tail.len - ell.len);
+                @memcpy(out[0..hn], head[0..hn]);
+                @memcpy(out[hn..][0..ell.len], ell);
+                @memcpy(out[hn + ell.len ..][0..tail.len], tail);
+                return out[0 .. hn + ell.len + tail.len];
+            }
+        }
+        const n = utf8Floor(base, cap);
+        @memcpy(out[0..n], base[0..n]);
+        return out[0..n];
+    }
+
+    /// 按**码点**回退到合法 UTF-8 边界（不切出半个汉字）
+    fn utf8Floor(s: []const u8, n_in: usize) usize {
+        var n = @min(n_in, s.len);
+        if (n == s.len) return n;
+        while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+        return n;
     }
 
     /// 曲线名是否已被占用（区分命名用）
@@ -16630,6 +16737,81 @@ test "app: 片段批量操作——框选删除 + 批量移动（幂等、轨道
     try std.testing.expectEqual(@as(usize, 0), app.selectedClipCount());
 }
 
+test "app: 片段方向键映射——↑ 是**上一轨**（track 减小）、↓ 下一轨；左右 = 网格/小节" {
+    // 回归：播放列表的 track 0 在**最上面**，行号向下递增，所以 ↑ 必须让 track 减小。
+    // （音符的 pitch 恰好相反，第一版直接照搬 `+=` → 上下反了，用户实测发现。）
+    const up = App.clipArrowMove(0x26, false, 24, 96);
+    try std.testing.expectEqual(@as(i32, -1), up.d_pitch);
+    try std.testing.expectEqual(@as(i32, 0), up.d_step);
+    try std.testing.expect(!up.exact);
+    try std.testing.expectEqual(@as(i32, 1), App.clipArrowMove(0x28, false, 24, 96).d_pitch); // ↓ 下一轨
+    // Ctrl：上下同样是 1 轨（轨道没有“八度”），左右变成一小节，且 exact
+    const ctrl_up = App.clipArrowMove(0x26, true, 24, 96);
+    try std.testing.expectEqual(@as(i32, -1), ctrl_up.d_pitch);
+    try std.testing.expect(ctrl_up.exact);
+    const sh_left = App.clipArrowMove(0x25, false, 24, 96);
+    try std.testing.expectEqual(@as(i32, -24), sh_left.d_step); // Shift = 当前网格
+    const ctrl_left = App.clipArrowMove(0x25, true, 24, 96);
+    try std.testing.expectEqual(@as(i32, -96), ctrl_left.d_step); // Ctrl = 一小节
+    try std.testing.expectEqual(@as(i32, 96), App.clipArrowMove(0x27, true, 24, 96).d_step);
+    // 其它键 → 零位移
+    const none = App.clipArrowMove(0x41, false, 24, 96);
+    try std.testing.expectEqual(@as(i32, 0), none.d_step);
+    try std.testing.expectEqual(@as(i32, 0), none.d_pitch);
+}
+
+test "app: 片段键盘微调——Shift 部分钳制 / Ctrl 全有或全无（与音符同一语义）" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+
+    app.clips.append(app.allocator, .{ .track = 1, .start = 48, .len = 96, .pattern = 0, .selected = true }) catch {};
+    app.clips.append(app.allocator, .{ .track = 2, .start = 144, .len = 96, .pattern = 1, .selected = true }) catch {};
+
+    // Shift+↑：两片段各上一轨（组级钳制不触发）
+    try std.testing.expect(app.nudgeSelectedClips(0, 1));
+    try std.testing.expectEqual(@as(i32, 2), app.clips.items[0].track);
+    try std.testing.expectEqual(@as(i32, 3), app.clips.items[1].track);
+
+    // Shift+↓×3：最上那个只能下到轨道 0 → 整组只走 2（保持间距 1）
+    try std.testing.expect(app.nudgeSelectedClips(0, -3));
+    try std.testing.expectEqual(@as(i32, 0), app.clips.items[0].track);
+    try std.testing.expectEqual(@as(i32, 1), app.clips.items[1].track);
+    // 已贴地 → 再上移无变化
+    try std.testing.expect(!app.nudgeSelectedClips(0, -1));
+
+    // Shift+←：左移网格但最左只能到 0 → 整组只走 48（右侧保持相对 96）
+    try std.testing.expect(app.nudgeSelectedClips(-96, 0));
+    try std.testing.expectEqual(@as(i32, 0), app.clips.items[0].start);
+    try std.testing.expectEqual(@as(i32, 96), app.clips.items[1].start);
+
+    // Ctrl（exact）：完整位移不可行 → **一律不动**（不是“挪到墙边”）
+    app.clips.items[0].start = 48;
+    app.clips.items[1].start = 144;
+    try std.testing.expect(!app.nudgeSelectedClipsExact(-96, 0)); // 48-96 < 0 → 拒
+    try std.testing.expectEqual(@as(i32, 48), app.clips.items[0].start); // 没被动
+    try std.testing.expectEqual(@as(i32, 144), app.clips.items[1].start);
+    // 可行时整组平移一小节
+    try std.testing.expect(app.nudgeSelectedClipsExact(96, 0));
+    try std.testing.expectEqual(@as(i32, 144), app.clips.items[0].start);
+    try std.testing.expectEqual(@as(i32, 240), app.clips.items[1].start);
+    // 轨道到 0 时 Ctrl+↑ 同样整组拒（不半挪）
+    app.clips.items[0].track = 0;
+    app.clips.items[1].track = 1;
+    try std.testing.expect(!app.nudgeSelectedClipsExact(0, -1));
+    try std.testing.expectEqual(@as(i32, 0), app.clips.items[0].track);
+    // 向下不限（行轴无限延伸）
+    try std.testing.expect(app.nudgeSelectedClipsExact(0, 5));
+    try std.testing.expectEqual(@as(i32, 5), app.clips.items[0].track);
+    try std.testing.expectEqual(@as(i32, 6), app.clips.items[1].track);
+
+    // 没有选中 → 两个入口都不动
+    app.clearClipSelection();
+    try std.testing.expect(!app.nudgeSelectedClips(1, 1));
+    try std.testing.expect(!app.nudgeSelectedClipsExact(1, 1));
+}
+
 test "app: Ctrl+Q 量化音符（两端上网格 + 长度至少一格 + 只动当前样式/乐器的选中项）" {
     var app = App{ .allocator = std.testing.allocator };
     defer app.clips.deinit(app.allocator);
@@ -20969,6 +21151,46 @@ test "automation: 新建曲线按参数名自动命名（重名加序号）" {
     try std.testing.expect(app.removeAutoCurve(c3));
     try std.testing.expectEqual(@as(usize, 0), app.bindingCountOfCurve(c3));
     try std.testing.expect(app.curveIndexById(c3) == null);
+}
+
+test "automation: 乐器名很长时曲线名必须保住末尾的参数名（SF2 的 `音色名（库名）`）" {
+    // 回归：SF2 乐器自动名是 `音色名（库名）`（实测 47 字节），而 `Lane` 名字只有 32 字节。
+    // 以前按**整串**截断 → ` · 音量` 被切掉，用户看到一条“没有名字”的曲线
+    // （VST 乐器名短，所以只有 SF2 看得出问题）。现在超长只缩前缀、参数名原样保留。
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+
+    const si = app.addInstrument("Choir Aahs（Timbres of Heaven (XGM) 4.00(G)）");
+    try std.testing.expect(si >= 0);
+    const suid = app.instruments.items[@intCast(si)].uid;
+    var nb: [48]u8 = undefined;
+
+    const n = app.autoCurveNameFor(.{ .kind = .inst_vol, .uid = suid }, &nb);
+    try std.testing.expect(n.len <= view_lane.Lane.name_cap);
+    try std.testing.expect(std.mem.endsWith(u8, n, "· 音量"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(n));
+
+    // 存进 `Lane` 后又截了一次，结果同样不能切掉参数名
+    const cid = app.addAutoCurve(n);
+    var cb: [48]u8 = undefined;
+    const stored = app.curveById(cid).?.name(&cb);
+    try std.testing.expect(std.mem.endsWith(u8, stored, "· 音量"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(stored));
+
+    // 重名加序号后也仍然以参数名结尾
+    const n2 = app.autoCurveNameFor(.{ .kind = .inst_vol, .uid = suid }, &nb);
+    try std.testing.expect(std.mem.endsWith(u8, n2, "音量2"));
+    try std.testing.expect(n2.len <= view_lane.Lane.name_cap);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(n2));
+    // 其余三个声部旋钮同样保尾
+    inline for ([_]view_lane.Target.Kind{ .inst_pan, .pitch_bend, .inst_bend_range }) |k| {
+        const nm = app.autoCurveNameFor(.{ .kind = k, .uid = suid }, &nb);
+        try std.testing.expect(nm.len <= view_lane.Lane.name_cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(nm));
+    }
 }
 
 test "automation: 基准值可编辑 + 控件右键恢复默认（base/bipolar）" {

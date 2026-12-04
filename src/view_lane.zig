@@ -204,12 +204,14 @@ pub const depth_max: f32 = 2.0;
 const DragKind = enum { none, anchor, curve };
 
 pub const Lane = struct {
+    /// 曲线名容量（字节）。`app.autoCurveNameFor` 按这个上限拼名，**优先保末尾的参数名**。
+    pub const name_cap: usize = 32;
     /// **稳定 id**（单调、不重用）——绑定表按 id 引用，删除/重排不会错位
     id: u32 = 0,
     /// 曲线名（定长 UTF-8；`name_len == 0` → 显示 `curveNameFallback`）。
     /// **32 字节 = 10 个汉字**（或 32 个 ASCII）。存储放宽、**显示时中段省略**（见 `Ui.ellipsisMiddle`）：
     /// 行头列/窗口里只有 ~6 个字的位置，存不下 10 个字的名就只能截。
-    name_buf: [32]u8 = @splat(0),
+    name_buf: [name_cap]u8 = @splat(0),
     name_len: u8 = 0,
     target: Target = .{},
     /// **归属乐器**（乐器作用域的 target 用）：-1 = 未绑定。

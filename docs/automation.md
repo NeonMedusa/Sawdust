@@ -1002,8 +1002,12 @@ dd=-30px：正确 = trunc(30/8) = 3 格；叠余数后 = trunc((30+6)/8) = 4 格
 | 通道 2 的声像 | `通道2 · 声像` |
 | 主通道音量 | `主通道 · 音量` |
 | 目标解析失败 | `通道? · 音量` |
+| 乐器名很长（SF2 的 `音色名（库名）`，47 字节） | `Choir Aahs（Timbre… · 音量`（正好 32 字节；**只缩前缀，参数名不动**） |
 
-- 实现：`App.autoCurveNameFor(target, buf)` + `curveNameTaken()` 去重；
+- 实现：`App.autoCurveNameFor(target, buf)` + `curveNameTaken()` 去重，
+  末尾经 `fitCurveName()` 收进 `view_lane.Lane.name_cap`（**32 字节**，按码点回退不切汉字）。
+  ⚠ 不能按**整串**截断：SF2 乐器自动名是 `音色名（库名）`，整串截会把 ` · 音量` 一起切掉，
+  曲线看起来就像“没命名”（VST 乐器名短，所以以前只有 SF2 暴露）。
 - 自动化窗口的 `+ 新曲线并链接` 与将来的右键“创建自动化曲线”都走它。
 
 **重命名**：行头列**双击**曲线 → 弹出输入框（复用 `app.text_input`，新目标 `automation_curve_name`）→ 回车提交 `Lane.setName()`。

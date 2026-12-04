@@ -38,9 +38,9 @@ const rows = [_]Row{
     .{ .sec = false, .key = "Ctrl + X", .desc = "剪切选中内容" },
     .{ .sec = false, .key = "Ctrl + M", .desc = "静音 / 取消静音选中音符或片段" },
     .{ .sec = false, .key = "Ctrl + Q", .desc = "量化选中音符 / 片段（两端上当前网格）" },
-    .{ .sec = false, .key = "Ctrl + ↑ / ↓", .desc = "音符上 / 下移动八度" },
-    .{ .sec = false, .key = "Shift + ↑ / ↓", .desc = "音符上 / 下移动半音" },
-    .{ .sec = false, .key = "Ctrl / Shift + ← / →", .desc = "左 / 右移动一小节 / 网格" },
+    .{ .sec = false, .key = "Ctrl + ↑ / ↓", .desc = "音符上 / 下移动八度；片段上 / 下移动一轨" },
+    .{ .sec = false, .key = "Shift + ↑ / ↓", .desc = "音符上 / 下移动半音；片段上 / 下移动一轨" },
+    .{ .sec = false, .key = "Ctrl / Shift + ← / →", .desc = "音符或片段左 / 右移动一小节（Ctrl）/ 网格（Shift）" },
     .{ .sec = false, .key = "Alt + 拖动", .desc = "按 1 步（最细网格）拖动 / 拉伸 / 放置音符与片段" },
 
     .{ .sec = true, .key = "视图", .desc = "" },

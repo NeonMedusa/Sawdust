@@ -1614,6 +1614,28 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
         app.pending_edit_op = null;
     }
 
+    // ── 键盘移动选中片段（Shift/Ctrl+方向键；main 登记，钳制在 App 侧）──
+    // Shift（细移）：部分钳制（同拖动：最左/最上撞墙 → 全组停在墙边，保持相对间距）；
+    // Ctrl（粗移）：**全有或全无**（不把对齐到小节的片段推成半小节）。
+    // 连按合并为一条历史（同音符：`touchGesture` 静默 0.6 s 后钉值）。
+    if (app.pending_clip_move) |mv| {
+        app.pending_clip_move = null;
+        if (app.selectedClipCount() > 0) {
+            // 播放中：先记旧窗口（同片段拖动/量化的口径）
+            app.beginDragSnaps(null);
+            const changed = if (mv.exact)
+                app.nudgeSelectedClipsExact(mv.d_step, mv.d_pitch)
+            else
+                app.nudgeSelectedClips(mv.d_step, mv.d_pitch);
+            if (changed) {
+                if (app.syncDragSnaps()) app.skip_next_edit_rescan = true; // 旧实例释音 + 重扫
+                app.touchGesture("移动片段");
+            } else {
+                app.playlist.drag_snaps.clearRetainingCapacity();
+            }
+        }
+    }
+
     // ── **自动化面板（v0 原型）**：与钢琴窗底部**同一套布局**（`docs/automation.md` §九）──
     // 横向只覆盖**播放列表主区**（行头列 + 剪辑区），不压左侧样式栏/右侧历史栏；
     // 行头列位置放**目标切换按钮**（对应钢琴窗的 力度/声像 toggle2）。
