@@ -1,4 +1,5 @@
-//! 鼓组编辑器（浮动窗口）：左音高列表 + 右垫详情（`docs/drumkit.md` §7）。
+//! 鼓组编辑器**正文**（2026-12 已并入共用乐器窗 `synth_win`；窗口壳由 `view_synth` 负责）：
+//! 左音高列表 + 右垫详情（`docs/drumkit.md` §7）。
 //!
 //! - 左：GM 35-81 全列表 **∪ 所有已映射音高**（合并升序；自定义音高也能编辑）；
 //!   未映射行暗色、已映射行左缘强调条 + 右端 ●；点击选中。
@@ -13,104 +14,28 @@
 const std = @import("std");
 const Ui = @import("ui.zig").Ui;
 const App = @import("app.zig").App;
-const PresetSaveSource = @import("app.zig").PresetSaveSource;
+const PadMissing = @import("app.zig").PadMissing;
+const padMissingState = @import("app.zig").padMissingState;
 const model = @import("model.zig");
 const util = @import("view_util.zig");
 const audio = @import("audio.zig");
 
-const win_title_h: i32 = 22;
-const win_min_w: i32 = 560;
-const win_min_h: i32 = 320;
 const left_w: i32 = 190; // 左列表宽
 const row_h: i32 = 20; // 左列表行高
 const layer_row_h: i32 = 26; // 层行高
 const btn_h: i32 = 24; // 底部按钮高
 
-/// 返回 true = 鼠标被窗口消费
-pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
-    const dw = &app.drumkit_win;
-    if (!dw.open) return false;
-
-    // 约束在屏幕内
-    dw.w = std.math.clamp(dw.w, win_min_w, @max(win_min_w, w - 20));
-    dw.h = std.math.clamp(dw.h, win_min_h, @max(win_min_h, h - 20));
-    dw.x = std.math.clamp(dw.x, 0, @max(0, w - dw.w));
-    dw.y = std.math.clamp(dw.y, 0, @max(0, h - dw.h));
-
-    const kit = app.drumKitWindowKit() orelse {
-        // 乐器被删 / 变成非鼓组 → 自动关闭（与合成器窗口同一习惯）
-        if (dw.audition_pitch) |ap| app.auditionOffInst(dw.instrument, ap);
-        dw.open = false;
-        dw.audition_pitch = null;
-        return true;
-    };
-    const inst_idx = dw.instrument;
+/// 鼓组编辑器**正文**（窗口外壳/标题栏/动作条由 `view_synth` 负责——2026-12 已合并）。
+/// 调用方保证：`app.kitEditTarget()` 非空、`inst_idx` 就是那套鼓；`x/body_y` 是正文左上角。
+pub fn drawBody(ui: *Ui, app: *App, inst_idx: i32, x: i32, body_y: i32, w: i32, h: i32) void {
+    const kit = app.kitEditTarget() orelse return;
     const inst = &app.instruments.items[@intCast(inst_idx)];
-
-    const x = dw.x;
-    const y = dw.y;
-    const ww = dw.w;
-    const hh = dw.h;
-    const body_y = y + win_title_h;
-
-    // 选中音高钳制（选择被外部改动/存档恢复后可能越界）
-    if (dw.sel_pitch < 0 or dw.sel_pitch > 127) dw.sel_pitch = 36;
-    const sel: u8 = @intCast(dw.sel_pitch);
-
-    // 标题文本（动态：鼓组 — 乐器名；外壳画标题栏与文字）
-    var tbuf: [96]u8 = undefined;
-    const title = std.fmt.bufPrint(&tbuf, "鼓组 — {s}", .{inst.name}) catch "鼓组";
-    // 标题栏右侧还有一块“层 x/y”文字（在动作条左侧）——**先算它的宽**，
-    // 并入标题裁剪的保留区，标题文本就不会被它盖住（只会被提前中略）。
-    var cb: [24]u8 = undefined;
-    const cnt = std.fmt.bufPrint(&cb, "层 {d}/{d}", .{ kit.totalLayers(), audio.kit_max_layers }) catch "";
-    const chip_reserve: i32 = @as(i32, @intFromFloat(ui.font.measure(cnt))) + 8;
-
-    // ── 窗口外壳（共享 `util.windowChrome`；右侧动作条宽度/折叠由 `util.planChrome` 算）──
-    const plan = util.planChrome(ui, dw.x, dw.y, dw.w, win_title_h, title, .{ .auto = false });
-    if (util.windowChrome(ui, 7060, 7061, title, win_title_h, plan.reserve + chip_reserve, &dw.x, &dw.y, &dw.w, &dw.h, &dw.grab_dx, &dw.grab_dy, &dw.resize_w0, &dw.resize_h0, &dw.resize_mx, &dw.resize_my, true)) {
-        dw.open = false;
-        app.chrome_menu = null;
-        if (dw.audition_pitch) |ap| {
-            app.auditionOffInst(inst_idx, ap);
-            dw.audition_pitch = null;
-        }
-        return true;
-    }
-
-    // 标题栏右侧：层数概览 + 动作条（[预设 ▾] [保存为…]，窄面板折叠成 `▾`）
-    var opened_now: ?util.Rect = null; // 本帧刚点开 `▾`（菜单要跳过“点外部关闭”）
-    {
-        // 层数概览在动作条**左侧**（它的宽度已并入 `chip_reserve`，标题不会被盖住）
-        ui.label(cnt, x + ww - plan.reserve - chip_reserve, y + 4, ui.theme.text_dim);
-
-        var clicked: ?struct { act: util.ChromeAct, r: util.Rect } = null;
-        for (plan.btns[0..plan.n]) |b| {
-            const active = b.act == .preset and app.preset_browser.open;
-            if (util.chromeButton(ui, b, active)) clicked = .{ .act = b.act, .r = b.r };
-        }
-        if (plan.arrow) |r| {
-            const menu_open = if (app.chrome_menu) |cm| cm.panel == .drumkit else false;
-            if (util.chromeArrowButton(ui, r, menu_open)) {
-                if (menu_open) {
-                    app.chrome_menu = null;
-                } else {
-                    app.chrome_menu = .{ .panel = .drumkit, .x = r.x, .y = r.y + r.h };
-                    opened_now = r;
-                }
-                ui.active_id = 0; // 防误触发标题拖动
-            } else if (menu_open) {
-                app.chrome_menu.?.x = r.x; // 跟着面板走（菜单不掉队）
-                app.chrome_menu.?.y = r.y + r.h;
-            }
-        }
-        if (clicked) |c| {
-            runChromeAction(app, inst_idx, c.act, c.r);
-            ui.active_id = 0; // 防误触发标题拖动（同一位置按下）
-        }
-    }
-
-    const body_h = hh - win_title_h;
+    const ke = &app.kit_edit;
+    const ww = w;
+    const body_h = h;
+    // 选中音高钳制（外部改动/存档恢复后可能越界）
+    if (ke.sel_pitch < 0 or ke.sel_pitch > 127) ke.sel_pitch = 36;
+    const sel: u8 = @intCast(ke.sel_pitch);
 
     // ── 左：音高列表 ────────────────────────────────────────────
     const lx = x + 4;
@@ -134,17 +59,17 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         // 滚动条占位：有滚动条时行命中/绘制都让出 6px（否则点滚动条会同时选中下面的行）
         const row_w: i32 = left_w - (if (scroll_max > 0) @as(i32, 6) else 0);
         if (util.hitUI(ui, lx, ly, left_w, lh)) {
-            dw.scroll = std.math.clamp(dw.scroll - util.scrollDelta(ui), 0, scroll_max);
+            ke.scroll = std.math.clamp(ke.scroll - util.scrollDelta(ui), 0, scroll_max);
         }
-        dw.scroll = std.math.clamp(dw.scroll, 0, scroll_max);
+        ke.scroll = std.math.clamp(ke.scroll, 0, scroll_max);
 
         const saved = ui.renderer.pushClip(lx, ly, row_w, lh);
         defer ui.renderer.popClip(saved);
         for (pitches[0..np], 0..) |pp, i| {
-            const ry = ly + @as(i32, @intCast(i)) * row_h - dw.scroll;
+            const ry = ly + @as(i32, @intCast(i)) * row_h - ke.scroll;
             if (ry + row_h < ly or ry > ly + lh) continue;
             const mapped = kit.isMapped(@intCast(pp)); // 有层才算已映射（空垫不亮）
-            const selected = dw.sel_pitch == pp;
+            const selected = ke.sel_pitch == pp;
             const hovered = util.hitUI(ui, lx, ry, row_w, row_h);
             if (selected or hovered) {
                 ui.renderer.fillRect(lx, ry, left_w, row_h, if (selected) ui.theme.item_selected else ui.theme.item_hover);
@@ -161,17 +86,25 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             var eb: [128]u8 = undefined;
             const shown = util.middleEllipsis(ui, &eb, lbl, left_w - 52);
             if (shown.len > 0) {
-                ui.labelCentered(shown, lx + 30, ry, row_h, if (mapped) ui.theme.text else ui.theme.text_dim);
+                // 采样缺失警告：完全缺 = 红（这个垫不会出声）；部分缺 = 黄（还有其它层在响）
+                const pad_ptr: ?*const model.DrumPad = kit.find(@intCast(pp));
+                const miss: PadMissing = if (pad_ptr) |pd2| padMissingState(pd2) else .none;
+                const col = switch (miss) {
+                    .full => ui.theme.danger,
+                    .partial => ui.theme.warning,
+                    .none => if (mapped) ui.theme.text else ui.theme.text_dim,
+                };
+                ui.labelCentered(shown, lx + 30, ry, row_h, col);
             }
             if (mapped) ui.renderer.fillRect(lx + left_w - 14, ry + @divTrunc(row_h - 6, 2), 6, 6, ui.theme.accent);
             if (hovered and ui.mouse_pressed and !selected) {
-                dw.sel_pitch = pp;
-                dw.layer_scroll = 0;
+                ke.sel_pitch = pp;
+                ke.layer_scroll = 0;
             }
             // 注：点击整行**不再试听**（用户反馈：多数时候只是想切换到别的垫）；
             // 需要试听时用右侧“试听”按钮。
         }
-        _ = ui.scrollbarV(Ui.idOf("drum_pad_list", 0), lx + left_w - 5, ly, 5, lh, &dw.scroll, content_h, lh);
+        _ = ui.scrollbarV(Ui.idOf("drum_pad_list", 0), lx + left_w - 5, ly, 5, lh, &ke.scroll, content_h, lh);
     }
 
     // ── 右：垫详情 ──────────────────────────────────────────────
@@ -185,8 +118,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     {
         var hb: [96]u8 = undefined;
         var nb: [64]u8 = undefined;
-        const disp = model.drumKeyLabel(&nb, kit, dw.sel_pitch);
-        const head = std.fmt.bufPrint(&hb, "垫 {d} · {s}", .{ dw.sel_pitch, disp }) catch "";
+        const disp = model.drumKeyLabel(&nb, kit, ke.sel_pitch);
+        const head = std.fmt.bufPrint(&hb, "垫 {d} · {s}", .{ ke.sel_pitch, disp }) catch "";
         ui.label(head, rx, ry2, ui.theme.text);
         ry2 += 22;
     }
@@ -214,7 +147,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         // 试听（按住响、松开/移出停）
         const ab_x = fld_x + fld_w + 10;
         const ab_w: i32 = 56;
-        const held = dw.audition_pitch != null and dw.audition_pitch.? == dw.sel_pitch;
+        const held = ke.audition_pitch != null and ke.audition_pitch.? == ke.sel_pitch;
         const ab_hovered = util.hitUI(ui, ab_x, ry2, ab_w, fld_h);
         ui.renderer.fillRect(ab_x, ry2, ab_w, fld_h, if (held) ui.theme.accent else if (ab_hovered) ui.theme.item_hover else ui.theme.slider_track);
         ui.renderer.strokeRect(ab_x, ry2, ab_w, fld_h, ui.theme.panel_border);
@@ -222,15 +155,15 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         ui.labelCentered("试听", ab_x + @divTrunc(ab_w - at, 2), ry2, fld_h, ui.theme.text);
         if (ab_hovered and ui.mouse_pressed) {
             // 先释旧音（换音高试听时不漏 off）
-            if (dw.audition_pitch) |ap| app.auditionOffInst(inst_idx, ap);
-            dw.audition_pitch = dw.sel_pitch;
-            app.auditionOnInst(inst_idx, dw.sel_pitch);
+            if (ke.audition_pitch) |ap| app.auditionOffInst(inst_idx, ap);
+            ke.audition_pitch = ke.sel_pitch;
+            app.auditionOnInst(inst_idx, ke.sel_pitch);
         }
         // 按住期间：松开或移出按钮 → 释音（与琴键试听同一手感）
-        if (dw.audition_pitch) |ap| {
+        if (ke.audition_pitch) |ap| {
             if (!ui.mouse_down or !ab_hovered) {
                 app.auditionOffInst(inst_idx, ap);
-                dw.audition_pitch = null;
+                ke.audition_pitch = null;
             }
         }
 
@@ -239,7 +172,23 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     // 层列表
     {
-        ui.label("层", rx, ry2, ui.theme.text_dim);
+        // 表头：`层 48/128`（槽位用量）+ 本鼓组的**缺失提示**（居中、可点）
+        var cb: [32]u8 = undefined;
+        const cnt = std.fmt.bufPrint(&cb, "层 {d}/{d}", .{ kit.totalLayers(), audio.kit_max_layers }) catch "层";
+        ui.label(cnt, rx, ry2, ui.theme.text_dim);
+        // 表头右侧（“层”字右边整片空白）：本鼓组的**缺失采样提示**，点击开重定位面板。
+        // 不用 ⚠ 之类符号（字体里没有 → 画成空心方块，已有先例）。
+        const n_miss = app.kitMissingLayers(inst_idx);
+        if (n_miss > 0) {
+            var mb: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mb, "{d} 个采样缺失 · 点击扫描", .{n_miss}) catch "采样缺失";
+            // **居中醒目**（右对齐太靠边，容易看成表头装饰）；宽度给 4px 余量防最后字被截
+            const mw: i32 = @intFromFloat(ui.font.measure(msg));
+            const mx = rx + @divTrunc(rw - mw, 2);
+            const hov = util.hitUI(ui, mx - 4, ry2 - 2, mw + 8, 18);
+            ui.labelClipped(msg, mx, ry2, mw + 4, if (hov) ui.theme.text else ui.theme.warning);
+            if (hov and ui.mouse_pressed) app.openMediaRelocate(.{ .kits = app.instruments.items[@intCast(inst_idx)].uid });
+        }
         ry2 += 20;
 
         const list_h = @max(30, body_y + body_h - 8 - btn_h - 12 - ry2);
@@ -248,9 +197,9 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         const content_lh: i32 = @intCast(layers.len * @as(usize, @intCast(layer_row_h)));
         const lscroll_max = @max(0, content_lh - list_h);
         if (util.hitUI(ui, rx, ry2, rw, list_h)) {
-            dw.layer_scroll = std.math.clamp(dw.layer_scroll - util.scrollDelta(ui), 0, lscroll_max);
+            ke.layer_scroll = std.math.clamp(ke.layer_scroll - util.scrollDelta(ui), 0, lscroll_max);
         }
-        dw.layer_scroll = std.math.clamp(dw.layer_scroll, 0, lscroll_max);
+        ke.layer_scroll = std.math.clamp(ke.layer_scroll, 0, lscroll_max);
 
         // 行操作延后执行（循环内删除层会让下标失效）
         var edit_req: ?usize = null;
@@ -261,9 +210,9 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             if (layers.len == 0) {
                 ui.labelClipped("（无层）用下方按钮添加；上方点「试听」暂无声", rx + 4, ry2 + 6, rw - 12, ui.theme.text_dim);
             }
-            const inst_uid = app.instruments.items[@intCast(dw.instrument)].uid;
+            const inst_uid = inst.uid;
             for (layers, 0..) |*layer, li| {
-                const rry = ry2 + @as(i32, @intCast(li)) * layer_row_h - dw.layer_scroll;
+                const rry = ry2 + @as(i32, @intCast(li)) * layer_row_h - ke.layer_scroll;
                 if (rry + layer_row_h < ry2 or rry > ry2 + list_h) continue;
                 const row_hovered = util.hitUI(ui, rx, rry, rw, layer_row_h - 2);
                 if (row_hovered) ui.renderer.fillRect(rx, rry, rw, layer_row_h - 2, ui.theme.item_hover);
@@ -296,6 +245,13 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 // **双击层行**（名称区；排除右侧增益/编辑/×）→ 打开该层乐器面板
                 // ——与机架“双击乐器名”同一习惯（`[编辑]` 按钮仍保留）
                 if (util.hitUI(ui, rx, rry, @max(40, rw - 192), layer_row_h - 2) and ui.mouse_double) edit_req = li;
+                // **单击采样层行**：波形窗开着就切到这一层（同乐器面板“单击换内容”）。
+                // 双击那一帧也会先走到这里（幂等：目标一样，只是再置顶一次）。
+                if (util.hitUI(ui, rx, rry, @max(40, rw - 192), layer_row_h - 2) and ui.mouse_pressed and
+                    app.wave_win.open and layer.kind == .sampler)
+                {
+                    app.openWaveForLayer(inst_idx, sel, li);
+                }
 
                 // 增益（上下拖动；松手时 coalesce 提交）
                 const gx = rx + rw - 158;
@@ -322,7 +278,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 ui.labelCentered("×", db_x, rry + 2, layer_row_h - 6, ui.theme.text);
                 if (db_hovered and ui.mouse_pressed) del_req = li;
             }
-            _ = ui.scrollbarV(Ui.idOf("drum_layer_list", 0), rx + rw - 5, ry2, 5, list_h, &dw.layer_scroll, content_lh, list_h);
+            _ = ui.scrollbarV(Ui.idOf("drum_layer_list", 0), rx + rw - 5, ry2, 5, list_h, &ke.layer_scroll, content_lh, list_h);
         }
 
         if (edit_req) |li| {
@@ -343,7 +299,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         if (del_req) |li| {
             if (app.kitLayerRemove(inst_idx, sel, li)) {
                 app.commitHistory("删除层");
-                dw.layer_scroll = 0;
+                ke.layer_scroll = 0;
             }
         }
     }
@@ -379,51 +335,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         }
     }
 
-    // 折叠菜单（`▾`）——内容之后画（盖住面板正文）；`menuPanel` 会登记 overlay 矩形。
-    drawChromeMenu(ui, app, plan.acts[0..plan.n], plan.arrow != null, opened_now);
-
-    return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
-}
-
-/// 标题栏动作的实际行为（**按钮与折叠菜单共用**）。`r` = 触发控件的矩形。
-fn runChromeAction(app: *App, inst_idx: i32, act: util.ChromeAct, r: util.Rect) void {
-    switch (act) {
-        // 鼓组面板没有“自动化”（层级的自动化入口在合成器窗口里）
-        .auto => {},
-        .preset => {
-            if (app.preset_browser.open) {
-                app.preset_browser.open = false;
-            } else {
-                app.openPresetBrowser(.{ .replace = .{ .instrument = inst_idx } });
-            }
-        },
-        .save => {
-            const save_src = PresetSaveSource{ .kit = inst_idx };
-            app.beginRenamePreset(r.x - 60, r.y + r.h + 2, save_src, app.presetPrefillName(save_src));
-            app.preset_browser.open = false;
-        },
-    }
-}
-
-/// 画折叠菜单（仅当 `▾` 处于折叠态且菜单属于本面板）。
-/// `opened_by` = 本帧刚点开 `▾` 时的按钮矩形——**必须**传下去，
-/// 否则菜单会在打开那一帧被“点外部关闭”立刻关掉（实测 bug）。
-fn drawChromeMenu(ui: *Ui, app: *App, acts: []const util.ChromeAct, collapsed: bool, opened_by: ?util.Rect) void {
-    if (!collapsed) {
-        // 面板变宽→又摆得下按钮了：清掉可能残留的菜单状态
-        if (app.chrome_menu) |cm| {
-            if (cm.panel == .drumkit) app.chrome_menu = null;
-        }
-        return;
-    }
-    const cm = if (app.chrome_menu) |*c| (if (c.panel == .drumkit) c else null) else null;
-    const p = cm orelse return;
-    var open = true;
-    const bounds = util.Rect{ .x = 0, .y = 0, .w = ui.renderer.logicalWidth(), .h = ui.renderer.logicalHeight() };
-    const picked = util.chromeMenuPanel(ui, &p.x, &p.y, &open, acts, bounds, opened_by);
-    if (open) return;
-    if (picked) |act| runChromeAction(app, app.drumkit_win.instrument, act, .{ .x = p.x + 40, .y = p.y, .w = 0, .h = 0 });
-    app.chrome_menu = null;
+    // 折叠菜单、“层 x/y”概览等外壳件都在 `view_synth` 里（本函数只画正文）
 }
 
 /// 来源预设名 `分类/名字` → 显示名（取 `/` 后部分；无前缀则原样）

@@ -797,6 +797,17 @@ pub fn hitUI(ui: *Ui, x: i32, y: i32, w: i32, h: i32) bool {
     return !ui.input_blocked and inRect(ui.mouse_x, ui.mouse_y, x, y, w, h);
 }
 
+/// 在矩形内**水平 + 垂直**居中画文本（`Ui.labelCentered` 只管垂直）；
+/// 文本比矩形宽时退化为裁剪 + 省略号。
+pub fn labelCenteredIn(ui: *Ui, text: []const u8, x: i32, y: i32, w: i32, h: i32, color: r_mod.Color) void {
+    const tw: i32 = @intFromFloat(ui.font.measure(text));
+    if (tw <= w) {
+        ui.labelCentered(text, x + @divTrunc(w - tw, 2), y, h, color);
+    } else {
+        ui.labelClipped(text, x + 2, y + @divTrunc(h - @as(i32, @intFromFloat(ui.font.lineHeight())), 2), w - 4, color);
+    }
+}
+
 // ── 时间轴网格（播放列表与钢琴卷帘共用）──
 
 /// 通用时间轴网格绘制（播放列表/钢琴卷帘共用）。
