@@ -283,11 +283,17 @@ pub const DrumLayer = struct {
     plugin_cid_len: u8 = 0,
 
     // ── 采样器层（kind == .sampler）──
-    /// 采样源文件路径（固定缓冲；存档按相对路径）
+    /// 采样源文件路径（固定缓冲；**绝对路径**；存档另存一份相对做兜底）
     asset_path: [512]u8 = @splat(0),
     asset_path_len: u16 = 0,
     /// 运行时资产下标（`App.audio_assets`；-1 = 未加载/失败）
     asset_idx: i32 = -1,
+    /// 文件内容指纹（xxh3-64；0 = 未知/旧档）——媒体重定位靠它
+    fp: u64 = 0,
+    /// 文件字节数（0 = 未知；扫描时先按它筛候选）
+    file_bytes: u64 = 0,
+    /// 文件时长（**原生**毫秒；0 = 未知/旧档）——媒体重定位的「时长」条件
+    dur_ms: u32 = 0,
     /// **正在异步导入**（瞬态，不存档）：这层要先以“导入中”出现，
     /// 完成后由 `App.finalizeImport` 挂上 `asset_idx`（不再在 UI 线程同步解码）。
     importing: bool = false,
