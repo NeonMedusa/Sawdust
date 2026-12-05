@@ -8,7 +8,7 @@
 
 | 格式 | 当前版本常量 | 含义 | 已发布？ |
 |---|---|---|---|
-| **`.saw`（唯一工程格式）** | `persist.binary_version = 10` | v10 = **纯新增字段**（`SavedInstrument.pitch`、`SavedSynth.bend_range`）；v9 = U 96→3840 + 自动化整套 + 清格式 | v9 ✅ 已发布（v19 及以前写的是 v9）→ **读 v9 靠字段门控，无需值迁移** |
+| **`.saw`（唯一工程格式）** | `persist.binary_version = 12` | v12 = **媒体定位**（绝对路径 + `*_rel` 相对兜底 + `fp`/`file_bytes` 指纹 + `dur_ms` 时长；路径改存绝对）；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11 ✅ 已发布；v12 只新增字段 → 旧档靠字段门控，**无需迁移函数** |
 
 > **工程存档只有二进制一种**。JSON 工程通道（`toJson`/`fromJson`、"导入 JSON"“导出 JSON”）
 > 已在 v9 这一轮**整条删掉**——理由与经过见「v9 清格式」节。预设、`settings.json` 仍是 JSON，
@@ -24,7 +24,9 @@
 | v7 | `Project.instrument_order`（乐器上下移，`c47a6c3`） | `×40` + `instrument_order` 缺失 → 空（按槽位顺序） |
 | v8 | 音符/片段静音 `muted`（静音体系那一轮） | `×40` + `muted` 缺失 → `false` |
 | **v9** | **自动化整套**（`auto_lanes`/`auto_bindings`/`auto_sel`）+ `SavedBinding.smooth_ms·invert·param_id·target_slot` + `SavedInstrument/SavedMixerChannel/SavedEffectSlot/SavedDrumLayer.uid` + **单位 U 96→3840** + **清格式**（删 5 个死字段、`bpm` 改 f32、删 JSON 通道） | 不发迁移（已是新单位） |
-| **v10（当前）** | 纯新增：`SavedInstrument.pitch`（弯音位置）、`SavedSynth.bend_range`（弯音行程） | v9 档：这两个字段不读（取声明默认）——**漏登就整档错位**（实测：v9 工程打不开） |
+| **v10** | 纯新增：`SavedInstrument.pitch`（弯音位置） | v9 档：不读（取默认 0.5） |
+| **v11** | `SavedInstrument.bend_range` / `name_custom` + **SF2 字段**（`sf2_path`/`sf2_bank`/`sf2_program`/`sf2_sig`） | v10 档：不读（取默认）——**漏登就整档错位**（实测：真实 v10 工程打不开） |
+| **v12（当前）** | **媒体定位**：`SavedAudioStyle.path_rel/fp/file_bytes/dur_ms/name_custom`、`SavedDrumLayer.asset_path_rel/fp/file_bytes/dur_ms`、`SavedInstrument.sf2_path_rel`；**路径一律写绝对**（相对只做兜底） | v11 及以前：这些字段跳过 → `path_rel = ""`、`fp = 0`、`file_bytes = 0`、`dur_ms = 0`（不参与指纹/尺寸/时长匹配）、`name_custom = false`（会随换文件自动改名）；旧档 `path` 若是相对路径 → 读取时由 `App.resolveMediaPath` 的 legacy 分支拼接 base_dir。**无需迁移函数**（值域没变，只是多一种写法） |
 
 > **v9 已随正式版发布 → 格式冻结**。旧档已经在用户手上，所以：
 > - **只加字段**（旧档填默认）→ 仍旧登记 `introducedVersion = 9`，不必抬版；

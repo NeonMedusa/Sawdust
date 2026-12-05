@@ -360,7 +360,16 @@ fn drawRow(ui: *Ui, app: *App, idx: usize, row: usize, x: i32, y: i32, w: i32, c
     // 名称（点击选中；双击打开编辑器；右键乐器菜单）
     const name_w = @min(util.rack_name_w, w - (cx - x) - 10);
     const name_hovered = util.hitUI(ui, cx, y + 2, name_w, util.rack_row_h - 4);
-    const name_col = if (inst.load_failed) ui.theme.danger else if (selected) ui.theme.text else ui.theme.text_dim;
+    // 名字颜色：加载失败 = 红（那个乐器不能响）；鼓组有采样缺失 = 警告黄（还能响，但少了东西）
+    const kit_missing = if (inst.kit != null) app.kitMissingLayers(@intCast(@min(idx, std.math.maxInt(i32)))) > 0 else false;
+    const name_col = if (inst.load_failed)
+        ui.theme.danger
+    else if (kit_missing)
+        ui.theme.warning
+    else if (selected)
+        ui.theme.text
+    else
+        ui.theme.text_dim;
     ui.labelClipped(inst.name, cx + 4, y + @divTrunc(util.rack_row_h - 10, 2), name_w - 8, name_col);
     if (name_hovered and ui.mouse_pressed) {
         app.setInstrument(@intCast(idx)); // 切换清选区（防跨乐器孤儿选区）

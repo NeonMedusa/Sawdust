@@ -5,6 +5,7 @@
 //! 避免 50+ 个平铺字段互相混淆。
 
 const text_edit = @import("text_edit.zig");
+const filedialog = @import("filedialog.zig");
 const std = @import("std");
 const audio = @import("audio.zig");
 const model = @import("model.zig");
@@ -114,6 +115,10 @@ pub const AudioAsset = struct {
     peaks: []Peak,
     /// 每桶帧数
     peak_frames: u32,
+    /// 文件内容指纹（xxh3-64 of 原始文件字节；0 = 算不出来）——媒体重定位靠它
+    fp: u64 = 0,
+    /// 文件字节数（扫描时先用它筛候选，避免白算指纹）
+    file_bytes: u64 = 0,
 
     /// 峰值类型**单一真源**在 `audio_import.Peak`（异步导入的 worker 也要写同一布局）
     pub const Peak = audio_import.Peak;
@@ -129,7 +134,7 @@ pub const AudioAsset = struct {
 /// 音频样式（编号 = 下标；与音符样式对称：**通道/增益共享给全部片段实例**）
 pub const AudioStyle = struct {
     name: []u8,
-    /// 绝对路径（会话态；存档转相对工程目录）
+    /// 绝对路径（会话态；存档也存绝对 + 一份相对做兜底）
     path: []u8,
     /// 资产下标（`audio_assets`；-1 = 未加载/失败）
     asset: i32 = -1,
@@ -140,10 +145,548 @@ pub const AudioStyle = struct {
     /// **运行时**（不入存档）：读文件头得到的引擎帧数。
     /// 异步导入未完成（`asset == -1`）时，片段长度/波形宽度用它算
     frames_hint: u64 = 0,
+    /// 文件内容指纹（xxh3-64；0 = 未知/旧档）——媒体重定位靠它
+    fp: u64 = 0,
+    /// 文件字节数（0 = 未知）
+    file_bytes: u64 = 0,
+    /// 文件时长（**原生**毫秒；0 = 未知/旧档）——媒体重定位的「时长」条件
+    dur_ms: u32 = 0,
+    /// 名字被**用户亲手改过**（同 `Instrument.name_custom`）：“换文件…”时只有它为 false
+    /// 才会把名字改成新文件名
+    name_custom: bool = false,
+    /// **文件确实找不到/导入失败**（运行时；驱动“缺失”提示与重定位面板）
+    missing: bool = false,
 };
 
 /// 退役中的音频播放表（音频线程可能仍在读旧指针；帧末倒计时后释放）
 pub const RetiredAudioTable = struct { tbl: *const audio.AudioTable, countdown: u8 };
+
+/// 媒体重定位面板的**过滤**（2026-12）：入口决定默认值，面板顶部可手动切。
+/// 注：只是“看得见什么”——`应用` 仍按**路径**广播，一个文件被样式和鼓组层共用时，
+/// 从任一视图修一次就两边都好。
+pub const MediaFilter = union(enum) {
+    /// 音频样式 + 所有鼓组采样层
+    all,
+    /// 只看音频样式
+    styles,
+    /// 只看鼓组采样层；`null` = 所有鼓组（手动点“鼓组”过滤），`uid` = 某一套（从鼓组表头进来）
+    kits: ?u32,
+};
+
+/// 过滤是否完全相同（union 不能直接 `==`；`kits` 要比 uid）
+pub fn mediaFilterEql(a: MediaFilter, b: MediaFilter) bool {
+    return switch (a) {
+        .all => b == .all,
+        .styles => b == .styles,
+        .kits => |ka| switch (b) {
+            .kits => |kb| (ka == null and kb == null) or (ka != null and kb != null and ka.? == kb.?),
+            else => false,
+        },
+    };
+}
+
+/// 某一行在当前过滤下是否可见（纯函数；**只影响显示/应用**，不影响收集）
+pub fn mediaRowMatches(filter: MediaFilter, r: *const MediaRelocate.Row) bool {
+    return switch (filter) {
+        .all => true,
+        .styles => r.style_refs > 0,
+        .kits => r.layer_refs > 0,
+    };
+}
+
+/// 极简自旋锁：只保护候选表的结构（临界区都是微秒级，不会有人抱很久）。
+/// 不用 `std.Io.Mutex` 是因为它的 `lock/unlock` 需要 `io` 参数，
+/// 而单测里造 App 时不一定有 io。
+pub const SpinLock = struct {
+    held: std.atomic.Value(bool) = .init(false),
+
+    pub fn lock(self: *SpinLock) void {
+        var spins: u32 = 0;
+        while (self.held.swap(true, .acquire)) {
+            std.atomic.spinLoopHint();
+            spins +%= 1;
+            // 真的等久了就让出一口气（UI 查表可能几毫秒；worker 不至于自害）
+            if (spins > 2048) {
+                std.Thread.yield() catch {};
+                spins = 0;
+            }
+        }
+    }
+    pub fn unlock(self: *SpinLock) void {
+        self.held.store(false, .release);
+    }
+};
+
+/// **媒体重定位面板**（浮窗）：列出缺失的音频文件，支持“扫描文件夹”（按勾选的条件建议）
+/// 与“逐个指定文件”（手动兜底）；`应用` 才写入（一条历史，可撤销）。
+///
+/// 匹配模型（用户拍板）：**五条线索的 AND 子集**——候选必须**同时满足所有勾上的条件**，
+/// 用户可以只勾一项（面板会提醒“勾得太少会匹配到错文件”）。
+/// 不搞“优先级阶梯”：勾选一变就**纯查表重算**（几毫秒），用户自己看去或拧。
+pub const MediaRelocate = struct {
+    open: bool = false,
+    x: i32 = 170,
+    y: i32 = 130,
+    w: i32 = 660,
+    h: i32 = 430,
+    z: i32 = 0,
+    scroll: i32 = 0,
+    /// 列表过滤（入口决定默认：样式栏 → `.styles`；鼓组表头 → `.kits = uid`）
+    filter: MediaFilter = .all,
+    /// 面板顶部那一行要显示“扫的是哪个文件夹”（空 = 还没扫过）
+    scan_root: []u8 = &.{},
+    /// 匹配条件（**AND 语义**；默认勾「名称 + 后缀」）
+    rule: Rule = .{},
+
+    rows: std.ArrayListUnmanaged(Row) = .empty,
+    /// 窗口外壳的拖动/缩放工作变量（由 `view_util.windowChrome` 写回）
+    grab_dx: i32 = 0,
+    grab_dy: i32 = 0,
+    resize_w0: i32 = 0,
+    resize_h0: i32 = 0,
+    resize_mx: i32 = 0,
+    resize_my: i32 = 0,
+
+    // ── 扫描作业：**单个**后台线程（HDD 上多线程只会把磁头排队拖慢整个系统）──
+    // 阶段 ① 列目录 + stat（总是跑）→ ② probe 文件头（勾了「时长」才跑）→
+    // ③ 全量哈希（勾了「指纹」才跑）。每个阶段都**可中断、可续跑**。
+    scanning: bool = false,
+    scan_thread: ?std.Thread = null,
+    /// 停止标志（UI 置位；worker 每个文件看一眼）
+    scan_quit: std.atomic.Value(bool) = .init(false),
+    /// 本次要跑哪些阶段（UI 在 spawn 前写；worker 读）
+    want_dur: std.atomic.Value(bool) = .init(false),
+    want_fp: std.atomic.Value(bool) = .init(false),
+    /// 上一轮**实际跑过**哪些阶段（用于“跑的时候还没勾 → 补一轮”；
+    /// 也防止 probe 恒失败时无限重跑）
+    ran_dur: std.atomic.Value(bool) = .init(false),
+    ran_fp: std.atomic.Value(bool) = .init(false),
+    /// 当前阶段（worker 写，UI 读）：0 idle / 1 listing / 2 probe / 3 hash
+    scan_stage: std.atomic.Value(u8) = .init(0),
+    dirs: std.ArrayListUnmanaged([]u8) = .empty,
+    /// 候选文件表（扫完保留：勾选变化只是**查这张表**，不重扫）
+    files: std.ArrayListUnmanaged(Cand) = .empty,
+    /// 表/目录栈的锁（worker 写入，UI 查表）
+    mutex: SpinLock = .{},
+    /// 进度（worker 写，UI 读——不用抢锁）
+    files_n: std.atomic.Value(usize) = .init(0),
+    dirs_n: std.atomic.Value(usize) = .init(0),
+    cursor_n: std.atomic.Value(usize) = .init(0),
+    skipped_n: std.atomic.Value(usize) = .init(0),
+
+    pub const max_files: usize = 20_000;
+
+    /// 「时长」容差（毫秒）：容忍不同编码器的首尾 padding
+    pub const dur_tolerance_ms: u32 = 50;
+
+    pub const Stage = enum { idle, listing, probe, hash };
+
+    /// 五条线索（顺序 = 面板里 checkbox 的顺序）
+    pub const Cue = enum(u3) {
+        /// 文件字节完全相同（xxh3-64）——最可靠
+        fp,
+        /// 文件名（忽略大小写与扩展名）
+        name,
+        /// 字节数完全相同
+        size,
+        /// 时长相同（±50 ms）
+        dur,
+        /// 后缀名相同（.wav / .flac …）
+        ext,
+    };
+
+    pub fn cueBit(c: Cue) u8 {
+        return @as(u8, 1) << @backingInt(c);
+    }
+    pub fn cueLabel(c: Cue) []const u8 {
+        return switch (c) {
+            .fp => "指纹",
+            .name => "名称",
+            .size => "尺寸",
+            .dur => "时长",
+            .ext => "后缀",
+        };
+    }
+
+    /// 勾选集合（**AND 语义**：候选必须同时满足所有勾上的条件）
+    pub const Rule = struct {
+        fp: bool = false,
+        name: bool = true,
+        size: bool = false,
+        dur: bool = false,
+        ext: bool = true,
+
+        pub fn get(self: Rule, c: Cue) bool {
+            return switch (c) {
+                .fp => self.fp,
+                .name => self.name,
+                .size => self.size,
+                .dur => self.dur,
+                .ext => self.ext,
+            };
+        }
+        pub fn set(self: *Rule, c: Cue, on: bool) void {
+            switch (c) {
+                .fp => self.fp = on,
+                .name => self.name = on,
+                .size => self.size = on,
+                .dur => self.dur = on,
+                .ext => self.ext = on,
+            }
+        }
+        pub fn mask(self: Rule) u8 {
+            var m: u8 = 0;
+            for (std.enums.values(Cue)) |c| {
+                if (self.get(c)) m |= cueBit(c);
+            }
+            return m;
+        }
+        /// 只勾了“时长/后缀”这类弱线索（鉴别力太低，几乎只能筛出噪音）
+        pub fn tooWeak(self: Rule) bool {
+            const m = self.mask();
+            return m != 0 and (m & (cueBit(.fp) | cueBit(.name) | cueBit(.size))) == 0;
+        }
+    };
+
+    /// 候选文件（扫描表的一行）
+    pub const Cand = struct {
+        path: []u8,
+        /// basename 的**小写副本**（`key()` / `ext()` 都是它的一段）
+        lname: []u8,
+        /// 名称主体长度（其余是 `.ext`；无后缀 = lname.len）
+        key_len: usize,
+        size: u64 = 0,
+        /// 原生时长（毫秒；0 = 未 probe）
+        dur_ms: u32 = 0,
+        /// 指纹（0 = 未哈希）
+        fp: u64 = 0,
+
+        pub fn key(self: *const Cand) []const u8 {
+            return self.lname[0..self.key_len];
+        }
+        pub fn ext(self: *const Cand) []const u8 {
+            return if (self.key_len >= self.lname.len) "" else self.lname[self.key_len + 1 ..];
+        }
+    };
+
+    pub const Basis = enum {
+        none,
+        /// 手动指定（`[选择…]`）——不参与规则判定
+        manual,
+        /// 按当前规则命中（具体命中了哪几条看 `Row.hit`）
+        match,
+    };
+
+    /// 建议的“可信度”（决定颜色）：
+    /// 强 = 有指纹，或“名称 + ≥2 条其他线索”；
+    /// 中 = “名称 + 1 条”或“尺寸 + ≥1 条”；弱 = 单靠一条或只靠时长/后缀。
+    pub const Strength = enum { weak, medium, strong };
+    pub fn matchStrength(hit: u8) Strength {
+        if (hit & cueBit(.fp) != 0) return .strong;
+        const has_name = hit & cueBit(.name) != 0;
+        const has_size = hit & cueBit(.size) != 0;
+        const n: u8 = @popCount(hit);
+        if (has_name) return if (n >= 3) .strong else if (n == 2) .medium else .weak;
+        if (has_size and n >= 2) return .medium;
+        return .weak;
+    }
+
+    pub const Row = struct {
+        /// 存档里的原路径（绝对；去重键）
+        old_path: []u8,
+        /// 展示名（basename，含后缀）
+        name: []u8,
+        /// basename 的**小写副本**（`key()` / `ext()` 都是它的一段）
+        lname: []u8,
+        key_len: usize,
+        fp: u64 = 0,
+        bytes: u64 = 0,
+        /// 存档里的时长（0 = 未知/旧档——勾了「时长」就永远不成立，不做特判）
+        dur_ms: u32 = 0,
+        style_refs: usize = 0,
+        layer_refs: usize = 0,
+        /// 找到的新路径（null = 未定位）
+        cand: ?[]u8 = null,
+        basis: Basis = .none,
+        /// 命中的线索位（`basis == .match` 时有效）
+        hit: u8 = 0,
+        /// 满足条件的候选个数（>1 → 面板显示“候选 N 个”）
+        cand_n: usize = 0,
+        /// 未定位时的诊断（“最接近的候选差在哪”；堆分配，空 = 无）
+        miss: ?[]u8 = null,
+
+        pub fn key(self: *const Row) []const u8 {
+            return self.lname[0..self.key_len];
+        }
+        pub fn ext(self: *const Row) []const u8 {
+            return if (self.key_len >= self.lname.len) "" else self.lname[self.key_len + 1 ..];
+        }
+        /// 这一行缺哪些线索的存档信息（位集；只关心**勾上了的**条件）
+        pub fn missingCues(self: *const Row, rule: Rule) u8 {
+            var m: u8 = 0;
+            if (rule.size and self.bytes == 0) m |= cueBit(.size);
+            if (rule.dur and self.dur_ms == 0) m |= cueBit(.dur);
+            if (rule.fp and self.fp == 0) m |= cueBit(.fp);
+            return m;
+        }
+    };
+};
+
+/// basename → 小写副本 + 名称主体长度（无后缀时 = 全长）
+///
+/// 媒体重定位的「名称」就是比这个键：**忽略大小写、不比较后缀**
+/// （`.` 在开头/无后缀/`.` 在末尾都按“无后缀”处理）。
+pub fn lowerBaseName(alloc: std.mem.Allocator, name: []const u8) ?struct { buf: []u8, key_len: usize } {
+    const b = alloc.dupe(u8, name) catch return null;
+    for (b) |*ch| ch.* = std.ascii.toLower(ch.*);
+    var kl = b.len;
+    if (std.mem.lastIndexOfScalar(u8, b, '.')) |dot| {
+        if (dot > 0) kl = dot;
+    }
+    return .{ .buf = b, .key_len = kl };
+}
+
+/// 时长是否落在容差内（毫秒）
+fn durClose(a: u32, b: u32) bool {
+    const d = if (a > b) a - b else b - a;
+    return d <= MediaRelocate.dur_tolerance_ms;
+}
+
+/// 候选命中了哪些线索（位集）。**注意：缺数据 = 不命中**（不做特判/不跳过）
+fn mediaCandHitBits(rule: MediaRelocate.Rule, r: *const MediaRelocate.Row, c: *const MediaRelocate.Cand) u8 {
+    var h: u8 = 0;
+    if (rule.fp and r.fp != 0 and c.fp != 0 and c.fp == r.fp) h |= MediaRelocate.cueBit(.fp);
+    if (rule.size and c.size == r.bytes) h |= MediaRelocate.cueBit(.size);
+    if (rule.name and std.mem.eql(u8, r.key(), c.key())) h |= MediaRelocate.cueBit(.name);
+    if (rule.ext and std.mem.eql(u8, r.ext(), c.ext())) h |= MediaRelocate.cueBit(.ext);
+    if (rule.dur and r.dur_ms != 0 and c.dur_ms != 0 and durClose(r.dur_ms, c.dur_ms)) h |= MediaRelocate.cueBit(.dur);
+    return h;
+}
+
+/// 候选是否满足**所有勾上的条件**（AND 语义）
+fn mediaCandMatches(rule: MediaRelocate.Rule, r: *const MediaRelocate.Row, c: *const MediaRelocate.Cand) bool {
+    return mediaCandHitBits(rule, r, c) == rule.mask();
+}
+
+/// 平局裁决：同目录前缀越长越优先（按目录边界截断），同后缀次之
+fn mediaCandScore(r: *const MediaRelocate.Row, c: *const MediaRelocate.Cand) i64 {
+    const n = @min(r.old_path.len, c.path.len);
+    var i: usize = 0;
+    while (i < n and r.old_path[i] == c.path[i]) i += 1;
+    while (i > 0 and i < n and c.path[i - 1] != std.fs.path.sep) i -= 1;
+    var sc: i64 = @as(i64, @intCast(i)) * 4;
+    if (std.mem.eql(u8, r.ext(), c.ext())) sc += 2;
+    return sc;
+}
+
+/// 把线索位集写成 `「名称」「后缀」`（返回写入长度；空间不够就停）
+fn cueListInto(buf: []u8, bits: u8) usize {
+    var n: usize = 0;
+    for (std.enums.values(MediaRelocate.Cue)) |c| {
+        if (bits & MediaRelocate.cueBit(c) == 0) continue;
+        const p = std.fmt.bufPrint(buf[n..], "「{s}」", .{MediaRelocate.cueLabel(c)}) catch break;
+        n += p.len;
+    }
+    return n;
+}
+
+/// 字节数 → “1.2 MB”（面板诊断文案用）
+fn fmtBytes(buf: []u8, n: u64) []const u8 {
+    if (n >= 1 << 20) {
+        const v = @as(f64, @floatFromInt(n)) / @as(f64, 1 << 20);
+        return std.fmt.bufPrint(buf, "{d:.1} MB", .{v}) catch "?";
+    }
+    if (n >= 1024) {
+        const v = @as(f64, @floatFromInt(n)) / 1024.0;
+        return std.fmt.bufPrint(buf, "{d:.0} KB", .{v}) catch "?";
+    }
+    return std.fmt.bufPrint(buf, "{d} B", .{n}) catch "?";
+}
+
+/// 毫秒 → “2.51 s”
+fn fmtDur(buf: []u8, ms: u32) []const u8 {
+    const s = @as(f64, @floatFromInt(ms)) / 1000.0;
+    return std.fmt.bufPrint(buf, "{d:.2} s", .{s}) catch "?";
+}
+
+/// 媒体缺失汇总（驱动 UI 提示）
+pub const MediaMissing = struct {
+    /// 去重后的文件数
+    files: usize = 0,
+    /// 引用处数（音频样式 / 鼓组采样层）
+    style_refs: usize = 0,
+    layer_refs: usize = 0,
+};
+
+/// 鼓垫的缺失程度（供电色用）：`full` = **所有层**都缺（非采样层永远不“缺”，
+/// 所以有一层减法/VST3 就只能是 `partial`）
+pub const PadMissing = enum { none, partial, full };
+
+/// 统计一个垫的缺失情况（纯函数；含非采样层参与分母）
+pub fn padMissingState(pad: *const model.DrumPad) PadMissing {
+    var total: usize = 0;
+    var missing: usize = 0;
+    for (pad.layers.items) |ly| {
+        total += 1;
+        if (ly.kind != .sampler) continue; // 减法/VST3 层不会“文件缺失”
+        if (ly.importing or ly.asset_idx >= 0) continue;
+        if (ly.assetPath().len == 0) continue; // 空层（还没选采样）不算缺失
+        missing += 1;
+    }
+    if (missing == 0) return .none;
+    return if (missing >= total) .full else .partial;
+}
+
+/// 路径是否绝对（Windows 盘符 / POSIX 根 / 反斜杠开头）
+pub fn isAbsPath(p: []const u8) bool {
+    if (p.len == 0) return false;
+    if (p.len >= 2 and p[1] == ':') return true;
+    return p[0] == '/' or p[0] == '\\';
+}
+
+const PathParts = struct {
+    /// 根：Windows = `C:`（大小写不敏感）/ POSIX = `/`
+    root: []const u8 = "",
+    comps: [48][]const u8 = undefined,
+    n: usize = 0,
+};
+
+fn pathCompEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (builtin.os.tag == .windows) {
+        for (a, b) |x, y| if (std.ascii.toUpper(x) != std.ascii.toUpper(y)) return false;
+        return true;
+    }
+    return std.mem.eql(u8, a, b);
+}
+
+/// 归一化分隔符到 `/`（存盘用：Windows 认反斜杠，Linux 只认正斜杠）
+fn normSlashes(src: []const u8, out: []u8) []const u8 {
+    const n = @min(src.len, out.len);
+    for (src[0..n], 0..) |c, i| out[i] = if (c == '\\') '/' else c;
+    return out[0..n];
+}
+
+/// 拆根 + 分量（超出 48 层 → null，实际路径不可能这么深）
+fn splitPathParts(p: []const u8) ?PathParts {
+    var out = PathParts{};
+    var rest: []const u8 = p;
+    if (p.len >= 2 and p[1] == ':') {
+        out.root = p[0..2];
+        rest = p[2..];
+    } else if (p.len >= 1 and p[0] == '/') {
+        out.root = p[0..1];
+    } else return null;
+    while (rest.len > 0) {
+        if (rest[0] == '/') {
+            rest = rest[1..];
+            continue;
+        }
+        const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (out.n >= out.comps.len) return null;
+        out.comps[out.n] = rest[0..end];
+        out.n += 1;
+        rest = rest[end..];
+    }
+    return out;
+}
+
+/// 拼“绝对目录 + 相对路径”并**规范化**（消掉 `..`/`.`)；装不下 → null。
+/// 为什么要规范化：`base\..\aud\a.wav` 虽然能打开，但它会在
+/// `findAssetByPath` 的去重、存档回写、面板展示里变成一个“长得不一样”的路径。
+pub fn joinAbs(base: []const u8, rel: []const u8, buf: []u8) ?[]const u8 {
+    if (base.len == 0 or rel.len == 0) return null;
+    var bb: [1024]u8 = undefined;
+    var rb: [1024]u8 = undefined;
+    const b = normSlashes(base, &bb);
+    const r = normSlashes(rel, &rb);
+    const bp = splitPathParts(b) orelse return null;
+    var stack: [64][]const u8 = undefined;
+    var n: usize = 0;
+    for (bp.comps[0..bp.n]) |c| {
+        if (n >= stack.len) return null;
+        stack[n] = c;
+        n += 1;
+    }
+    var it: []const u8 = r;
+    while (it.len > 0) {
+        if (it[0] == '/') {
+            it = it[1..];
+            continue;
+        }
+        const end = std.mem.indexOfScalar(u8, it, '/') orelse it.len;
+        const c = it[0..end];
+        if (std.mem.eql(u8, c, "..")) {
+            if (n > 0) n -= 1;
+        } else if (!std.mem.eql(u8, c, ".")) {
+            if (n >= stack.len) return null;
+            stack[n] = c;
+            n += 1;
+        }
+        it = it[end..];
+    }
+    // 重组：根 + 分量（用**平台分隔符**——解析出来的路径要和文件对话框/拖入那种
+    // 完全一样的形状，否则 `findAssetByPath` 的去重会认成两个不同文件）
+    var w: usize = 0;
+    if (w + bp.root.len > buf.len) return null;
+    @memcpy(buf[w..][0..bp.root.len], bp.root);
+    w += bp.root.len;
+    for (stack[0..n], 0..) |c, i| {
+        if (i == 0 and bp.root.len == 2) {
+            if (w + 1 > buf.len) return null;
+            buf[w] = std.fs.path.sep;
+            w += 1;
+        }
+        if (i > 0) {
+            if (w + 1 > buf.len) return null;
+            buf[w] = std.fs.path.sep;
+            w += 1;
+        }
+        if (w + c.len > buf.len) return null;
+        @memcpy(buf[w..][0..c.len], c);
+        w += c.len;
+    }
+    return buf[0..w];
+}
+
+/// 算 `abs` 相对 `base` 的路径（**统一 `/`**）；算不出 → 空字符串。
+///
+/// 只在“同一个根”（同盘 / 同 POSIX 根）时成立；`..` 层数不设上限（= base 目录深度）。
+/// 用途：存档里额外存一份，作为“整个文件夹被挪走/换盘”时的兜底（见 `resolveMediaPath`）。
+pub fn relPathForSave(base_in: []const u8, abs_in: []const u8, buf: []u8) []const u8 {
+    if (base_in.len == 0 or abs_in.len == 0) return "";
+    if (!isAbsPath(abs_in) or !isAbsPath(base_in)) return "";
+    var bb: [1024]u8 = undefined;
+    var ab: [1024]u8 = undefined;
+    const base = normSlashes(base_in, &bb);
+    const abs = normSlashes(abs_in, &ab);
+    const rb = splitPathParts(base) orelse return "";
+    const ra = splitPathParts(abs) orelse return "";
+    if (!pathCompEql(rb.root, ra.root)) return "";
+    var k: usize = 0;
+    while (k < rb.n and k < ra.n and pathCompEql(rb.comps[k], ra.comps[k])) k += 1;
+    // 拼：`../` × (rb.n - k) + ra.comps[k..]
+    var n: usize = 0;
+    var i: usize = k;
+    while (i < rb.n) : (i += 1) {
+        if (n + 3 > buf.len) return "";
+        @memcpy(buf[n..][0..3], "../");
+        n += 3;
+    }
+    i = k;
+    while (i < ra.n) : (i += 1) {
+        const c = ra.comps[i];
+        if (n + c.len + 1 > buf.len) return "";
+        @memcpy(buf[n..][0..c.len], c);
+        n += c.len;
+        if (i + 1 < ra.n) {
+            buf[n] = '/';
+            n += 1;
+        }
+    }
+    if (n == 0) return ""; // 同一位置：不需要相对形式
+    return buf[0..n];
+}
 
 /// 波形窗口试听（UI 侧状态；音频线程经 `Params.preview_*` 播放并回写游标）
 pub const PreviewState = struct {
@@ -172,7 +715,7 @@ pub const WaveWindow = struct {
     open: bool = false,
     x: i32 = 420,
     y: i32 = 150,
-    w: i32 = 580,
+    w: i32 = 700,
     h: i32 = 260,
     z: i32 = 25,
     grab_dx: i32 = 0,
@@ -306,7 +849,7 @@ pub const PresetTarget = union(enum) {
 
 /// 预设浏览器弹窗状态（**统一的插件+预设选择器**；见 `docs/drumkit.md` §5.2）
 /// 浮动窗口种类（绘制序列表与插件子窗口裁切共用）
-pub const WinKind = enum { rack, synth, mixer, effect, drumkit, help, settings, plugin_mgr, auto, vst_auto, tap };
+pub const WinKind = enum { rack, synth, mixer, effect, help, settings, plugin_mgr, auto, vst_auto, tap, media, wave };
 
 /// 自动化窗口的**视角**：按参数看（这个参数绑了哪些曲线）/ 按曲线看（这条曲线驱动哪些参数）
 pub const AutoWinView = enum { by_target, by_curve };
@@ -976,24 +1519,16 @@ pub const SynthWindow = struct {
 };
 
 /// 鼓组编辑器（浮动窗口）状态——左音高列表 + 右垫详情（`docs/drumkit.md` §7）
-pub const DrumKitWindow = struct {
-    open: bool = false,
-    x: i32 = 400,
-    y: i32 = 150,
-    w: i32 = 680,
-    h: i32 = 460,
-    /// Z 序（见 `RackState.z` 注释）
-    z: i32 = 35,
-    grab_dx: i32 = 0,
-    grab_dy: i32 = 0,
-    resize_w0: i32 = 0,
-    resize_h0: i32 = 0,
-    resize_mx: i32 = 0,
-    resize_my: i32 = 0,
-    /// 绑定的乐器槽位（打开时设定；删除/类型变→自动关闭）
-    instrument: i32 = 0,
-    /// 选中垫的音高（-1 = 未选）
-    sel_pitch: i32 = -1,
+/// **鼓组编辑器的内容状态**（2026-12 合并：窗口本体已并入共用乐器窗 `synth_win`）。
+///
+/// 为什么只留状态：鼓组与其他乐器一样“一个乐器 = 一个编辑器窗口”，
+/// 窗口的拖动/缩放/标题栏/动作条全部走 `view_synth`；这里只存“编辑到哪儿了”。
+/// `instrument` = 当前绑定的是哪套鼓——**换了套鼓（单击机架）就整组复位**。
+pub const KitEdit = struct {
+    /// 绑定的乐器槽位（-1 = 尚未绑定/已失效）
+    instrument: i32 = -1,
+    /// 选中垫的音高
+    sel_pitch: i32 = 36,
     /// 左音高列表滚动（px）
     scroll: i32 = 0,
     /// 层列表滚动（px）
@@ -1001,6 +1536,11 @@ pub const DrumKitWindow = struct {
     /// 试听按住中的音高（松开 → 释音）
     audition_pitch: ?i32 = null,
 };
+
+/// 鼓组编辑器需要的最小宽/高（比减法合成器面板大：左列表 + 垫详情）——
+/// `view_synth` 与 `main.winRectOf` 都得用它，否则拖到最小会画不下
+pub const kit_edit_min_w: i32 = 600;
+pub const kit_edit_min_h: i32 = 340;
 
 /// 调音台通道数：**默认 2**（主通道 + 通道#1），可添加；上限见 `max_mixer_channels`
 pub const default_mixer_channels = 2;
@@ -1224,12 +1764,18 @@ pub const PickUse = union(enum) {
     /// 插件管理：添加扫描文件夹 / 单文件
     plugin_folder,
     plugin_file,
+    /// 媒体重定位：选一个文件夹来扫描候选文件
+    media_scan,
     /// 鼓垫采样：给某层设采样（`layer = null` → 新增采样器层）
     load_sample: struct { instrument: i32, pitch: u8, layer: ?usize },
     /// SF2 乐器：选一个音色库文件（`.sf2`）
     sf2_file: struct { index: usize },
     relocate_instrument: struct { index: usize },
     relocate_effect: struct { ch: usize, slot: usize },
+    /// 媒体重定位面板：给第 `row` 行指定一个音频文件
+    relocate_media: struct { row: usize },
+    /// 波形窗“换文件…”：给某音频样式换源文件
+    replace_audio_style: struct { style: usize },
     /// 设置页：选一个字体文件（.ttf/.ttc/.otf）
     font_file,
 };
@@ -1267,9 +1813,9 @@ pub fn cancelTextFor(use_: PickUse) []const u8 {
         .project_open => "已取消打开",
         .import_midi => "已取消导入",
         .export_midi, .export_wav => "已取消导出",
-        .plugin_folder, .plugin_file, .load_sample, .sf2_file => "已取消选择",
+        .plugin_folder, .plugin_file, .load_sample, .sf2_file, .media_scan => "已取消选择",
         .font_file => "已取消选择字体",
-        .relocate_instrument, .relocate_effect => "已取消重新定位",
+        .relocate_instrument, .relocate_effect, .relocate_media, .replace_audio_style => "已取消重新定位",
     };
 }
 
@@ -2213,13 +2759,15 @@ pub const App = struct {
     tap_win: TapWindow = .{},
     /// 波形窗口（音频片段 / 鼓组采样器层）
     wave_win: WaveWindow = .{},
+    /// 媒体重定位面板（音频样式 + 鼓组采样层缺失时的自愈入口）
+    media_win: MediaRelocate = .{},
     settings_win: SettingsWindow = .{},
     /// 设置页的**待应用副本**（ null = 没打开；见 `SettingsDraft`）
     settings_draft: ?SettingsDraft = null,
     plugin_mgr: PluginMgrWindow = .{},
     /// 本帧浮动窗口的**绘制顺序与最终矩形**（`main.drawApp` 逐帧填写；与绘制严格同序：
     /// 后排 = 在上）——插件子窗口区域裁切（`setEditorClip`）据此收集覆盖矩形
-    win_draw_info: [12]WinDraw = @splat(.{ .kind = .rack, .x = 0, .y = 0, .w = 0, .h = 0 }),
+    win_draw_info: [16]WinDraw = @splat(.{ .kind = .rack, .x = 0, .y = 0, .w = 0, .h = 0 }),
     win_draw_n: usize = 0,
     /// 插件管理数据（main 启动时加载；`null` = 未初始化——单元测试不加载）
     plugin_cfg: ?plugin_db.Config = null,
@@ -2313,7 +2861,8 @@ pub const App = struct {
 
     /// 待处理的文件对话框请求（null = 无；见 `PickRequest`）
     pick: ?PickRequest = null,
-    drumkit_win: DrumKitWindow = .{},
+    /// 鼓组编辑器的**内容状态**（窗口本体走共用乐器窗 `synth_win`；2026-12 合并）
+    kit_edit: KitEdit = .{},
     /// 浮动窗口 Z 序的**全局计数器**（点窗口置顶时 +1，见 `bringToFront`）
     z_top: i32 = 50,
     /// 调音台通道（**动态**；默认 2 个，可添加；乐器通过 `Instrument.mixer` 路由到其中之一）
@@ -2518,24 +3067,36 @@ pub const App = struct {
         if (self.sel.instrument == idx) return;
         self.sel.instrument = idx;
         self.clearNoteSelection();
+        // 乐器编辑器**跟随当前选择**：`.instrument` 目标就是“当前选择”的同义词，
+        // 选择一变就写回去（不再只在绘制里跟——拖放判定/无头测试也拿到一致状态）。
+        // `.kit_layer_replace` 是**固定绑定**，不动。
+        if (self.synth_win.target == .instrument) self.synth_win.target = .{ .instrument = idx };
+        // 鼓组编辑状态跟着对齐（换套鼓 → 选中垫/滚动复位）
+        if (self.synth_win.open) _ = self.kitEditTarget();
     }
 
     /// **打开乐器编辑器**（机架双击 / 右键菜单「打开」共用——一个动作一个实现）：
-    /// 鼓组 → 鼓组编辑器（`openDrumKit` 含同步选择/置顶）；其它（内置合成器 / VST3）→ 乐器面板。
+    /// 所有乐器（合成器 / 鼓组 / VST3 / SF2）都是**同一个窗口**：`synth_win`，
+    /// 内容由目标乐器类型决定（鼓组 → 垫编辑器正文，见 `view_synth`/`view_drumkit`）。
     pub fn openInstrumentEditor(self: *App, idx: usize) void {
         if (idx >= self.instruments.items.len) return;
         self.setInstrument(@intCast(idx));
-        if (self.instruments.items[idx].kind == .drumkit) {
-            self.openDrumKit(@intCast(idx));
-            return;
-        }
         self.synth_win.target = .{ .instrument = @intCast(idx) };
         self.synth_win.open = true;
-        // SF2 面板的正文是**音色列表**（越高越好）——默认高度按合成器收紧过了，
-        // 这里给它一个下限（用户改过的大小不被改回去）
-        if (self.instruments.items[idx].kind == .sf2) {
-            self.synth_win.h = @max(self.synth_win.h, 420);
+        switch (self.instruments.items[idx].kind) {
+            // SF2 面板的正文是**音色列表**（越高越好）——默认高度按合成器收紧过了，这里给下限
+            .sf2 => self.synth_win.h = @max(self.synth_win.h, 420),
+            // 鼓组编辑器：左列表 + 垫详情，宽度/高度都不够 → 推到能用的最小值；
+            // 并**强制复位**编辑状态（重新打开 = 从第一个垫看起，旧窗行为）
+            .drumkit => {
+                self.synth_win.w = @max(self.synth_win.w, kit_edit_min_w);
+                self.synth_win.h = @max(self.synth_win.h, kit_edit_min_h);
+                self.kit_edit.instrument = -1;
+            },
+            else => {},
         }
+        // 目标刚定 → 立即对齐鼓组编辑状态（不等下一帧绘制；测试/无头也一致）
+        _ = self.kitEditTarget();
         self.bringToFront(&self.synth_win.z); // 即时反馈：打开即置顶
     }
 
@@ -3228,9 +3789,14 @@ pub const App = struct {
     }
 
     /// 释放鼓垫内容（层参数进退役、VST3 层插件退役/待恢复状态释放；
-    /// 名字/预设名释放；不含 pad 自身）
-    fn deinitPadContents(self: *App, pad: *model.DrumPad) void {
+    /// 名字/预设名释放；不含 pad 自身）。
+    /// `inst_uid` = 所属乐器（给了就**顺手取消还没跑完的采样导入**：层都没了，
+    /// 那些 job 只会白读盘，或者按 uid 落到别处去）。
+    fn deinitPadContents(self: *App, pad: *model.DrumPad, inst_uid: ?u32) void {
         for (pad.layers.items) |*ly| {
+            if (inst_uid) |uid| {
+                if (ly.kind == .sampler) self.import_mgr.cancelTarget(.{ .kit_layer = .{ .instrument_uid = uid, .layer_uid = ly.uid } });
+            }
             self.retireSynth(ly.params);
             if (ly.plugin) |pl| {
                 ly.plugin = null;
@@ -3244,8 +3810,8 @@ pub const App = struct {
     }
 
     /// 释放鼓组全部内容 + 本体
-    fn deinitDrumKit(self: *App, kit: *model.DrumKit) void {
-        for (kit.pads.items) |*pad| self.deinitPadContents(pad);
+    fn deinitDrumKit(self: *App, kit: *model.DrumKit, inst_uid: ?u32) void {
+        for (kit.pads.items) |*pad| self.deinitPadContents(pad, inst_uid);
         kit.pads.deinit(self.allocator);
         self.allocator.destroy(kit);
     }
@@ -3321,12 +3887,14 @@ pub const App = struct {
             si.plugin_state_ctrl = ctrl_b64;
         }
         if (inst.kit) |kit| si.kit = try self.exportDrumKit(kit, pooled, self.instrumentIndexOf(inst));
-        // SF2：库路径（**相对路径存**，与鼓组采样器层同惯例）+ bank/program + 两个 tweak
+        // SF2：库路径（**绝对路径** + 相对兜底，与音频同一套口径）
         if (inst.kind == .sf2) {
             if (inst.sf2Path().len > 0) {
-                var rbuf: [512]u8 = undefined;
-                si.sf2_path = try self.allocator.dupe(u8, self.audioPathForSave(inst.sf2Path(), &rbuf));
+                si.sf2_path = try self.allocator.dupe(u8, inst.sf2Path());
                 errdefer self.allocator.free(si.sf2_path);
+                var rel_buf: [1024]u8 = undefined;
+                const rel = relPathForSave(self.base_dir[0..self.base_dir_len], inst.sf2Path(), &rel_buf);
+                if (rel.len > 0) si.sf2_path_rel = try self.allocator.dupe(u8, rel);
             }
             si.sf2_bank = inst.sf2_bank;
             si.sf2_program = inst.sf2_program;
@@ -3401,12 +3969,19 @@ pub const App = struct {
                     }
                 }
                 if (layer.kind == .sampler) {
-                    var rel_buf2: [1024]u8 = undefined;
-                    const sp2 = self.audioPathForSave(layer.assetPath(), &rel_buf2);
-                    if (sp2.len > 0) layers[li].asset_path = try self.allocator.dupe(u8, sp2);
+                    const sp2 = layer.assetPath();
+                    if (sp2.len > 0) {
+                        layers[li].asset_path = try self.allocator.dupe(u8, sp2);
+                        var rel_buf: [1024]u8 = undefined;
+                        const rel = relPathForSave(self.base_dir[0..self.base_dir_len], sp2, &rel_buf);
+                        if (rel.len > 0) layers[li].asset_path_rel = try self.allocator.dupe(u8, rel);
+                    }
                     layers[li].trim_start = layer.trim_start;
                     layers[li].trim_len = layer.trim_len;
                     layers[li].speed = layer.speed;
+                    layers[li].fp = layer.fp;
+                    layers[li].file_bytes = layer.file_bytes;
+                    layers[li].dur_ms = layer.dur_ms;
                 }
                 nl += 1;
                 flat += 1;
@@ -3427,6 +4002,7 @@ pub const App = struct {
         if (ly.plugin_path.len > 0) self.allocator.free(ly.plugin_path);
         if (ly.plugin_cid.len > 0) self.allocator.free(ly.plugin_cid);
         if (ly.asset_path.len > 0) self.allocator.free(ly.asset_path);
+        if (ly.asset_path_rel.len > 0) self.allocator.free(ly.asset_path_rel);
         if (ly.plugin_state.len > 0) {
             if (pooled) self.state_pool.release(self.allocator, ly.plugin_state) else self.allocator.free(ly.plugin_state);
         }
@@ -3444,6 +4020,7 @@ pub const App = struct {
         // SF2 路径（`exportInstrument` dupe 的）——漏了这行 = **每次 commitHistory 泄一份**
         // （实测：拖一次滑杆就泄 84 字节 × 快照数；SafeAllocator 报的就是这里）
         if (si.sf2_path.len > 0) self.allocator.free(si.sf2_path);
+        if (si.sf2_path_rel.len > 0) self.allocator.free(si.sf2_path_rel);
         // SF2 元数据指纹（`exportInstrument` dupe 的 hex 串）——同样必须释放
         if (si.sf2_sig.len > 0) self.allocator.free(si.sf2_sig);
         if (si.plugin_state.len > 0) {
@@ -3496,6 +4073,10 @@ pub const App = struct {
     /// full（整块 pending）。`inst_idx`/`prev_idx`/`target_idx`：历史上下文
     /// （载入无历史 → prev==target，计划退化为 full）。
     fn importDrumKit(self: *App, sk: *const persist.SavedDrumKit, kit: *model.DrumKit, inst_idx: ?usize, prev_idx: usize, target_idx: usize) void {
+        // ⓪ **先取消这套鼓所有未完成的采样导入**：层的 uid 会被预设原样复用，
+        //    旧 job 不能让它跑——否则它会按 uid 找到新预设里的“同号层”，把旧采样灌进去
+        //    （而且会顺手把 fp/字节数/时长写成旧文件，以后重定位全跟着错）。
+        if (inst_idx) |ii| self.import_mgr.cancelInstrument(self.instruments.items[ii].uid);
         // ① 救援扫描 + **摘取**（旧层仍在时把插件与身份摘出；旧层置空防退役）
         //    **状态计划在此算**：ref 经旧结构解析（`slotPlugin` 仍能找到该层实例）——
         //    放在重建中段算会因结构已清而永远解析不到 → 回放永不生效
@@ -3565,7 +4146,7 @@ pub const App = struct {
             }
         }
         // ② 清空旧内容（未被救援的插件在此退役）
-        for (kit.pads.items) |*pad| self.deinitPadContents(pad);
+        for (kit.pads.items) |*pad| self.deinitPadContents(pad, null); // 目标已在 ⓪ 取消干净
         kit.pads.clearRetainingCapacity();
         // ③ 重建（逐层：位置+路径匹配 → 实例救援；否则新建 + pending）
         for (sk.pads) |sp| {
@@ -3584,7 +4165,7 @@ pub const App = struct {
                 var layer = model.DrumLayer{ .kind = kind, .params = lp, .gain = sl.gain, .source_preset = src, .uid = sl.uid };
                 if (kind == .sampler) {
                     var path_buf2: [1024]u8 = undefined;
-                    const resolved = self.resolveAudioPath(sl.asset_path, &path_buf2) orelse sl.asset_path;
+                    const resolved = self.resolveMediaPath(sl.asset_path, sl.asset_path_rel, sl.fp, &path_buf2) orelse sl.asset_path;
                     layer.setAssetPath(resolved);
                     // **异步解码**（与拖入同一套 worker）：层先以“导入中”出现，
                     // 完成后再挂资产 —— 打开含大量采样层的工程不再“未响应”。
@@ -3593,6 +4174,10 @@ pub const App = struct {
                     layer.trim_start = sl.trim_start;
                     layer.trim_len = sl.trim_len;
                     layer.speed = if (sl.speed > 0) sl.speed else 1.0;
+                    // 存档带的身份（文件不在时重定位面板靠它匹配）
+                    layer.fp = sl.fp;
+                    layer.file_bytes = sl.file_bytes;
+                    layer.dur_ms = sl.dur_ms;
                 }
                 if (kind == .vst3) {
                     layer.setPluginPath(sl.plugin_path);
@@ -3667,7 +4252,7 @@ pub const App = struct {
                 }
             }
             kit.pads.append(self.allocator, pad) catch {
-                self.deinitPadContents(&pad);
+                self.deinitPadContents(&pad, null);
             };
         }
         // ④ 未被用到的救援实例 → 退役（结构变化后多余的旧层）
@@ -3765,7 +4350,8 @@ pub const App = struct {
                 },
             }
             if (target.kit) |kit| {
-                self.deinitDrumKit(kit);
+                self.import_mgr.cancelInstrument(target.uid);
+                self.deinitDrumKit(kit, null); // 目标已在上面整套取消
                 target.kit = null;
             }
             target.kind = .vst3;
@@ -3805,7 +4391,8 @@ pub const App = struct {
                 if (self.instrumentIndexOf(target)) |ii| self.sf2RebuildTable(ii);
             }
             if (target.kit) |kit| {
-                self.deinitDrumKit(kit);
+                self.import_mgr.cancelInstrument(target.uid);
+                self.deinitDrumKit(kit, null); // 目标已在上面整套取消
                 target.kit = null;
             }
             target.kind = .sf2;
@@ -3822,7 +4409,8 @@ pub const App = struct {
             target.kind = .drumkit;
         } else {
             if (target.kit) |kit| {
-                self.deinitDrumKit(kit);
+                self.import_mgr.cancelInstrument(target.uid);
+                self.deinitDrumKit(kit, null); // 目标已在上面整套取消
                 target.kit = null;
             }
             target.kind = .synth;
@@ -4401,7 +4989,7 @@ pub const App = struct {
         const kit = inst.kit orelse return false;
         for (kit.pads.items, 0..) |*pad, i| {
             if (pad.pitch != pitch) continue;
-            self.deinitPadContents(pad);
+            self.deinitPadContents(pad, inst.uid); // 顺手取消未完成的采样导入
             _ = kit.pads.orderedRemove(i);
             self.dirty = true;
             return true;
@@ -4598,28 +5186,49 @@ pub const App = struct {
         self.base_dir_len = n;
     }
 
-    /// 存档内的音频路径 → 实际路径（绝对路径原样返回；相对路径拼基准目录）。
+    /// 存档内的音频路径 → 实际路径（**legacy：旧档里的相对路径**拼基准目录；
+    /// 新档存绝对 + 相对兜底，见 `resolveMediaPath`）。
     /// 返回 null = 无法解析（空路径）。
     pub fn resolveAudioPath(self: *const App, stored: []const u8, buf: []u8) ?[]const u8 {
         if (stored.len == 0) return null;
-        const is_abs = if (stored.len >= 2 and stored[1] == ':') true else (stored[0] == '/' or stored[0] == '\\');
-        if (is_abs) return stored;
+        if (isAbsPath(stored)) return stored;
         const base = self.base_dir[0..self.base_dir_len];
         if (base.len == 0) return stored;
         return std.fmt.bufPrint(buf, "{s}{c}{s}", .{ base, std.fs.path.sep, stored }) catch null;
     }
 
-    /// 保存时的音频路径：在基准目录内 → 相对路径（便携）；否则原样绝对
-    pub fn audioPathForSave(self: *const App, abs: []const u8, buf: []u8) []const u8 {
-        _ = buf;
-        const base = self.base_dir[0..self.base_dir_len];
-        if (base.len == 0) return abs;
-        if (std.mem.startsWith(u8, abs, base) and abs.len > base.len + 1 and
-            (abs[base.len] == '\\' or abs[base.len] == '/'))
-        {
-            return abs[base.len + 1 ..];
+    /// 媒体存档路径 → 实际可读路径（音频样式 / 鼓组采样层 / SF2 共用）。
+    ///
+    /// 规则（用户拍板）：
+    /// 1. **绝对路径优先**——“只挑 `.saw` 到处挪、采样不动”的日常场景永远走它；
+    /// 2. 绝对路径不存在 → 试**相对兜底**（旧档的相对 `path` 也走这条 legacy 分支）；
+    ///    相对兜底要过**指纹校验**（`fp` 对不上 = 不是同一个文件 → 不采信，当缺失）；
+    /// 3. 都不行 → 返回绝对路径本身（调用方 probe 会失败 → 标缺失，交重定位面板）。
+    pub fn resolveMediaPath(self: *const App, abs_stored: []const u8, rel_stored: []const u8, fp: u64, buf: []u8) ?[]const u8 {
+        if (abs_stored.len == 0 and rel_stored.len == 0) return null;
+        const io = self.io;
+        const has_abs = abs_stored.len > 0 and isAbsPath(abs_stored);
+        // ① 绝对路径
+        if (has_abs) {
+            if (io == null) return abs_stored; // 无 io（单测）：不做存在性检查
+            if (audio_import.fileExists(io.?, abs_stored)) return abs_stored;
         }
-        return abs;
+        // ② 相对兜底（新档用 `*_rel`；旧档的 `path` 本身可能就是相对）
+        const rel = if (has_abs) rel_stored else abs_stored;
+        if (rel.len > 0 and !isAbsPath(rel)) {
+            const base = self.base_dir[0..self.base_dir_len];
+            if (base.len > 0) {
+                if (joinAbs(base, rel, buf)) |jp| {
+                    if (io == null) return jp;
+                    if (audio_import.fileExists(io.?, jp)) {
+                        if (fp == 0) return jp; // 旧档没指纹 → 无从校验，采信
+                        if (audio_import.hashFile(io.?, jp).fp == fp) return jp;
+                    }
+                }
+            }
+        }
+        // ③ 都不行：把存的绝对路径回给调用方（它会 probe 失败 → 标缺失）
+        return if (abs_stored.len > 0) abs_stored else null;
     }
 
     pub fn findAssetByPath(self: *const App, path: []const u8) ?usize {
@@ -4636,17 +5245,49 @@ pub const App = struct {
     fn attachAssetToTarget(self: *App, target: audio_import.Target, ai: i32) void {
         switch (target) {
             .style => |si| {
-                if (si < self.audio_styles.items.len) self.audio_styles.items[si].asset = ai;
+                if (si < self.audio_styles.items.len) {
+                    const st = &self.audio_styles.items[si];
+                    // **陈旧任务防呆**：目标已经换成别的文件（换文件/重定位/重载）
+                    // → 这次的解码结果与它无关，直接丢弃（不碰 importing/身份字段）。
+                    // 光靠“取消”不够：将来任何新删/改路径的地方忘了取消，这里兜住。
+                    if (ai >= 0 and !std.mem.eql(u8, self.audio_assets.items[@intCast(ai)].path, st.path)) return;
+                    st.asset = ai;
+                    st.missing = ai < 0;
+                    if (ai >= 0) {
+                        const as = self.audio_assets.items[@intCast(ai)];
+                        st.fp = as.fp;
+                        st.file_bytes = as.file_bytes;
+                        st.dur_ms = self.assetDurMs(@intCast(ai));
+                    }
+                }
             },
             .kit_layer => |kl| {
                 const ii = self.instrumentIndexByUid(kl.instrument_uid) orelse return;
                 const loc = self.kitLayerByUid(ii, kl.layer_uid) orelse return;
                 const ly = &self.instruments.items[ii].kit.?.pads.items[loc.pad].layers.items[loc.layer];
+                // 同上：uid 会被**套鼓预设**原样复用，旧 job 很容易落到“同号的另一层”
+                if (ai >= 0 and !std.mem.eql(u8, self.audio_assets.items[@intCast(ai)].path, ly.assetPath())) return;
                 ly.asset_idx = ai;
                 ly.load_failed = ai < 0;
                 ly.importing = false;
+                if (ai >= 0) {
+                    const as = self.audio_assets.items[@intCast(ai)];
+                    ly.fp = as.fp;
+                    ly.file_bytes = as.file_bytes;
+                    ly.dur_ms = self.assetDurMs(@intCast(ai));
+                }
             },
         }
+    }
+
+    /// 资产 → 原生时长（毫秒；0 = 未知）。
+    /// 资产里存的是**引擎帧**，所以除以引擎采样率就是时长（与原生采样率无关）。
+    fn assetDurMs(self: *const App, ai: i32) u32 {
+        if (ai < 0 or ai >= self.audio_assets.items.len) return 0;
+        const n = self.audio_assets.items[@intCast(ai)].data.frame_count;
+        if (n == 0) return 0;
+        const sr: u64 = @max(1, self.engSampleRate());
+        return @intCast(@min(n * 1000 / sr, std.math.maxInt(u32)));
     }
 
     /// **异步导入**一个音频文件并挂到目标（音频样式 / 鼓组采样层）——与播放列表拖入同一套 worker。
@@ -4706,8 +5347,8 @@ pub const App = struct {
         if (self.findAssetByPath(path)) |i| return @intCast(i);
         const a = self.allocator;
         const eng_sr: u32 = if (self.params.sample_rate > 0) @intCast(self.params.sample_rate) else audio_fallback_rate;
-        // 探测（存储计划）+ 整文件解码：与异步导入**同一套**逻辑
-        var dec = audio_import.decodeAll(a, path, eng_sr) orelse return null;
+        // 探测（存储计划）+ 整文件解码 + 文件指纹：与异步导入**同一套**逻辑
+        var dec = audio_import.decodeAllWithHash(a, path, eng_sr, self.io) orelse return null;
         const path_dup = a.dupe(u8, path) catch {
             dec.deinit(a);
             return null;
@@ -4728,6 +5369,8 @@ pub const App = struct {
             },
             .peaks = dec.peaks,
             .peak_frames = dec.peak_frames,
+            .fp = dec.fp,
+            .file_bytes = dec.file_bytes,
         };
         self.audio_assets.append(a, asset) catch {
             asset.deinit(a);
@@ -4770,6 +5413,8 @@ pub const App = struct {
         gain: f32,
         speed: f32,
         frames_hint: u64,
+        fh: audio_import.FileHash,
+        name_custom: bool,
     ) ?usize {
         const a = self.allocator;
         const nd = a.dupe(u8, name) catch return null;
@@ -4785,12 +5430,19 @@ pub const App = struct {
             .gain = gain,
             .speed = speed,
             .frames_hint = frames_hint,
+            .fp = fh.fp,
+            .file_bytes = fh.bytes,
+            .name_custom = name_custom,
+            .missing = false, // 由调用方判定（probe 失败/导入失败时置 true）
         }) catch {
             a.free(nd);
             a.free(pd);
             return null;
         };
-        return self.audio_styles.items.len - 1;
+        const idx = self.audio_styles.items.len - 1;
+        // 时长：资产已在池里 → 直接算（原生毫秒；与引擎采样率无关）
+        if (asset >= 0) self.audio_styles.items[idx].dur_ms = self.assetDurMs(asset);
+        return idx;
     }
 
     /// 新建音频样式（同路径去重；名称缺省 = 文件名）。
@@ -4799,8 +5451,9 @@ pub const App = struct {
         if (self.audioStyleFindByPath(path)) |i| return @intCast(i);
         const nm = if (name.len > 0) name else std.fs.path.basename(path);
         const ai = self.loadAudioAsset(path) orelse -1;
+        const fh: audio_import.FileHash = if (ai >= 0) .{ .fp = self.audio_assets.items[@intCast(ai)].fp, .bytes = self.audio_assets.items[@intCast(ai)].file_bytes } else .{};
         const hint: u64 = if (ai >= 0) self.audio_assets.items[@intCast(ai)].data.engFrames() else 0;
-        const idx = self.audioStyleAppend(nm, path, ai, 0, 1.0, 1.0, hint) orelse return null;
+        const idx = self.audioStyleAppend(nm, path, ai, 0, 1.0, 1.0, hint, fh, name.len > 0) orelse return null;
         return @intCast(idx);
     }
 
@@ -4827,9 +5480,13 @@ pub const App = struct {
         const nm = if (name.len > 0) name else std.fs.path.basename(path);
         // 池里已有同路径资产（先导入过）→ 直接挂，不入队
         const existing: i32 = if (self.findAssetByPath(path)) |ai| @intCast(ai) else -1;
-        const idx = self.audioStyleAppend(nm, path, existing, 0, 1.0, 1.0, hdr.eng_frames) orelse return null;
+        const idx = self.audioStyleAppend(nm, path, existing, 0, 1.0, 1.0, hdr.eng_frames, .{}, name.len > 0) orelse return null;
+        self.audio_styles.items[idx].dur_ms = hdr.durMs();
         // 入队失败：样式保留（asset = -1 → 片段画“音频缺失”），不崩不泄
-        if (existing < 0) _ = self.import_mgr.enqueue(self.allocator, io, path, .{ .style = idx }, hdr, eng_sr);
+        if (existing < 0) {
+            const job = self.import_mgr.enqueue(self.allocator, io, path, .{ .style = idx }, hdr, eng_sr);
+            self.audio_styles.items[idx].missing = job == null;
+        }
         return @intCast(idx);
     }
 
@@ -4855,6 +5512,19 @@ pub const App = struct {
     fn freeBuffers(self: *App, bufs: audio_import.Manager.Buffers) void {
         bufs.frames.freeFrames(self.allocator);
         if (bufs.peaks.len > 0) self.allocator.free(bufs.peaks);
+    }
+
+    /// 目标此刻是否真的还指向 `path`（陈旧任务的判定；与 `attachAssetToTarget` 的路径对账同源）
+    fn targetHoldsPath(self: *App, target: audio_import.Target, path: []const u8) bool {
+        return switch (target) {
+            .style => |si| si < self.audio_styles.items.len and std.mem.eql(u8, self.audio_styles.items[si].path, path),
+            .kit_layer => |kl| blk: {
+                const ii = self.instrumentIndexByUid(kl.instrument_uid) orelse break :blk false;
+                const loc = self.kitLayerByUid(ii, kl.layer_uid) orelse break :blk false;
+                const ly = &self.instruments.items[ii].kit.?.pads.items[loc.pad].layers.items[loc.layer];
+                break :blk std.mem.eql(u8, ly.assetPath(), path);
+            },
+        };
     }
 
     fn finalizeImport(self: *App, job: *audio_import.Job) void {
@@ -4886,6 +5556,8 @@ pub const App = struct {
                     },
                     .peaks = bufs.peaks,
                     .peak_frames = bufs.peak_frames,
+                    .fp = job.fp,
+                    .file_bytes = job.file_bytes,
                 };
                 self.audio_assets.append(a, asset) catch {
                     asset.deinit(a);
@@ -4893,15 +5565,24 @@ pub const App = struct {
                     return;
                 };
                 const ai: i32 = @intCast(self.audio_assets.items.len - 1);
-                // 给**每个目标**挂同一份资产（一个 job 可服务多个样式/采样层）
-                for (job.targets.items) |t| self.attachAssetToTarget(t, ai);
+                // 给**每个目标**挂同一份资产（一个 job 可服务多个样式/采样层）。
+                // 只挂给“此刻还真的指向这个文件”的目标——陈旧任务一律丢弃
+                for (job.targets.items) |t| {
+                    if (!self.targetHoldsPath(t, job.path)) continue;
+                    self.attachAssetToTarget(t, ai);
+                }
             },
             .failed => {
                 // 用 job 记录的原因（打不开 / 解码失败）——比“导入失败”更能定位问题
                 const why = @as(audio_import.FailReason, @fromBackingInt(@intCast(job.fail_reason.load(.acquire)))).text();
-                // 所有目标统一走“挂失败”（                        -1）：鼓组层退出“导入中”并标缺失，样式保持 asset=-1
-                for (job.targets.items) |t| self.attachAssetToTarget(t, -1);
-                self.setToastWith("音频导入失败：{s}（{s}）", .{ std.fs.path.basename(job.path), why });
+                // 目标统一走“挂失败”（-1）：鼓组层退出“导入中”并标缺失，样式保持 asset=-1
+                var any_target = false;
+                for (job.targets.items) |t| {
+                    if (!self.targetHoldsPath(t, job.path)) continue; // 陈旧：别把新目标标成缺失
+                    self.attachAssetToTarget(t, -1);
+                    any_target = true;
+                }
+                if (any_target) self.setToastWith("音频导入失败：{s}（{s}）", .{ std.fs.path.basename(job.path), why });
             },
             else => {},
         }
@@ -5162,6 +5843,9 @@ pub const App = struct {
         const ly = self.kitLayerPtr(inst_idx, pitch, layer) orelse return false;
         if (ly.kind != .sampler) return false;
         if (audio_import.Manager.probeFile(path, self.engSampleRate()) == null) return false;
+        // 换采样的**旧 job 必须取消**：否则它跑完会按 uid 落到这层（路径对账会拦住，
+        // 但白读盘 + 把“导入中”提前抹掉，体验很糟）
+        self.import_mgr.cancelTarget(.{ .kit_layer = .{ .instrument_uid = self.instruments.items[@intCast(inst_idx)].uid, .layer_uid = ly.uid } });
         ly.setAssetPath(path);
         ly.asset_idx = -1;
         ly.load_failed = false;
@@ -5230,8 +5914,17 @@ pub const App = struct {
         self.bringToFront(&self.wave_win.z);
     }
 
-    /// 试听（可指定**循环**：采样器层在 trim 区间内循环，像钢琴窗的循环选区）
-    pub fn previewStartEx(self: *App, asset: i32, start: i32, len: i32, channel: i32, gain: f32, speed: f32, loop: bool) void {
+    /// 试听循环开关（波形窗的「循环」按钮）：**播放中也立即生效**。
+    /// 音频线程每块都读 `params.preview_loop`，所以必须同时推给音频；
+    /// 以前只改 UI 态 `self.preview.loop` → 实测 bug：“循环点灭后试听照样一直循环”。
+    pub fn setPreviewLoop(self: *App, on: bool) void {
+        if (self.preview.loop == on) return;
+        self.preview.loop = on;
+        self.params.preview_loop.store(on, .monotonic);
+    }
+
+    /// 试听（循环与否看 **UI 态 `self.preview.loop`**——`setPreviewLoop` 负责与音频同步）
+    pub fn previewStartEx(self: *App, asset: i32, start: i32, len: i32, channel: i32, gain: f32, speed: f32) void {
         if (asset < 0 or asset >= @as(i32, @intCast(self.audio_assets.items.len))) return;
         const data = self.audio_assets.items[@intCast(asset)].data;
         if (data.frame_count == 0) return;
@@ -5254,7 +5947,7 @@ pub const App = struct {
         self.params.preview_speed.store(std.math.clamp(speed, 0.25, 4.0), .monotonic);
         self.params.preview_channel.store(self.preview.channel, .monotonic);
         self.params.preview_pos.store(s, .monotonic);
-        self.params.preview_loop.store(loop, .monotonic);
+        self.params.preview_loop.store(keep_loop, .monotonic);
         self.params.preview_playing.store(true, .monotonic);
     }
 
@@ -5317,8 +6010,8 @@ pub const App = struct {
 
     // ── 音频样式：历史/存档的导出导入 ──
 
-    /// 导出音频样式（`relative` = 存档用相对路径；历史快照用绝对路径）
-    fn exportAudioStyles(self: *App, alloc: std.mem.Allocator, relative: bool) ![]persist.SavedAudioStyle {
+    /// 导出音频样式（路径一律**绝对**）
+    fn exportAudioStyles(self: *App, alloc: std.mem.Allocator) ![]persist.SavedAudioStyle {
         const out = try alloc.alloc(persist.SavedAudioStyle, self.audio_styles.items.len);
         var n: usize = 0;
         errdefer {
@@ -5327,13 +6020,19 @@ pub const App = struct {
         }
         for (self.audio_styles.items) |*st| {
             var rel_buf: [1024]u8 = undefined;
-            const p = if (relative) self.audioPathForSave(st.path, &rel_buf) else st.path;
+            const base = self.base_dir[0..self.base_dir_len];
+            const rel = relPathForSave(base, st.path, &rel_buf);
             out[n] = .{
                 .name = try alloc.dupe(u8, st.name),
-                .path = try alloc.dupe(u8, p),
+                .path = try alloc.dupe(u8, st.path),
                 .channel = st.channel,
                 .gain = st.gain,
                 .speed = st.speed,
+                .fp = st.fp,
+                .file_bytes = st.file_bytes,
+                .dur_ms = st.dur_ms,
+                .name_custom = st.name_custom,
+                .path_rel = if (rel.len > 0) try alloc.dupe(u8, rel) else "",
             };
             n += 1;
         }
@@ -5343,6 +6042,7 @@ pub const App = struct {
     fn freeSavedAudioStyle(self: *App, s: *const persist.SavedAudioStyle) void {
         self.allocator.free(s.name);
         self.allocator.free(s.path);
+        if (s.path_rel.len > 0) self.allocator.free(s.path_rel);
     }
 
     fn freeSavedAudioStyles(self: *App, styles: []persist.SavedAudioStyle) void {
@@ -5372,7 +6072,7 @@ pub const App = struct {
             const pp = &kit.pads.items[i];
             if (pp.pitch != pitch) continue;
             if (pp.layers.items.len != 0 or pp.name.len != 0) return false;
-            self.deinitPadContents(pp);
+            self.deinitPadContents(pp, null); // 空垫：没有层 → 无需取消导入
             _ = kit.pads.orderedRemove(i);
             self.dirty = true;
             return true;
@@ -5388,6 +6088,8 @@ pub const App = struct {
         const pad = kit.find(pitch) orelse return false;
         if (layer_idx >= pad.layers.items.len) return false;
         var ly = pad.layers.orderedRemove(layer_idx);
+        // 取消这层未完成的采样导入（否则它可能在层消失后“白跑”，或者落到同号的层上）
+        if (ly.kind == .sampler) self.import_mgr.cancelTarget(.{ .kit_layer = .{ .instrument_uid = inst.uid, .layer_uid = ly.uid } });
         self.retireSynth(ly.params);
         if (ly.plugin) |pl| self.retirePlugin(pl);
         ly.clearPendingState(self.allocator);
@@ -5406,13 +6108,14 @@ pub const App = struct {
         var inst_rm = inst; // 可变副本（清 pending 后本体即将移除）
         if (inst.plugin) |pl| self.retirePlugin(pl); // VST3 乐器实例延迟销毁（音频线程安全）
         if (inst.kind == .sf2) self.sf2Detach(idx); // SF2：音色库引用 + 播放表退役
+        self.import_mgr.cancelInstrument(inst.uid); // 未完成的采样层导入一并取消
         inst_rm.clearPendingState(self.allocator);
         self.allocator.free(inst.name); // 名字只被 UI 线程使用，可立即释放
         self.allocator.free(inst.preset_name);
         // 合成器参数：音频线程可能仍持有该指针（异步读取）→ 移入退役列表，进程退出时释放。
         // （分配失败时宁可不记录也不 free——泄漏优于 use-after-free）
         self.retireSynth(inst.synth);
-        if (inst.kit) |kit| self.deinitDrumKit(kit); // 鼓组内容同样退役层参数
+        if (inst.kit) |kit| self.deinitDrumKit(kit, inst.uid); // 鼓组内容同样退役层参数
         _ = self.instruments.orderedRemove(idx);
         // 显示顺序：删掉该槽位项，后续槽位下标前移
         if (self.rowOf(idx)) |r| _ = self.order.orderedRemove(r);
@@ -5429,19 +6132,19 @@ pub const App = struct {
             if (n.instrument > @as(i32, @intCast(idx))) n.instrument -= 1;
             i += 1;
         }
+        if (self.sel.instrument > @as(i32, @intCast(idx))) {
+            // 删的是它**前面的**乐器 → 选中跟着前移（否则编辑器会默默切到别的乐器上）
+            self.sel.instrument -= 1;
+            if (self.synth_win.target == .instrument) self.synth_win.target = .{ .instrument = self.sel.instrument };
+        }
         if (self.sel.instrument >= @as(i32, @intCast(self.instruments.items.len))) {
             self.sel.instrument = @as(i32, @intCast(self.instruments.items.len)) - 1;
+            if (self.synth_win.target == .instrument) self.synth_win.target = .{ .instrument = self.sel.instrument };
         }
+        if (self.synth_win.open) _ = self.kitEditTarget(); // 鼓组编辑状态对齐
         // 合成器窗口：`.instrument` 目标每帧跟随选择（无需在此修正）；
-        // `.kit_layer_replace` 目标由层查找自然失效（窗口自行关闭）
-        // 鼓组编辑器：删除的正是绑定乐器 → 关闭；删除在其前 → 索引前移
-        if (self.drumkit_win.open) {
-            if (self.drumkit_win.instrument == @as(i32, @intCast(idx))) {
-                self.drumkit_win.open = false;
-            } else if (self.drumkit_win.instrument > @as(i32, @intCast(idx))) {
-                self.drumkit_win.instrument -= 1;
-            }
-        }
+        // `.kit_layer_replace` 目标由层查找自然失效（窗口自行关闭）。
+        // 鼓组编辑器的“绑定哪套鼓”也走窗口目标（`kitEditTarget` 自然失效）——无需在此修正。
         self.kit_shift_log.append(self.allocator, idx) catch {}; // 鼓组池帧末左移对齐
         self.kit_gc_pending = true;
         self.shrink_pending = true; // 帧末尝试回收容量
@@ -5604,6 +6307,21 @@ pub const App = struct {
 
     /// 释放全部乐器（名字 + 合成器参数，含退役的）+ 保存相关字段——进程退出时调用
     pub fn deinitAll(self: *App) void {
+        // 媒体重定位面板（行/扫描缓存）
+        self.stopMediaScan();
+        self.clearMediaTable();
+        for (self.media_win.rows.items) |*r| {
+            self.allocator.free(r.old_path);
+            self.allocator.free(r.name);
+            self.allocator.free(r.lname);
+            if (r.cand) |c| self.allocator.free(c);
+            if (r.miss) |m| self.allocator.free(m);
+        }
+        self.media_win.rows.deinit(self.allocator);
+        self.media_win.dirs.deinit(self.allocator);
+        self.media_win.files.deinit(self.allocator);
+        if (self.media_win.scan_root.len > 0) self.allocator.free(self.media_win.scan_root);
+        self.media_win.scan_root = &.{};
         // 后台 SF2 加载先收尾（join 线程 + 释放 Job/未挂载的 Bank）——
         // 必须在 `sf2_cache.deinit` 与乐器释放之前
         self.sf2CancelLoad();
@@ -5754,6 +6472,754 @@ pub const App = struct {
         self.markSaved();
         self.setToastWith("已打开：{s}", .{if (path) |pth| pth else "工程"});
         parsed.deinit(); // 内容已拷进 App → 解析数据可立刻释放
+    }
+
+    // ── 媒体缺失 / 重定位 ──
+
+    /// 一个样式是否处于“文件找不到”状态（**去抖**：正在后台导入不算）
+    pub fn audioStyleMissing(self: *const App, i: usize) bool {
+        if (i >= self.audio_styles.items.len) return false;
+        const st = self.audio_styles.items[i];
+        if (st.missing) return true;
+        if (st.asset >= 0) return false;
+        return self.import_mgr.progressForTarget(.{ .style = i }) == null and !self.import_mgr.busy();
+    }
+
+    /// 媒体缺失汇总（**导入队列还在跑 → 返回空**：否则打开工程时先闪一下“12 个缺失”）
+    pub fn mediaMissing(self: *const App) MediaMissing {
+        if (self.import_mgr.busy()) return .{};
+        var out = MediaMissing{};
+        var seen: [512][]const u8 = undefined;
+        var n_seen: usize = 0;
+        for (0..self.audio_styles.items.len) |i| {
+            if (!self.audioStyleMissing(i)) continue;
+            out.style_refs += 1;
+            const p = self.audio_styles.items[i].path;
+            var dup = false;
+            for (seen[0..n_seen]) |s| if (std.mem.eql(u8, s, p)) {
+                dup = true;
+                break;
+            };
+            if (!dup and n_seen < seen.len) {
+                seen[n_seen] = p;
+                n_seen += 1;
+                out.files += 1;
+            } else if (!dup) out.files += 1; // 超出去重表：当成新文件计数
+        }
+        for (self.instruments.items) |inst| {
+            const kit = inst.kit orelse continue;
+            for (kit.pads.items) |pad| {
+                for (pad.layers.items) |ly| {
+                    if (ly.kind != .sampler or ly.importing or ly.asset_idx >= 0) continue;
+                    if (ly.assetPath().len == 0) continue;
+                    out.layer_refs += 1;
+                    const p = ly.assetPath();
+                    var dup = false;
+                    for (seen[0..n_seen]) |s| if (std.mem.eql(u8, s, p)) {
+                        dup = true;
+                        break;
+                    };
+                    if (!dup and n_seen < seen.len) {
+                        seen[n_seen] = p;
+                        n_seen += 1;
+                        out.files += 1;
+                    } else if (!dup) out.files += 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    /// 某个鼓组的缺失采样层数（标题/表头提示用；**导入中不算**）
+    pub fn kitMissingLayers(self: *const App, inst_idx: i32) usize {
+        if (inst_idx < 0 or inst_idx >= @as(i32, @intCast(self.instruments.items.len))) return 0;
+        const inst = self.instruments.items[@intCast(inst_idx)];
+        const kit = inst.kit orelse return 0;
+        var n: usize = 0;
+        for (kit.pads.items) |pad| {
+            for (pad.layers.items) |ly| {
+                if (ly.kind != .sampler or ly.importing or ly.asset_idx >= 0) continue;
+                if (ly.assetPath().len == 0) continue;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// 打开重定位面板（`filter_kit` = 只看该鼓组的层；null = 全部）
+    pub fn openMediaRelocate(self: *App, filter: MediaFilter) void {
+        self.media_win.filter = filter;
+        self.media_win.open = true;
+        self.media_win.scroll = 0;
+        self.refreshMediaRelocate();
+        self.bringToFront(&self.media_win.z);
+    }
+
+    /// 面板顶部的过滤切换（`[全部] [音频样式] [鼓组]`）：**纯视图操作**（不重建行 → 候选不丢）
+    pub fn setMediaFilter(self: *App, filter: MediaFilter) void {
+        if (mediaFilterEql(self.media_win.filter, filter)) return;
+        self.media_win.filter = filter;
+        self.media_win.scroll = 0;
+    }
+
+    /// 勾选/取消一条线索 → **立即用已列出的候选重算**（纯查表，同步、几毫秒）。
+    /// 新勾的线索若需要先读文件（时长/指纹），顺带把扫描作业**续跑**到对应阶段
+    /// （已列出的表不重列、已算过的字段不重算）。
+    pub fn setMediaRule(self: *App, c: MediaRelocate.Cue, on: bool) void {
+        const w = &self.media_win;
+        if (w.rule.get(c) == on) return;
+        w.rule.set(c, on);
+        self.ensureMediaFields();
+        self.rematchMedia();
+    }
+
+    /// 当前规则需要、但表里还没收的字段 → 把扫描续跑到那个阶段（不要就什么都不做）
+    fn ensureMediaFields(self: *App) void {
+        const w = &self.media_win;
+        if (w.files_n.load(.acquire) == 0) return; // 还没扫过：下次扫描自然会收
+        if (w.scanning) {
+            // 已在跑：把“要哪些字段”更新成新规则（worker 在阶段之间会看）
+            w.want_dur.store(w.rule.dur, .release);
+            w.want_fp.store(w.rule.fp, .release);
+            return;
+        }
+        const need_dur = w.rule.dur and self.mediaLacksField(.dur);
+        const need_fp = w.rule.fp and self.mediaLacksField(.fp);
+        if (!need_dur and !need_fp) return;
+        self.spawnMediaWorker(); // 只补缺的阶段（已收的字段不重算）
+    }
+
+    /// 按当前勾选**重算所有行**（同步纯查表：不读文件、不异步、不重建行）。
+    /// 手动指定的行不动（用户明确指定优先于任何规则）。
+    pub fn rematchMedia(self: *App) void {
+        const w = &self.media_win;
+        for (w.rows.items) |*r| {
+            if (r.basis == .manual) continue;
+            self.clearRowResult(r);
+        }
+        w.mutex.lock();
+        defer w.mutex.unlock();
+        if (w.files.items.len == 0 or w.rule.mask() == 0) return;
+        for (w.rows.items) |*r| {
+            if (r.basis == .manual) continue;
+            self.matchMediaRowLocked(r);
+        }
+    }
+
+    fn clearRowResult(self: *App, r: *MediaRelocate.Row) void {
+        if (r.cand) |c| self.allocator.free(c);
+        r.cand = null;
+        r.basis = .none;
+        r.hit = 0;
+        r.cand_n = 0;
+        if (r.miss) |m| self.allocator.free(m);
+        r.miss = null;
+    }
+
+    /// 按规则算一行（**调用方必须已持 `w.mutex`**）
+    fn matchMediaRowLocked(self: *App, r: *MediaRelocate.Row) void {
+        const w = &self.media_win;
+        const rule = w.rule;
+        const bits = rule.mask();
+        // ① 行侧缺字段 → 该条件永远不成立（用户拍板：**不特判、不跳过**），直接给诊断
+        const row_miss = r.missingCues(rule);
+        if (row_miss != 0) {
+            r.miss = self.mediaMissRowInfo(row_miss);
+            return;
+        }
+        // ② 扫表：统计命中数 + 平局裁决（同目录 > 同后缀 > 路径序）
+        var best: ?usize = null;
+        var best_score: i64 = std.math.minInt(i64);
+        var n: usize = 0;
+        for (w.files.items, 0..) |*c, ci| {
+            if (!mediaCandMatches(rule, r, c)) continue;
+            n += 1;
+            const sc = mediaCandScore(r, c);
+            const better = if (best) |bi|
+                (sc > best_score or (sc == best_score and std.mem.lessThan(u8, c.path, w.files.items[bi].path)))
+            else
+                true;
+            if (better) {
+                best = ci;
+                best_score = sc;
+            }
+        }
+        if (best) |ci| {
+            r.cand = self.allocator.dupe(u8, w.files.items[ci].path) catch null;
+            if (r.cand != null) {
+                r.basis = .match;
+                r.hit = bits;
+                r.cand_n = n;
+            }
+            return;
+        }
+        // ③ 没命中 → “最接近的候选差在哪”（告诉用户该取消勾哪一条）
+        r.miss = self.mediaMissNear(r);
+    }
+
+    /// 行侧缺字段的诊断文案
+    fn mediaMissRowInfo(self: *App, row_miss: u8) ?[]u8 {
+        var b: [256]u8 = undefined;
+        var n: usize = 0;
+        n += (std.fmt.bufPrint(b[n..], "存档里没有", .{}) catch return null).len;
+        n += cueListInto(b[n..], row_miss);
+        const tail = std.fmt.bufPrint(b[n..], "信息 → 该条件无法满足（取消勾选它即可）", .{}) catch return null;
+        n += tail.len;
+        return self.allocator.dupe(u8, b[0..n]) catch null;
+    }
+
+    /// 未命中时的“最接近的候选”诊断
+    fn mediaMissNear(self: *App, r: *const MediaRelocate.Row) ?[]u8 {
+        const w = &self.media_win;
+        const rule = w.rule;
+        var best: ?*const MediaRelocate.Cand = null;
+        var best_hit: u8 = 0;
+        for (w.files.items) |*c| {
+            const h = mediaCandHitBits(rule, r, c);
+            if (best == null or @popCount(h) > @popCount(best_hit)) {
+                best = c;
+                best_hit = h;
+            }
+        }
+        var b: [512]u8 = undefined;
+        var n: usize = 0;
+        if (best == null or best_hit == 0) {
+            const p = std.fmt.bufPrint(b[n..], "表里 {d} 个音频文件都对不上「", .{w.files.items.len}) catch return null;
+            n += p.len;
+            n += cueListInto(b[n..], rule.mask());
+            const t = std.fmt.bufPrint(b[n..], "」（换个文件夹扫，或手动指定）", .{}) catch return null;
+            n += t.len;
+            return self.allocator.dupe(u8, b[0..n]) catch null;
+        }
+        const c = best.?;
+        const miss = rule.mask() & ~best_hit;
+        const p = std.fmt.bufPrint(b[n..], "最接近：{s}（符合 ", .{std.fs.path.basename(c.path)}) catch return null;
+        n += p.len;
+        n += cueListInto(b[n..], best_hit);
+        const p2 = std.fmt.bufPrint(b[n..], "；差 ", .{}) catch return null;
+        n += p2.len;
+        n += cueListInto(b[n..], miss);
+        // 差异值（只对能量化的线索写具体数字）
+        if (miss & MediaRelocate.cueBit(.size) != 0) {
+            var x: [24]u8 = undefined;
+            var y: [24]u8 = undefined;
+            const p3 = std.fmt.bufPrint(b[n..], " {s} ≠ {s}", .{ fmtBytes(&x, c.size), fmtBytes(&y, r.bytes) }) catch return null;
+            n += p3.len;
+        }
+        if (miss & MediaRelocate.cueBit(.dur) != 0 and c.dur_ms != 0) {
+            var x: [24]u8 = undefined;
+            var y: [24]u8 = undefined;
+            const p3 = std.fmt.bufPrint(b[n..], " {s} ≠ {s}", .{ fmtDur(&x, c.dur_ms), fmtDur(&y, r.dur_ms) }) catch return null;
+            n += p3.len;
+        }
+        const close = std.fmt.bufPrint(b[n..], "）", .{}) catch return null;
+        n += close.len;
+        // 只差一条 → 直接告诉用户按哪个键
+        if (@popCount(miss) == 1) {
+            var one: [24]u8 = undefined;
+            const only = cueListInto(&one, miss);
+            const p4 = std.fmt.bufPrint(b[n..], " — 取消勾选{s}即可匹配", .{one[0..only]}) catch return null;
+            n += p4.len;
+        }
+        return self.allocator.dupe(u8, b[0..n]) catch null;
+    }
+
+    /// 当前过滤是否命中某一类（供面板画过滤按钮的激活态；`kits` 比 tag 不比 uid）
+    pub fn mediaFilterIs(self: *const App, f: MediaFilter) bool {
+        return std.meta.activeTag(self.media_win.filter) == std.meta.activeTag(f);
+    }
+
+    /// 面板里的“选择…”：请求主循环弹文件对话框（`pick_row` = 面板行下标）
+    pub fn requestMediaPick(self: *App, pick_row: usize) void {
+        self.requestPick(.{
+            .kind = .open,
+            .use_ = .{ .relocate_media = .{ .row = pick_row } },
+            .title = "选择音频文件（重新定位）",
+            .filter = filedialog.audio_filter,
+        });
+    }
+
+    /// 面板里的“扫描文件夹…”
+    pub fn requestMediaScan(self: *App) void {
+        self.requestPick(.{ .kind = .folder, .use_ = .media_scan, .title = "选择要扫描的文件夹" });
+    }
+
+    /// 波形窗“换文件…”：请求选一个音频文件替换该样式的源文件（文件缺失时尤其有用）
+    pub fn requestStyleFileReplace(self: *App, style: usize) void {
+        self.requestPick(.{
+            .kind = .open,
+            .use_ = .{ .replace_audio_style = .{ .style = style } },
+            .title = "选择音频文件（更换源文件）",
+            .filter = filedialog.audio_filter,
+        });
+    }
+
+    /// 把某音频样式的源文件换成 `path`：清旧身份 → 探文件头 → 异步导入
+    /// （失败 → 标缺失，波形窗会提示“文件缺失”）。
+    /// **名字跟随新文件**——但只在用户没亲手命名过时（`name_custom`，同乐器名约定）。
+    pub fn replaceAudioStyleFile(self: *App, style: usize, path: []const u8) void {
+        if (style >= self.audio_styles.items.len) return;
+        // 旧文件的 job 还挂着同一目标 → 取消（否则它跑完会灌进新文件的位置）
+        self.import_mgr.cancelTarget(.{ .style = style });
+        const pd = self.allocator.dupe(u8, path) catch return;
+        const st = &self.audio_styles.items[style];
+        self.allocator.free(st.path);
+        st.path = pd;
+        if (!st.name_custom) {
+            const nb = std.fs.path.basename(path);
+            if (nb.len > 0) {
+                if (self.allocator.dupe(u8, nb)) |c| {
+                    self.allocator.free(st.name);
+                    st.name = c;
+                } else |_| {}
+            }
+        }
+        st.fp = 0;
+        st.file_bytes = 0;
+        st.dur_ms = 0;
+        st.frames_hint = 0;
+        st.missing = false;
+        st.asset = if (self.findAssetByPath(path)) |ai| @intCast(ai) else -1;
+        if (st.asset < 0) {
+            const eng_sr = self.engSampleRate();
+            if (audio_import.Manager.probeFile(path, eng_sr)) |h| {
+                st.frames_hint = h.eng_frames;
+                st.dur_ms = h.durMs();
+            }
+            st.missing = !self.audioImportAsyncFor(path, .{ .style = style });
+        }
+        self.dirty = true;
+        self.history_pending = "更换音频文件";
+    }
+
+    /// 重建行（按**去重后的原路径**组织：一个文件一行，统计引用数）。
+    ///
+    /// **总是收集全部**（样式 + 所有鼓组层）：过滤只是**视图**（`mediaRowVisible`），
+    /// 所以切过滤**不重建行**。重建（打开/应用后）时已找到的候选会按路径**回填**。
+    pub fn refreshMediaRelocate(self: *App) void {
+        const a = self.allocator;
+        // 只有**手动指定**的候选需要回填（其余按规则重算，表还在 → 不需要 carry）
+        const Carry = struct { path: []u8, cand: []u8 };
+        var carry: std.ArrayListUnmanaged(Carry) = .empty;
+        defer {
+            for (carry.items) |c| {
+                a.free(c.path);
+                a.free(c.cand);
+            }
+            carry.deinit(a);
+        }
+        for (self.media_win.rows.items) |r| {
+            if (r.basis != .manual) continue;
+            const c = r.cand orelse continue;
+            const p = a.dupe(u8, r.old_path) catch continue;
+            const nc = a.dupe(u8, c) catch {
+                a.free(p);
+                continue;
+            };
+            carry.append(a, .{ .path = p, .cand = nc }) catch {
+                a.free(p);
+                a.free(nc);
+            };
+        }
+        for (self.media_win.rows.items) |*r| self.clearRowResult(r);
+        for (self.media_win.rows.items) |*r| {
+            a.free(r.old_path);
+            a.free(r.name);
+            a.free(r.lname);
+        }
+        self.media_win.rows.clearRetainingCapacity();
+        for (0..self.audio_styles.items.len) |i| {
+            if (!self.audioStyleMissing(i)) continue;
+            const st = self.audio_styles.items[i];
+            self.addMediaRow(st.path, st.fp, st.file_bytes, st.dur_ms, true);
+        }
+        for (self.instruments.items) |inst| {
+            const kit = inst.kit orelse continue;
+            for (kit.pads.items) |pad| {
+                for (pad.layers.items) |ly| {
+                    if (ly.kind != .sampler or ly.importing or ly.asset_idx >= 0) continue;
+                    if (ly.assetPath().len == 0) continue;
+                    self.addMediaRow(ly.assetPath(), ly.fp, ly.file_bytes, ly.dur_ms, false);
+                }
+            }
+        }
+        // 回填手动指定的行
+        for (self.media_win.rows.items) |*r| {
+            for (carry.items) |c| {
+                if (!std.mem.eql(u8, c.path, r.old_path)) continue;
+                r.cand = a.dupe(u8, c.cand) catch null;
+                r.basis = if (r.cand != null) .manual else .none;
+                r.cand_n = if (r.cand != null) 1 else 0;
+                break;
+            }
+        }
+        // 其余行按当前规则查表重算（表还在，不重扫）
+        self.rematchMedia();
+    }
+
+    /// 往行表里加一行：同路径去重（累计引用数）
+    fn addMediaRow(self: *App, old_path: []const u8, fp: u64, bytes: u64, dur_ms: u32, style_ref: bool) void {
+        const a = self.allocator;
+        for (self.media_win.rows.items) |*r| {
+            if (!std.mem.eql(u8, r.old_path, old_path)) continue;
+            if (style_ref) r.style_refs += 1 else r.layer_refs += 1;
+            return;
+        }
+        const op = a.dupe(u8, old_path) catch return;
+        const nm = a.dupe(u8, std.fs.path.basename(old_path)) catch {
+            a.free(op);
+            return;
+        };
+        const ln = lowerBaseName(a, std.fs.path.basename(old_path)) orelse {
+            a.free(op);
+            a.free(nm);
+            return;
+        };
+        self.media_win.rows.append(a, .{
+            .old_path = op,
+            .name = nm,
+            .lname = ln.buf,
+            .key_len = ln.key_len,
+            .fp = fp,
+            .bytes = bytes,
+            .dur_ms = dur_ms,
+            .style_refs = if (style_ref) 1 else 0,
+            .layer_refs = if (style_ref) 0 else 1,
+        }) catch {
+            a.free(op);
+            a.free(nm);
+            a.free(ln.buf);
+        };
+    }
+
+    /// 某行在当前过滤下是否**可见**（过滤只影响显示/应用，不影响收集）
+    pub fn mediaRowVisible(self: *const App, r: *const MediaRelocate.Row) bool {
+        return mediaRowMatches(self.media_win.filter, r);
+    }
+
+    // ── 扫描进度/表（原子读；UI 画进度用，不和 worker 抢锁）──
+    pub fn mediaStage(self: *const App) MediaRelocate.Stage {
+        return @fromBackingInt(@intCast(self.media_win.scan_stage.load(.acquire)));
+    }
+    fn setMediaStage(self: *App, s: MediaRelocate.Stage) void {
+        self.media_win.scan_stage.store(@backingInt(s), .release);
+    }
+    pub fn mediaFilesCount(self: *const App) usize {
+        return self.media_win.files_n.load(.acquire);
+    }
+    pub fn mediaCursorCount(self: *const App) usize {
+        return self.media_win.cursor_n.load(.acquire);
+    }
+    pub fn mediaSkippedCount(self: *const App) usize {
+        return self.media_win.skipped_n.load(.acquire);
+    }
+    pub fn mediaDirsCount(self: *const App) usize {
+        return self.media_win.dirs_n.load(.acquire);
+    }
+
+    /// 某行指定新文件（手动）
+    pub fn setMediaCandidate(self: *App, row: usize, path: []const u8) void {
+        const w = &self.media_win;
+        if (row >= w.rows.items.len) return;
+        const r = &w.rows.items[row];
+        if (r.cand) |c| self.allocator.free(c);
+        if (r.miss) |m| self.allocator.free(m);
+        r.miss = null;
+        r.cand = self.allocator.dupe(u8, path) catch null;
+        r.basis = if (r.cand != null) .manual else .none;
+        r.hit = 0;
+        r.cand_n = if (r.cand != null) 1 else 0;
+    }
+
+    /// 开始扫描（调用方先选目录）。
+    /// 阶段 ① 列目录 + stat（**总是跑**：名称/尺寸/后缀立刻可用）→
+    /// 阶段 ② probe 文件头（**只在勾了「时长」时跑**）→
+    /// 阶段 ③ 全量哈希（**只在勾了「指纹」时跑**）。
+    /// 三个阶段都在**一个后台线程**里跑（HDD 上多线程只会把磁头排队弄慢）；
+    /// 可中断（`[停止]` 保留已收的）、可续跑（事后勾选会补跑缺的字段）。
+    pub fn startMediaScan(self: *App, root: []const u8) void {
+        const w = &self.media_win;
+        self.stopMediaScan();
+        self.clearMediaTable();
+        const r = self.allocator.dupe(u8, root) catch return;
+        w.mutex.lock();
+        w.dirs.append(self.allocator, r) catch {
+            w.mutex.unlock();
+            self.allocator.free(r);
+            return;
+        };
+        w.mutex.unlock();
+        // 面板顶部要显示“扫的是哪个文件夹”（下次扫描就换）
+        if (w.scan_root.len > 0) self.allocator.free(w.scan_root);
+        w.scan_root = self.allocator.dupe(u8, root) catch &.{};
+        w.files_n.store(0, .release);
+        w.dirs_n.store(0, .release);
+        w.cursor_n.store(0, .release);
+        w.skipped_n.store(0, .release);
+        self.spawnMediaWorker();
+        self.rematchMedia(); // 表清空了 → 行回到“未定位”
+    }
+
+    /// 停掉扫描作业（**保留**已扫出的表；真正丢弃用 `clearMediaTable`）。
+    /// 会**阻塞到 worker 退出**（最多一个文件的 probe/hash 时间）。
+    pub fn stopMediaScan(self: *App) void {
+        const w = &self.media_win;
+        w.scan_quit.store(true, .release);
+        self.joinMediaWorker();
+        w.scanning = false;
+        self.setMediaStage(.idle);
+        w.mutex.lock();
+        for (w.dirs.items) |d| self.allocator.free(d);
+        w.dirs.clearRetainingCapacity();
+        w.mutex.unlock();
+    }
+
+    fn joinMediaWorker(self: *App) void {
+        const w = &self.media_win;
+        if (w.scan_thread) |t| {
+            t.join();
+            w.scan_thread = null;
+        }
+    }
+
+    /// 起（或续跑）扫描线程：要跑哪些阶段由**当前勾选**决定
+    fn spawnMediaWorker(self: *App) void {
+        const w = &self.media_win;
+        if (w.scan_thread != null) return; // 已在跑
+        w.want_dur.store(w.rule.dur, .release);
+        w.want_fp.store(w.rule.fp, .release);
+        w.scan_quit.store(false, .release);
+        w.scanning = true;
+        w.scan_thread = std.Thread.spawn(.{}, mediaWorkerMain, .{self}) catch {
+            // 起不了线程（极端情况）：同步跑完——行为一致，只是卡一下
+            self.mediaScanWork();
+            w.scan_thread = null;
+            w.scanning = false;
+            self.rematchMedia();
+            return;
+        };
+    }
+
+    fn mediaWorkerMain(self: *App) void {
+        self.mediaScanWork();
+    }
+
+    /// 全部丢弃候选表（重新扫描前调；**不能在 worker 跑着时调**）
+    fn clearMediaTable(self: *App) void {
+        const w = &self.media_win;
+        w.mutex.lock();
+        defer w.mutex.unlock();
+        for (w.files.items) |f| {
+            self.allocator.free(f.path);
+            self.allocator.free(f.lname);
+        }
+        w.files.clearRetainingCapacity();
+        w.files_n.store(0, .release);
+    }
+
+    /// 扫描作业本体（**后台线程里跑；测试也可以直接同步调**）。
+    /// 每个文件看一眼 `scan_quit`；表的写入全部在 `mutex` 里（UI 可随时查表）。
+    pub fn mediaScanWork(self: *App) void {
+        const w = &self.media_win;
+        const a = self.allocator;
+        const io = self.io orelse return;
+        const do_dur = w.want_dur.load(.acquire);
+        const do_fp = w.want_fp.load(.acquire);
+        w.ran_dur.store(do_dur, .release);
+        w.ran_fp.store(do_fp, .release);
+        defer self.setMediaStage(.idle);
+
+        // ① 列目录（栈式深度优先）+ stat（续跑：只补时长/指纹时 `dirs` 是空的）
+        {
+            w.mutex.lock();
+            const has_dirs = w.dirs.items.len > 0;
+            w.mutex.unlock();
+            if (has_dirs) self.setMediaStage(.listing);
+            while (has_dirs) {
+                if (w.scan_quit.load(.acquire)) return;
+                w.mutex.lock();
+                const dir_path = if (w.dirs.items.len > 0) w.dirs.pop().? else null;
+                w.mutex.unlock();
+                const dp = dir_path orelse break;
+                defer a.free(dp);
+                var d = (if (std.fs.path.isAbsolute(dp))
+                    std.Io.Dir.openDirAbsolute(io, dp, .{ .iterate = true })
+                else
+                    std.Io.Dir.cwd().openDir(io, dp, .{ .iterate = true })) catch continue;
+                defer d.close(io);
+                _ = w.dirs_n.fetchAdd(1, .monotonic);
+                var it = d.iterate();
+                while (it.next(io) catch null) |ent| {
+                    if (w.scan_quit.load(.acquire)) return;
+                    switch (ent.kind) {
+                        .directory => {
+                            const p = std.fmt.allocPrint(a, "{s}{c}{s}", .{ dp, std.fs.path.sep, ent.name }) catch continue;
+                            w.mutex.lock();
+                            w.dirs.append(a, p) catch a.free(p);
+                            w.mutex.unlock();
+                        },
+                        .file => {
+                            if (!audio_import.isSupportedAudioPath(ent.name)) continue;
+                            if (w.files_n.load(.monotonic) >= MediaRelocate.max_files) {
+                                _ = w.skipped_n.fetchAdd(1, .monotonic);
+                                continue;
+                            }
+                            const p = std.fmt.allocPrint(a, "{s}{c}{s}", .{ dp, std.fs.path.sep, ent.name }) catch continue;
+                            const ln = lowerBaseName(a, ent.name) orelse {
+                                a.free(p);
+                                continue;
+                            };
+                            const size = audio_import.fileSize(io, p) orelse 0;
+                            w.mutex.lock();
+                            w.files.append(a, .{ .path = p, .lname = ln.buf, .key_len = ln.key_len, .size = size }) catch {
+                                a.free(p);
+                                a.free(ln.buf);
+                            };
+                            w.files_n.store(w.files.items.len, .release);
+                            w.mutex.unlock();
+                        },
+                        else => {},
+                    }
+                }
+            }
+        }
+
+        // ② 读文件头（时长）—— 只补**还没有**的
+        if (do_dur) {
+            self.setMediaStage(.probe);
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                if (w.scan_quit.load(.acquire)) return;
+                w.mutex.lock();
+                if (i >= w.files.items.len) {
+                    w.mutex.unlock();
+                    break;
+                }
+                const path = w.files.items[i].path; // 本阶段无 append → 切片稳定
+                const need = w.files.items[i].dur_ms == 0;
+                w.mutex.unlock();
+                w.cursor_n.store(i, .monotonic);
+                if (!need) continue;
+                // probe 在锁外做（可能 1 ms，别阻挡 UI 查表）；失败保持 0 = “时长未知”
+                const ms: u32 = if (audio_import.Manager.probeFile(path, self.engSampleRate())) |h| h.durMs() else 0;
+                w.mutex.lock();
+                w.files.items[i].dur_ms = ms;
+                w.mutex.unlock();
+            }
+        }
+
+        // ③ 全量哈希（指纹）—— 只补**还没有**的
+        if (do_fp) {
+            self.setMediaStage(.hash);
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                if (w.scan_quit.load(.acquire)) return;
+                w.mutex.lock();
+                if (i >= w.files.items.len) {
+                    w.mutex.unlock();
+                    break;
+                }
+                const path = w.files.items[i].path;
+                const need = w.files.items[i].fp == 0;
+                w.mutex.unlock();
+                w.cursor_n.store(i, .monotonic);
+                if (!need) continue;
+                const fp = audio_import.hashFile(io, path).fp;
+                if (fp == 0) continue;
+                w.mutex.lock();
+                w.files.items[i].fp = fp;
+                w.mutex.unlock();
+            }
+        }
+        w.cursor_n.store(0, .monotonic);
+    }
+
+    /// 每帧调：worker 跑完 → join + 纯查表重算（不再占帧预算）
+    pub fn stepMediaScan(self: *App, budget_ms: u32) void {
+        _ = budget_ms;
+        const w = &self.media_win;
+        if (!w.scanning) return;
+        if (self.mediaStage() != .idle) return; // 还在跑
+        if (w.scan_thread == null) return; // 同步兜底路径已在 spawn 里跑完
+        self.joinMediaWorker();
+        w.scanning = false;
+        self.rematchMedia();
+        // 跑的时候用户又勾了「时长/指纹」→ 这个字段这轮根本没跑 → 补一轮
+        const need_dur = w.rule.dur and !w.ran_dur.load(.acquire) and self.mediaLacksField(.dur);
+        const need_fp = w.rule.fp and !w.ran_fp.load(.acquire) and self.mediaLacksField(.fp);
+        if (need_dur or need_fp) self.spawnMediaWorker();
+    }
+
+    /// 表里缺哪一类字段（需要锁；只看缓存过的表）
+    fn mediaLacksField(self: *App, which: enum { dur, fp }) bool {
+        const w = &self.media_win;
+        w.mutex.lock();
+        defer w.mutex.unlock();
+        for (w.files.items) |*f| {
+            if (which == .dur and f.dur_ms == 0) return true;
+            if (which == .fp and f.fp == 0) return true;
+        }
+        return false;
+    }
+
+    /// 应用已定位的行（改写路径 + 记一条历史 + 重新导入）
+    /// 应用**当前过滤下可见、且在当前规则下有效**的已定位行
+    pub fn applyMediaRelocate(self: *App) usize {
+        const w = &self.media_win;
+        var n: usize = 0;
+        for (w.rows.items) |r| {
+            const cand = r.cand orelse continue;
+            if (std.mem.eql(u8, cand, r.old_path)) continue;
+            if (!self.mediaRowVisible(&r)) continue; // 过滤外的不动
+            n += self.relocateMediaPath(r.old_path, cand);
+        }
+        if (n > 0) {
+            self.commitHistory("重新定位媒体");
+            self.dirty = true;
+        }
+        self.refreshMediaRelocate();
+        return n;
+    }
+
+    /// 把“所有引用 old_path 的样式/层”改到 new_path，并触发导入
+    fn relocateMediaPath(self: *App, old_path: []const u8, new_path: []const u8) usize {
+        const io = self.io orelse return 0;
+        const fh = audio_import.hashFile(io, new_path);
+        // 顺手刷新时长（一次 probe，代价可忽略）——下次重定位条件更全
+        const dur_ms: u32 = if (audio_import.Manager.probeFile(new_path, self.engSampleRate())) |h| h.durMs() else 0;
+        var n: usize = 0;
+        for (self.audio_styles.items, 0..) |*st, i| {
+            if (!std.mem.eql(u8, st.path, old_path)) continue;
+            self.import_mgr.cancelTarget(.{ .style = i }); // 旧文件的 job 不能再落到这个样式上
+            const np = self.allocator.dupe(u8, new_path) catch continue;
+            self.allocator.free(st.path);
+            st.path = np;
+            st.fp = fh.fp;
+            st.file_bytes = fh.bytes;
+            st.dur_ms = dur_ms;
+            st.asset = if (self.findAssetByPath(new_path)) |ai| @intCast(ai) else -1;
+            st.missing = false;
+            if (st.asset < 0) _ = self.audioImportAsyncFor(new_path, .{ .style = i });
+            n += 1;
+        }
+        for (self.instruments.items) |*inst| {
+            if (inst.kit == null) continue;
+            for (inst.kit.?.pads.items) |*pad| {
+                for (pad.layers.items) |*ly| {
+                    if (ly.kind != .sampler or !std.mem.eql(u8, ly.assetPath(), old_path)) continue;
+                    self.import_mgr.cancelTarget(.{ .kit_layer = .{ .instrument_uid = inst.uid, .layer_uid = ly.uid } });
+                    ly.setAssetPath(new_path);
+                    ly.fp = fh.fp;
+                    ly.file_bytes = fh.bytes;
+                    ly.dur_ms = dur_ms;
+                    ly.load_failed = false;
+                    ly.importing = true;
+                    _ = self.audioImportAsyncFor(new_path, .{ .kit_layer = .{ .instrument_uid = inst.uid, .layer_uid = ly.uid } });
+                    n += 1;
+                }
+            }
+        }
+        return n;
     }
 
     /// 还有多少个音频在后台解码（状态栏提示用）：音频样式 + 鼓组采样层
@@ -6496,7 +7962,8 @@ pub const App = struct {
             self.retirePlugin(pl);
         }
         if (inst.kit) |kit| {
-            self.deinitDrumKit(kit);
+            self.import_mgr.cancelInstrument(inst.uid);
+            self.deinitDrumKit(kit, null); // 目标已在上面整套取消
             inst.kit = null;
         }
         inst.setPluginPath(path); // 路径变化时内部重置 load_failed
@@ -6554,7 +8021,8 @@ pub const App = struct {
         switch (kind) {
             .synth => {
                 if (inst.kit) |kit| {
-                    self.deinitDrumKit(kit); // 层参数入退役
+                    self.import_mgr.cancelInstrument(inst.uid);
+                    self.deinitDrumKit(kit, null); // 层参数入退役（目标已整套取消）
                     inst.kit = null;
                 }
                 inst.kind = .synth;
@@ -6574,7 +8042,8 @@ pub const App = struct {
                 // 换入 SF2：路径/音色库保留（用户旧值），面板里没有就显示“未选择”；
                 // 旧内容（鼓组/插件）释放
                 if (inst.kit) |kit| {
-                    self.deinitDrumKit(kit);
+                    self.import_mgr.cancelInstrument(inst.uid);
+                    self.deinitDrumKit(kit, null); // 目标已在上面整套取消
                     inst.kit = null;
                 }
                 inst.kind = .sf2;
@@ -6968,7 +8437,10 @@ pub const App = struct {
             self.allocator.free(inst.preset_name);
             self.allocator.destroy(inst.synth);
             // 鼓组内容（垫/层）：层参数进退役列表，由下面的统一释放处理
-            if (inst.kit) |kit| self.deinitDrumKit(kit);
+            if (inst.kit) |kit| {
+                self.import_mgr.cancelInstrument(inst.uid);
+                self.deinitDrumKit(kit, null); // 目标已在上面整套取消
+            }
             // SF2：播放表退役（它自己拖住 Bank 引用）+ 归还乐器这份引用
             // （退役表在 deinitAll 里紧跟 deinitInstruments 之后销毁并归还引用）
             if (inst.sf2_table) |t| self.sf2RetireTable(t, inst.sf2_bank_ptr);
@@ -6987,35 +8459,47 @@ pub const App = struct {
         return inst.synth;
     }
 
-    // ── 鼓组编辑（编辑器窗口 + 合成器窗口的层目标）──
+    // ── 鼓组编辑（共用乐器窗的内容；窗口本体由 `view_synth` 画）──
 
-    /// 打开鼓组编辑器（绑定乐器；非鼓组/越界 → 无操作）。
-    /// 自动选中**第一个已映射垫**（无 → 36 = GM 底鼓），并同步选择（试听路由）。
-    pub fn openDrumKit(self: *App, idx: i32) void {
-        if (idx < 0 or idx >= @as(i32, @intCast(self.instruments.items.len))) return;
-        const inst = &self.instruments.items[@intCast(idx)];
-        if (inst.kind != .drumkit) return;
-        const dw = &self.drumkit_win;
-        dw.open = true;
-        dw.instrument = idx;
-        dw.sel_pitch = if (inst.kit) |k|
-            (if (k.pads.items.len > 0) @as(i32, k.pads.items[0].pitch) else 36)
-        else
-            36;
-        dw.scroll = 0;
-        dw.layer_scroll = 0;
-        dw.audition_pitch = null;
-        self.sel.instrument = idx; // 试听/键列跟随
-        self.bringToFront(&dw.z);
-    }
-
-    /// 鼓组编辑器绑定的鼓组（乐器被删/类型变更 → null；调用方应关闭窗口）
-    pub fn drumKitWindowKit(self: *App) ?*model.DrumKit {
-        const i = self.drumkit_win.instrument;
-        if (i < 0 or i >= @as(i32, @intCast(self.instruments.items.len))) return null;
-        const inst = &self.instruments.items[@intCast(i)];
-        if (inst.kind != .drumkit) return null;
-        return inst.kit;
+    /// 共用乐器窗当前是否在显示鼓组；是 → 返回该鼓组（**幂等同步**：换套鼓就复位选中垫/滚动）。
+    ///
+    /// 这个函数是“鼓组编辑器”的**唯一入口**（`view_drumkit` 正文 / 拖放落点判定 / 选择切换 共用）：
+    /// 换了套鼓（单击机架）→ 在这里复位选中垫/滚动；窗口关掉或不再显示鼓组 → 释放残留试听。
+    pub fn kitEditTarget(self: *App) ?*model.DrumKit {
+        // `.instrument` 目标 = **当前选择**（与 `view_synth` 的跟随规则同一份定义；
+        // 不依赖绘制顺序——拖放落点判定也会在绘制前调它）
+        const ii: i32 = if (self.synth_win.open) switch (self.synth_win.target) {
+            .instrument => self.sel.instrument,
+            else => -1,
+        } else -1;
+        const valid = ii >= 0 and ii < @as(i32, @intCast(self.instruments.items.len));
+        const kit_opt: ?*model.DrumKit = if (valid) blk: {
+            const inst = &self.instruments.items[@intCast(ii)];
+            if (inst.kind != .drumkit) break :blk null;
+            break :blk inst.kit;
+        } else null;
+        if (kit_opt == null) {
+            // 不再显示鼓组 → 松开可能还按着的试听
+            if (self.kit_edit.audition_pitch) |ap| {
+                if (self.kit_edit.instrument >= 0) self.auditionOffInst(self.kit_edit.instrument, ap);
+                self.kit_edit.audition_pitch = null;
+            }
+            self.kit_edit.instrument = -1;
+            return null;
+        }
+        const kit = kit_opt.?;
+        if (self.kit_edit.instrument != ii) {
+            // 换了套鼓：整组复位（选中垫 = 第一个垫）
+            if (self.kit_edit.audition_pitch) |ap| {
+                if (self.kit_edit.instrument >= 0) self.auditionOffInst(self.kit_edit.instrument, ap);
+            }
+            self.kit_edit.instrument = ii;
+            self.kit_edit.sel_pitch = if (kit.pads.items.len > 0) @as(i32, kit.pads.items[0].pitch) else 36;
+            self.kit_edit.scroll = 0;
+            self.kit_edit.layer_scroll = 0;
+            self.kit_edit.audition_pitch = null;
+        }
+        return kit;
     }
 
     /// 解析预设目标 → 参数指针（无效 → null）
@@ -10006,7 +11490,7 @@ pub const App = struct {
         // 自动化曲线 + 绑定（S5）：**和工程保存共用同一份导出**
         const auto = try self.exportAutoSave(self.allocator);
         errdefer self.freeAutoSave(self.allocator, auto);
-        const astyles = try self.exportAudioStyles(self.allocator, false);
+        const astyles = try self.exportAudioStyles(self.allocator);
         errdefer self.freeSavedAudioStyles(astyles);
         return .{
             .label = label_copy,
@@ -10120,8 +11604,7 @@ pub const App = struct {
             // SF2 乐器：库路径 / bank / program——
             // 不比的话“切 program”会被判“无变化”，静默丢历史条目
             if (b.kind == .sf2) {
-                var pbuf: [512]u8 = undefined;
-                if (!std.mem.eql(u8, a.sf2_path, self.audioPathForSave(b.sf2Path(), &pbuf))) return false;
+                if (!std.mem.eql(u8, a.sf2_path, b.sf2Path())) return false;
                 if (a.sf2_bank != b.sf2_bank or a.sf2_program != b.sf2_program) return false;
             }
         }
@@ -11266,8 +12749,8 @@ pub const App = struct {
         }
         // 调音台通道（增益/声像/静音/效果链）——共用 `exportMixerChannels`
         const mix = try self.exportMixerChannels(alloc, true, false);
-        // 音频样式（相对路径——工程文件夹便携；未在基准目录下 → 保留绝对）
-        const astyles = try self.exportAudioStyles(alloc, true);
+        // 音频样式（路径一律**绝对**；旧档的相对路径在读取时解析）
+        const astyles = try self.exportAudioStyles(alloc);
         errdefer self.freeSavedAudioStyles(astyles);
         // **自动化曲线 + 绑定**（内存态 → 存档；与历史快照共用 `exportAutoSave`）
         const auto = try self.exportAutoSave(alloc);
@@ -11493,6 +12976,17 @@ pub const App = struct {
     fn importProjectPrepare(self: *App, p: persist.Project) void {
         // 停止播放（避免调度器引用已被清空的数据）
         self.stopPlayback();
+        // 重定位面板是“当前工程”的视图：换工程就关掉（行/扫描结果全部作废）
+        if (self.media_win.open) {
+            self.stopMediaScan();
+            self.media_win.open = false;
+            for (self.media_win.rows.items) |*r| {
+                self.allocator.free(r.old_path);
+                self.allocator.free(r.name);
+                if (r.cand) |c| self.allocator.free(c);
+            }
+            self.media_win.rows.clearRetainingCapacity();
+        }
         // 旧工程的音频样式/资产全部作废（否则旧资产池只增不减，白吃内存）
         self.clearAudioEverything();
         // 容量先行（存档规模可能超过当前容量；设备自动暂停/恢复）
@@ -11517,7 +13011,8 @@ pub const App = struct {
     /// - 无 io（单测/异常）→ 同步兜底（保持确定性）。
     fn importAudioStyleOne(self: *App, s: persist.SavedAudioStyle) void {
         var path_buf: [1024]u8 = undefined;
-        const resolved = self.resolveAudioPath(s.path, &path_buf) orelse s.path;
+        // 绝对优先 → 相对兜底（指纹校验）→ 都不行就保留绝对路径（probe 会失败 → 缺失）
+        const resolved = self.resolveMediaPath(s.path, s.path_rel, s.fp, &path_buf) orelse return;
         const a = self.allocator;
         const eng_sr = self.engSampleRate();
         const existing: i32 = if (self.findAssetByPath(resolved)) |ai| @intCast(ai) else -1;
@@ -11528,13 +13023,22 @@ pub const App = struct {
             h.eng_frames
         else
             0;
-        const idx = self.audioStyleAppend(s.name, resolved, existing, s.channel, s.gain, s.speed, hint) orelse return;
+        const idx = self.audioStyleAppend(s.name, resolved, existing, s.channel, s.gain, s.speed, hint, .{ .fp = s.fp, .bytes = s.file_bytes }, s.name_custom) orelse return;
+        // 时长：文件头（新读数）优先；拿不到就用存档里的（旧档没有 → 0 = 这一条件不成立）
+        if (hdr) |h| {
+            self.audio_styles.items[idx].dur_ms = h.durMs();
+        } else if (s.dur_ms != 0) {
+            self.audio_styles.items[idx].dur_ms = s.dur_ms;
+        }
         if (hdr) |h| {
             if (self.io) |io| {
-                _ = self.import_mgr.enqueue(a, io, resolved, .{ .style = idx }, h, eng_sr);
+                const job = self.import_mgr.enqueue(a, io, resolved, .{ .style = idx }, h, eng_sr);
+                self.audio_styles.items[idx].missing = job == null;
             } else if (self.loadAudioAsset(resolved)) |real| {
                 self.attachAssetToTarget(.{ .style = idx }, real);
             }
+        } else if (existing < 0) {
+            self.audio_styles.items[idx].missing = true; // 文件真的找不到/读不了头
         }
     }
 
@@ -13429,12 +14933,13 @@ pub const App = struct {
             .audio_style => {
                 if (ti.index < self.audio_styles.items.len) {
                     const st = &self.audio_styles.items[ti.index];
-                    // 空串 → 恢复默认名（文件名）
+                    // 空串 → 恢复默认名（文件名，且重新可随换文件自动命名）
                     const want: []const u8 = if (val.len > 0) val else std.fs.path.basename(st.path);
                     if (want.len > 0 and !std.mem.eql(u8, st.name, want)) {
                         if (self.allocator.dupe(u8, want)) |c| {
                             self.allocator.free(st.name);
                             st.name = c;
+                            st.name_custom = val.len > 0; // 用户亲手命名
                             self.dirty = true;
                             self.commitHistory("重命名音频样式");
                         } else |_| {}
@@ -14910,6 +16415,51 @@ test "app: 关钢琴不再推 all_off（播放中关视图不消音）——只�
     app.openPiano(0);
     app.closePiano();
     try std.testing.expectEqual(@as(usize, 0), app.events.drain(&out));
+}
+
+test "app: 试听循环开关——点灭后音频线程必须看到 false（播放中也生效）" {
+    // 回归（用户实测）：“波形窗把循环点灭，试听照样一直循环”。
+    // 根因：按钮只改了 UI 态 `preview.loop`，没推给音频（`params.preview_loop`
+    // 只在 start 时写过一次）；而音频线程是**每块都读**那个原子量的。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const clip_wav = try std.fs.path.join(alloc, &.{ dirp, "a.wav" });
+    defer alloc.free(clip_wav);
+    try writeWavForTest(io, alloc, clip_wav, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const si: usize = @intCast(app.audioStyleAdd(clip_wav, "") orelse return error.StyleFailed);
+    const asset = app.audio_styles.items[si].asset;
+    try std.testing.expect(asset >= 0);
+
+    // ① 打开循环 → 音频态跟着开
+    app.setPreviewLoop(true);
+    try std.testing.expect(app.params.preview_loop.load(.monotonic));
+    // ② 起播不会把开关冲掉
+    app.previewStartEx(asset, 0, 0, 0, 1.0, 1.0);
+    try std.testing.expect(app.preview.loop);
+    try std.testing.expect(app.params.preview_loop.load(.monotonic));
+    // ③ **播放中点灭** → 音频态立刻是 false（旧代码这里仍是 true）
+    app.setPreviewLoop(false);
+    try std.testing.expect(!app.preview.loop);
+    try std.testing.expect(!app.params.preview_loop.load(.monotonic));
+    // ④ 再起播也不会把它打开
+    app.previewStartEx(asset, 0, 0, 0, 1.0, 1.0);
+    try std.testing.expect(!app.params.preview_loop.load(.monotonic));
+    // ⑤ 停试听不动这个开关（用户的偏好留着）
+    app.setPreviewLoop(true);
+    app.previewStop();
+    try std.testing.expect(app.params.preview_loop.load(.monotonic));
 }
 
 test "app: PAT ⇄ SONG 保位切换（锚片段映射）" {
@@ -17558,7 +19108,30 @@ test "app: 鼓组编辑器——垫重命名（含空名清除）、文本输入
     try std.testing.expect(!app.kitLayerSetSource(inst, 60, 0, "subtractive/X")); // 垫不存在
 }
 
-test "app: 鼓组编辑器——打开时选中首个已映射垫；删除乐器时关闭/前移" {
+test "app: 鼓组编辑器——共用乐器窗不能被“目标参数解析失败”关掉" {
+    // 回归（合并后实测）：`view_synth` 以前只要对目标 `resolvePresetTarget` 返回 null 就关窗，
+    // 而**鼓组没有本体合成器参数**（恒 null）→ 鼓组窗一闪就没（“完全打不开鼓组窗口”）。
+    // 这里把两条事实钉住：鼓组的参数目标 = null，但编辑器目标（`kitEditTarget`）必须有效。
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const kit = app.addDrumkit("鼓组");
+    try std.testing.expect(app.kitLayerAdd(kit, 36, null, ""));
+
+    try std.testing.expect(app.resolvePresetTarget(.{ .instrument = kit }) == null);
+    app.openInstrumentEditor(@intCast(kit));
+    try std.testing.expect(app.synth_win.open);
+    try std.testing.expect(app.kitEditTarget() != null);
+    try std.testing.expectEqual(kit, app.kit_edit.instrument);
+    // 窗口尺寸至少能画下鼓组正文（左列表 + 垫详情）
+    try std.testing.expect(app.synth_win.w >= kit_edit_min_w);
+    try std.testing.expect(app.synth_win.h >= kit_edit_min_h);
+}
+
+test "app: 鼓组编辑器——打开时选中首个已映射垫；删乐器后自动关闭/跟随" {
     var app = App{ .allocator = std.testing.allocator };
     defer app.clips.deinit(app.allocator);
     defer app.notes.deinit(app.allocator);
@@ -17569,30 +19142,28 @@ test "app: 鼓组编辑器——打开时选中首个已映射垫；删除乐器
     _ = app.addDrumkit("鼓组 B");
     _ = app.addInstrument("减法合成器");
 
-    // 空套 → 默认 36；非鼓组 → 不开
-    app.openDrumKit(2);
-    try std.testing.expect(!app.drumkit_win.open);
-    app.openDrumKit(a);
-    try std.testing.expect(app.drumkit_win.open);
-    try std.testing.expectEqual(@as(i32, 36), app.drumkit_win.sel_pitch);
+    // 鼓组现在用**共用乐器窗**：打开 = synth_win 显示这套鼓
+    app.synth_win.open = false; // 新 App 默认开窗（目标=乐器 0）→ 先关掉再试
+    app.openInstrumentEditor(2); // 非鼓组 → 不绑定
+    try std.testing.expect(app.kitEditTarget() == null);
+    app.openInstrumentEditor(@intCast(a));
+    try std.testing.expect(app.synth_win.open);
+    try std.testing.expectEqual(@as(i32, 36), app.kit_edit.sel_pitch);
     try std.testing.expectEqual(@as(i32, 0), app.sel.instrument); // 同步选择（试听路由）
 
     // 有垫 → 选首个（升序最小音高）
     _ = app.kitLayerAdd(a, 44, null, "");
     _ = app.kitLayerAdd(a, 35, null, "");
-    app.openDrumKit(a);
-    try std.testing.expectEqual(@as(i32, 35), app.drumkit_win.sel_pitch);
+    app.openInstrumentEditor(@intCast(a));
+    try std.testing.expectEqual(@as(i32, 35), app.kit_edit.sel_pitch);
 
-    // 改打开 B（空套）→ 默认 36；删除其前的 A → 窗口不关、索引前移
-    app.openDrumKit(1);
-    try std.testing.expectEqual(@as(i32, 36), app.drumkit_win.sel_pitch);
+    // 改打开 B（空套）→ 默认 36
+    app.openInstrumentEditor(@intCast(1));
+    try std.testing.expectEqual(@as(i32, 36), app.kit_edit.sel_pitch);
+    // 删除 A（在 B 之前）→ 窗口不关，目标自动变成前移后的 B（窗口目标每帧按选择重算）
     app.removeInstrument(0);
-    try std.testing.expect(app.drumkit_win.open);
-    try std.testing.expectEqual(@as(i32, 0), app.drumkit_win.instrument); // B 前移到 0
-
-    // 删除绑定乐器 → 关闭
-    app.removeInstrument(0);
-    try std.testing.expect(!app.drumkit_win.open);
+    try std.testing.expect(app.synth_win.open);
+    try std.testing.expect(app.kitEditTarget() != null);
 }
 
 test "app: 键列模式——每乐器独立（默认钢琴；鼓组默认鼓）；随存档往返" {
@@ -20133,6 +21704,729 @@ test "P2 异步导入：立刻返回占位 → 完成后资产入池 + 播放表
     const tbl = app.params.audio_table.load(.monotonic).?;
     try std.testing.expectEqual(@as(usize, 1), tbl.rows.len);
     try std.testing.expect(tbl.rows[0].asset != null);
+}
+
+test "app: 相对兜底路径——同盘才算、`..` 不限层数、跨盘/非绝对 → 空" {
+    var buf: [1024]u8 = undefined;
+    // 工程在 D:\proj，音频在 D:\proj\audio → 子目录
+    try std.testing.expectEqualStrings("audio/kick.wav", relPathForSave("D:\\proj", "D:\\proj\\audio\\kick.wav", &buf));
+    // 音频在工程**上方** → `..`
+    try std.testing.expectEqualStrings("../music/a.flac", relPathForSave("D:\\proj\\sub", "D:\\proj\\music\\a.flac", &buf));
+    // 跨盘 → 无相对形式
+    try std.testing.expectEqualStrings("", relPathForSave("D:\\proj", "C:\\proj\\audio\\a.wav", &buf));
+    // 同一目录 → 空（不需要相对形式）
+    try std.testing.expectEqualStrings("", relPathForSave("D:\\proj", "D:\\proj", &buf));
+    // 已经是相对路径 → 不处理
+    try std.testing.expectEqualStrings("", relPathForSave("D:\\proj", "audio/a.wav", &buf));
+    // 反斜杠/正斜杠混写也能算（存盘统一 `/`）
+    try std.testing.expectEqualStrings("audio/kick.wav", relPathForSave("D:/proj", "D:\\proj/audio/kick.wav", &buf));
+    // Windows 盘符大小写不敏感
+    try std.testing.expectEqualStrings("audio/kick.wav", relPathForSave("d:\\proj", "D:\\proj\\audio\\kick.wav", &buf));
+}
+
+test "app: 媒体重定位——相对兜底必须指纹校验（不偷换同名不同内容的文件）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    // 真实存档里是**绝对路径**——测试也要用绝对的（相对路径是 legacy 分支）
+    var cwdbuf: [1024]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwdbuf);
+    const cwd = cwdbuf[0..cwd_len];
+    const dirp_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp_rel);
+    const proj_dir = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "proj" });
+    const aud_dir = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "aud" });
+    defer alloc.free(proj_dir);
+    defer alloc.free(aud_dir);
+    try std.Io.Dir.cwd().createDirPath(io, dirp_rel);
+    try std.Io.Dir.cwd().createDirPath(io, proj_dir);
+    try std.Io.Dir.cwd().createDirPath(io, aud_dir);
+    const wav_a = try std.fs.path.join(alloc, &.{ aud_dir, "a.wav" });
+    const wav_b = try std.fs.path.join(alloc, &.{ aud_dir, "b.wav" }); // 同名但内容不同
+    defer alloc.free(wav_a);
+    defer alloc.free(wav_b);
+    try writeWavForTest(io, alloc, wav_a, 4800, 48000, 2, 16);
+    try writeWavForTest(io, alloc, wav_b, 9600, 48000, 2, 16);
+    const fp_a = audio_import.hashFile(io, wav_a);
+    try std.testing.expect(fp_a.fp != 0);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.base_dir_len = @min(proj_dir.len, app.base_dir.len);
+    @memcpy(app.base_dir[0..app.base_dir_len], proj_dir[0..app.base_dir_len]);
+
+    var buf: [1024]u8 = undefined;
+    // ① 绝对路径存在 → 直接用（不碰相对）
+    try std.testing.expectEqualStrings(wav_a, app.resolveMediaPath(wav_a, "../aud/b.wav", fp_a.fp, &buf).?);
+    // ② 绝对路径不存在，相对路径指向**同内容**文件 → 采信
+    const gone = try std.fs.path.join(alloc, &.{ aud_dir, "gone.wav" });
+    defer alloc.free(gone);
+    try std.testing.expectEqualStrings(wav_a, app.resolveMediaPath(gone, "../aud/a.wav", fp_a.fp, &buf).?);
+    // ③ 相对路径指向**不同内容**的同名文件 → 不采信（回落到绝对路径 → 缺失）
+    try std.testing.expectEqualStrings(gone, app.resolveMediaPath(gone, "../aud/b.wav", fp_a.fp, &buf).?);
+    // ④ 旧档（fp = 0）→ 无从校验，采信
+    try std.testing.expectEqualStrings(wav_b, app.resolveMediaPath(gone, "../aud/b.wav", 0, &buf).?);
+}
+
+test "app: 媒体重定位——扫描按指纹找到改名文件；应用后路径/资产/历史全部到位" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    var cwdbuf2: [1024]u8 = undefined;
+    const cwd_len2 = try std.Io.Dir.cwd().realPath(io, &cwdbuf2);
+    const cwd2 = cwdbuf2[0..cwd_len2];
+    const dirp = try std.fs.path.join(alloc, &.{ cwd2, ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer alloc.free(dirp);
+    try std.Io.Dir.cwd().createDirPath(io, dirp);
+    const orig = try std.fs.path.join(alloc, &.{ dirp, "kick.wav" });
+    const renamed = try std.fs.path.join(alloc, &.{ dirp, "renamed_thing.wav" });
+    defer alloc.free(orig);
+    defer alloc.free(renamed);
+    try writeWavForTest(io, alloc, orig, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+    app.resetHistory("初始");
+
+    // 建样式（同步解码 → 拿到指纹），然后把文件**改名** → 原路径失效
+    const si = app.audioStyleAdd(orig, "Kick") orelse return error.StyleFailed;
+    try std.testing.expect(app.audio_styles.items[@intCast(si)].fp != 0);
+    try std.Io.Dir.renameAbsolute(orig, renamed, io);
+    app.audio_styles.items[@intCast(si)].asset = -1; // 模拟“重开工程”：资产没了
+    app.audio_styles.items[@intCast(si)].missing = true;
+
+    const miss = app.mediaMissing();
+    try std.testing.expectEqual(@as(usize, 1), miss.files);
+
+    // 打开面板（UI 路径：行是这时建的）+ 扫描目录
+    app.openMediaRelocate(.all);
+    try std.testing.expectEqual(@as(usize, 1), app.media_win.rows.items.len);
+    app.startMediaScan(dirp);
+    var spins: usize = 0;
+    while (app.media_win.scanning and spins < 2000) : (spins += 1) app.stepMediaScan(1000);
+    try std.testing.expect(!app.media_win.scanning);
+    try std.testing.expectEqual(@as(usize, 1), app.media_win.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.media_win.files.items.len);
+    // 默认勾「名称 + 后缀」：文件被改名了 → 默认条件找不到
+    try std.testing.expectEqual(@as(?[]u8, null), app.media_win.rows.items[0].cand);
+    // 只勾「指纹」（先取消名称/后缀，否则「指纹 ∧ 同名」对改名文件不成立）
+    app.setMediaRule(.name, false);
+    app.setMediaRule(.ext, false);
+    app.setMediaRule(.fp, true);
+    pumpMediaScan(&app); // 首次勾指纹要先哈希一遍表（可中断）
+    const row = &app.media_win.rows.items[0];
+    try std.testing.expectEqual(@as(MediaRelocate.Basis, .match), row.basis);
+    try std.testing.expectEqualStrings(renamed, row.cand.?);
+    try std.testing.expectEqual(@as(usize, 1), row.cand_n);
+
+    // 应用 → 路径改写 + 资产重新挂上 + 一条历史
+    const n_before = app.history.items.len;
+    const n_applied = app.applyMediaRelocate();
+    try std.testing.expectEqual(@as(usize, 1), n_applied);
+    app.pumpImports(5000);
+    try std.testing.expectEqualStrings(renamed, app.audio_styles.items[@intCast(si)].path);
+    try std.testing.expect(app.audio_styles.items[@intCast(si)].asset >= 0);
+    try std.testing.expect(!app.audio_styles.items[@intCast(si)].missing);
+    try std.testing.expect(app.history.items.len > n_before);
+    try std.testing.expectEqual(@as(usize, 0), app.mediaMissing().files);
+}
+
+test "app: 鼓组编辑器跟随选择——单击另一套鼓切内容（共用乐器窗）" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const kit_a = app.addDrumkit("鼓组A");
+    const kit_b = app.addDrumkit("鼓组B");
+    _ = app.addInstrument("减法合成器");
+    try std.testing.expect(app.kitLayerAdd(kit_a, 36, null, ""));
+    try std.testing.expect(app.kitLayerAdd(kit_b, 40, null, ""));
+
+    // 双击 A → 共用乐器窗绑定 A（选中垫 = 该套鼓第一个垫）
+    app.openInstrumentEditor(@intCast(kit_a));
+    try std.testing.expect(app.synth_win.open);
+    try std.testing.expectEqual(kit_a, app.kit_edit.instrument);
+    try std.testing.expectEqual(@as(i32, 36), app.kit_edit.sel_pitch);
+
+    // 单击 B（机架）→ **内容跟着切**，选中垫变成 B 的第一个垫
+    app.setInstrument(kit_b);
+    try std.testing.expect(app.synth_win.open);
+    try std.testing.expectEqual(kit_b, app.kit_edit.instrument);
+    try std.testing.expectEqual(@as(i32, 40), app.kit_edit.sel_pitch);
+    try std.testing.expectEqual(kit_b, app.synth_win.target.instrument);
+
+    // 单击非鼓组 → 窗口不关，但 `kitEditTarget` = null（正文不再画鼓组）
+    app.setInstrument(2);
+    try std.testing.expect(app.synth_win.open);
+    try std.testing.expect(app.kitEditTarget() == null);
+}
+
+test "app: 鼓垫缺失程度——**非采样层计入分母**（有减法层就只能算 partial）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const kick_wav = try std.fmt.allocPrint(alloc, "{s}/k.wav", .{dirp});
+    defer alloc.free(kick_wav);
+    try writeWavForTest(io, alloc, kick_wav, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const inst = app.addDrumkit("鼓组");
+    const kit = app.instruments.items[0].kit.?;
+
+    // 垫 36：减法层 + 采样层（采样缺失 → **partial**，因为减法层还在发声）
+    try std.testing.expect(app.kitLayerAdd(inst, 36, null, ""));
+    try std.testing.expect(app.kitLayerAddSampler(inst, 36, kick_wav));
+    // 垫 38：只有采样层（缺失 → **full**）
+    try std.testing.expect(app.kitLayerAddSampler(inst, 38, kick_wav));
+    // 垫 39：只有采样层，正常
+    try std.testing.expect(app.kitLayerAddSampler(inst, 39, kick_wav));
+    app.pumpImports(5000);
+
+    const pad36 = kit.find(36).?;
+    const pad38 = kit.find(38).?;
+    const pad39 = kit.find(39).?;
+    try std.testing.expectEqual(PadMissing.none, padMissingState(pad36));
+    try std.testing.expectEqual(PadMissing.none, padMissingState(pad38));
+    try std.testing.expectEqual(PadMissing.none, padMissingState(pad39));
+
+    // 模拟“采样文件丢了”（资产没了，但层里还留着路径）
+    for (pad36.layers.items) |*ly| if (ly.kind == .sampler) {
+        ly.asset_idx = -1;
+        ly.importing = false;
+    };
+    for (pad38.layers.items) |*ly| if (ly.kind == .sampler) {
+        ly.asset_idx = -1;
+        ly.importing = false;
+    };
+    try std.testing.expectEqual(PadMissing.partial, padMissingState(kit.find(36).?));
+    try std.testing.expectEqual(PadMissing.full, padMissingState(kit.find(38).?));
+    try std.testing.expectEqual(PadMissing.none, padMissingState(kit.find(39).?));
+}
+
+test "app: 媒体重定位——过滤（全部/样式/鼓组）+ 切过滤保住已找到的候选" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const kick = try std.fmt.allocPrint(alloc, "{s}/k.wav", .{dirp});
+    const gone = try std.fmt.allocPrint(alloc, "{s}/gone.wav", .{dirp});
+    defer alloc.free(kick);
+    defer alloc.free(gone);
+    try writeWavForTest(io, alloc, kick, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    // ① 一个缺失样式（文件不存在）
+    const si = app.audioStyleAdd(gone, "gone") orelse return error.StyleFailed;
+    try std.testing.expect(app.audioStyleMissing(@intCast(si)));
+    // ② 一个缺失鼓组层（先真加，再把资产拿掉模拟“文件被移走”）
+    const kit = app.addDrumkit("鼓组");
+    try std.testing.expect(app.kitLayerAddSampler(kit, 36, kick));
+    app.pumpImports(5000);
+    const ku = app.instruments.items[0].uid;
+    for (app.instruments.items[0].kit.?.pads.items) |pad| {
+        for (pad.layers.items) |*ly| {
+            if (ly.kind != .sampler) continue;
+            ly.asset_idx = -1;
+            ly.importing = false;
+        }
+    }
+
+    // 行表**恒含全部**（过滤只影响显示/应用）
+    app.openMediaRelocate(.styles);
+    try std.testing.expectEqual(@as(usize, 2), app.media_win.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), visibleRows(&app));
+    // 找到样式行 → 给它指定候选（下面验证切过滤不丢）
+    const style_row = for (app.media_win.rows.items, 0..) |*r, i| {
+        if (std.mem.eql(u8, r.old_path, gone)) break i;
+    } else return error.StyleRowMissing;
+    app.setMediaCandidate(style_row, kick);
+    try std.testing.expect(app.media_win.rows.items[style_row].cand != null);
+
+    // 切「鼓组」→ 行表不变（2 行），可见只剩层行；**样式行的候选还在**（不重建行）
+    app.setMediaFilter(.{ .kits = null });
+    try std.testing.expectEqual(@as(usize, 2), app.media_win.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), visibleRows(&app));
+    try std.testing.expect(app.media_win.rows.items[style_row].cand != null);
+
+    // **应用只看可见行**：在「鼓组」视图下应用 → 样式那条不动
+    try std.testing.expectEqual(@as(usize, 0), app.applyMediaRelocate());
+    try std.testing.expectEqualStrings(gone, app.audio_styles.items[@intCast(si)].path);
+
+    // 切回「样式」→ 候选还在，应用生效
+    app.setMediaFilter(.styles);
+    try std.testing.expectEqual(@as(usize, 1), visibleRows(&app));
+    try std.testing.expect(app.media_win.rows.items[style_row].cand != null);
+    try std.testing.expectEqual(@as(usize, 1), app.applyMediaRelocate());
+    try std.testing.expectEqualStrings(kick, app.audio_styles.items[@intCast(si)].path);
+
+    // 只看某一套鼓也生效（行表里只有该鼓的层可见）
+    app.setMediaFilter(.{ .kits = ku });
+    try std.testing.expectEqual(@as(usize, 1), visibleRows(&app));
+}
+
+/// 当前过滤下的可见行数（测试用）
+fn visibleRows(app: *App) usize {
+    var n: usize = 0;
+    for (app.media_win.rows.items) |*r| {
+        if (app.mediaRowVisible(r)) n += 1;
+    }
+    return n;
+}
+
+/// 把扫描作业跑完（测试用：轮询 UI 侧的 `stepMediaScan`，等后台线程收尾）
+fn pumpMediaScan(app: *App) void {
+    var spins: usize = 0;
+    while (app.media_win.scanning and spins < 200_000) : (spins += 1) {
+        app.stepMediaScan(1000);
+        if (app.media_win.scanning) std.Thread.yield() catch {};
+    }
+}
+
+test "app: 媒体重定位——五条线索 AND 勾选：勾/取消即时重算（不重扫）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const d_orig = try std.fs.path.join(alloc, &.{ dirp, "o" });
+    const d_sz = try std.fs.path.join(alloc, &.{ dirp, "sz" });
+    const d_nm = try std.fs.path.join(alloc, &.{ dirp, "nm" });
+    const d_fp = try std.fs.path.join(alloc, &.{ dirp, "fp" });
+    defer alloc.free(d_orig);
+    defer alloc.free(d_sz);
+    defer alloc.free(d_nm);
+    defer alloc.free(d_fp);
+    try std.Io.Dir.cwd().createDirPath(io, d_orig);
+    try std.Io.Dir.cwd().createDirPath(io, d_sz);
+    try std.Io.Dir.cwd().createDirPath(io, d_nm);
+    try std.Io.Dir.cwd().createDirPath(io, d_fp);
+    const orig = try std.fs.path.join(alloc, &.{ d_orig, "kick.wav" });
+    const same = try std.fs.path.join(alloc, &.{ d_sz, "kick.wav" }); // 同名同尺寸，内容差一字节
+    const other = try std.fs.path.join(alloc, &.{ d_nm, "kick.wav" }); // 同名，尺寸/时长都不同
+    const renamed = try std.fs.path.join(alloc, &.{ d_fp, "renamed.wav" }); // 改名，字节完全相同
+    defer alloc.free(orig);
+    defer alloc.free(same);
+    defer alloc.free(other);
+    defer alloc.free(renamed);
+    try writeWavForTest(io, alloc, orig, 4800, 48000, 2, 16); // 100 ms
+    try writeWavForTest(io, alloc, same, 4800, 48000, 2, 16);
+    try writeWavForTest(io, alloc, renamed, 4800, 48000, 2, 16); // 与 orig **逐字节相同**
+    {
+        // 把 same 改一个字节：**尺寸相同、时长相同、指纹不同**
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, same, alloc, .unlimited);
+        defer alloc.free(bytes);
+        bytes[bytes.len - 1] ^= 0x01;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = same, .data = bytes });
+    }
+    try writeWavForTest(io, alloc, other, 9600, 48000, 2, 16); // 200 ms
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const si: usize = @intCast(app.audioStyleAdd(orig, "") orelse return error.StyleFailed);
+    // 原文件“没了”（删掉 + 清资产）→ 面板里出现一行缺失
+    try std.Io.Dir.cwd().deleteFile(io, orig);
+    app.audio_styles.items[si].asset = -1;
+    app.audio_styles.items[si].missing = true;
+    try std.testing.expect(app.audio_styles.items[si].file_bytes > 0);
+    try std.testing.expect(app.audio_styles.items[si].dur_ms >= 98 and app.audio_styles.items[si].dur_ms <= 102);
+
+    // 扫整个临时目录（默认规则 = 名称 + 后缀）
+    app.openMediaRelocate(.all);
+    app.startMediaScan(dirp);
+    // 顶部要显示“扫的是哪个文件夹”（选择后黄字提示换成路径）
+    try std.testing.expectEqualStrings(dirp, app.media_win.scan_root);
+    pumpMediaScan(&app);
+    // 扫完/停止都要**保留**这个路径（面板里继续显示）
+    try std.testing.expectEqualStrings(dirp, app.media_win.scan_root);
+    try std.testing.expectEqual(@as(usize, 3), app.media_win.files.items.len); // sz / nm / fp
+    const R = MediaRelocate;
+    const name_ext = R.cueBit(.name) | R.cueBit(.ext);
+    const row = &app.media_win.rows.items[0];
+
+    // ① 默认「名称 + 后缀」→ 两个同名 .wav（sz / nm），多候选
+    try std.testing.expectEqual(@as(usize, 2), row.cand_n);
+    try std.testing.expect(row.cand != null);
+    try std.testing.expectEqual(name_ext, row.hit);
+    try std.testing.expectEqual(R.Strength.medium, R.matchStrength(row.hit));
+
+    // ② 加勾「尺寸」→ 只剩“同名 + 同尺寸”（sz）
+    app.setMediaRule(.size, true);
+    try std.testing.expectEqual(@as(usize, 1), row.cand_n);
+    try std.testing.expectEqualStrings(same, row.cand.?);
+    try std.testing.expectEqual(name_ext | R.cueBit(.size), row.hit);
+    try std.testing.expectEqual(R.Strength.strong, R.matchStrength(row.hit));
+
+    // ③ 取消「名称」→「尺寸 + 后缀」：sz 与 renamed 都满足（字节数相同）
+    app.setMediaRule(.name, false);
+    try std.testing.expectEqual(@as(usize, 2), row.cand_n);
+
+    // ④ 只勾「指纹」→ 只有 renamed（与 orig 逐字节相同）
+    app.setMediaRule(.size, false);
+    app.setMediaRule(.ext, false);
+    app.setMediaRule(.fp, true);
+    pumpMediaScan(&app); // 第一次勾指纹要把全表哈希一遍（可中断）
+    try std.testing.expectEqual(@as(usize, 1), row.cand_n);
+    try std.testing.expectEqualStrings(renamed, row.cand.?);
+    try std.testing.expectEqual(R.cueBit(.fp), row.hit);
+    try std.testing.expectEqual(R.Strength.strong, R.matchStrength(row.hit));
+
+    // ⑤ 只勾「时长」（弱线索）→ sz + renamed（都 100 ms），nm 是 200 ms 不命中
+    app.setMediaRule(.fp, false);
+    app.setMediaRule(.dur, true);
+    pumpMediaScan(&app); // 第一次勾时长要把全表读一遍文件头
+    try std.testing.expectEqual(@as(usize, 2), row.cand_n);
+    try std.testing.expectEqual(R.cueBit(.dur), row.hit);
+    try std.testing.expectEqual(R.Strength.weak, R.matchStrength(row.hit));
+    try std.testing.expect(app.media_win.rule.tooWeak()); // 面板会提醒“筛不出东西”
+
+    // ⑥ 一条都不勾 → 不匹配（应用也不动）
+    app.setMediaRule(.dur, false);
+    try std.testing.expectEqual(@as(?[]u8, null), row.cand);
+    try std.testing.expectEqual(@as(usize, 0), app.applyMediaRelocate());
+
+    // ⑦ 回到「名称 + 后缀 + 尺寸」→ 与 ② 完全一致（勾选变化 = 查表重算，不重扫）
+    app.setMediaRule(.name, true);
+    app.setMediaRule(.ext, true);
+    app.setMediaRule(.size, true);
+    try std.testing.expectEqualStrings(same, row.cand.?);
+    try std.testing.expectEqual(@as(usize, 1), row.cand_n);
+
+    // ⑧ 只差一条时，诊断告诉用户该取消勾哪一条：
+    //    「名称 + 后缀 + 指纹」找不到 → 最接近 sz（同名同后缀，只差指纹）
+    app.setMediaRule(.fp, true);
+    try std.testing.expectEqual(@as(?[]u8, null), row.cand);
+    try std.testing.expect(std.mem.indexOf(u8, row.miss.?, "最接近") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.miss.?, "取消勾选「指纹」") != null);
+
+    // ⑨ 旧存档（没有时长信息）→ 勾了「时长」就永远不成立，诊断说明原因（不做特判）
+    app.setMediaRule(.fp, false);
+    app.setMediaRule(.size, false);
+    app.media_win.rows.items[0].dur_ms = 0; // 模拟 v11 存档
+    app.setMediaRule(.dur, true);
+    try std.testing.expectEqual(@as(?[]u8, null), row.cand);
+    try std.testing.expect(std.mem.indexOf(u8, row.miss.?, "存档里没有「时长」") != null);
+}
+
+test "app: 媒体重定位——多候选平局裁决（同目录优先）+ 手动指定优先" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const da = try std.fs.path.join(alloc, &.{ dirp, "a" });
+    const dkeep = try std.fs.path.join(alloc, &.{ dirp, "a", "keep" });
+    const dfar = try std.fs.path.join(alloc, &.{ dirp, "far" });
+    defer alloc.free(da);
+    defer alloc.free(dkeep);
+    defer alloc.free(dfar);
+    try std.Io.Dir.cwd().createDirPath(io, da);
+    try std.Io.Dir.cwd().createDirPath(io, dkeep);
+    try std.Io.Dir.cwd().createDirPath(io, dfar);
+    const orig = try std.fs.path.join(alloc, &.{ da, "snare.wav" });
+    const near = try std.fs.path.join(alloc, &.{ dkeep, "snare.wav" }); // 与原路径同属 `a/` 下
+    const far = try std.fs.path.join(alloc, &.{ dfar, "snare.wav" }); // 更远
+    defer alloc.free(orig);
+    defer alloc.free(near);
+    defer alloc.free(far);
+    try writeWavForTest(io, alloc, orig, 4800, 48000, 2, 16);
+    try writeWavForTest(io, alloc, near, 4800, 48000, 2, 16);
+    try writeWavForTest(io, alloc, far, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const si: usize = @intCast(app.audioStyleAdd(orig, "") orelse return error.StyleFailed);
+    try std.Io.Dir.cwd().deleteFile(io, orig);
+    app.audio_styles.items[si].asset = -1;
+    app.audio_styles.items[si].missing = true;
+
+    app.openMediaRelocate(.all);
+    app.startMediaScan(dirp);
+    pumpMediaScan(&app);
+    const row = &app.media_win.rows.items[0];
+    // near / far 都满足「名称 + 后缀」+ 尺寸 → 同目录（a/keep）优先
+    try std.testing.expectEqual(@as(usize, 2), row.cand_n);
+    try std.testing.expectEqualStrings(near, row.cand.?);
+
+    // 手动指定优先级最高：重算规则不会把它冲掉
+    app.setMediaCandidate(0, far);
+    try std.testing.expectEqual(MediaRelocate.Basis.manual, row.basis);
+    try std.testing.expectEqualStrings(far, row.cand.?);
+    app.setMediaRule(.size, true);
+    try std.testing.expectEqual(MediaRelocate.Basis.manual, row.basis);
+    try std.testing.expectEqualStrings(far, row.cand.?);
+}
+
+test "app: 导入取消按目标——两层共用同一采样，删掉一层另一层仍导完" {
+    // 回归：`cancelStyle` 以前是“整 job 取消”，会把**共享同一采样文件**的
+    // 其他目标一起误杀 → 那些层永远卡在“导入中”（`finalizeImport` 对 cancelled 什么也不做）。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const shared_wav = try std.fs.path.join(alloc, &.{ dirp, "shared.wav" });
+    defer alloc.free(shared_wav);
+    try writeWavForTest(io, alloc, shared_wav, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const kit = app.addDrumkit("鼓组");
+    // 两个垫各一层，指向**同一个文件** → `enqueue` 会把两个目标合并进一个 job
+    try std.testing.expect(app.kitLayerAddSampler(@intCast(kit), 36, shared_wav));
+    try std.testing.expect(app.kitLayerAddSampler(@intCast(kit), 38, shared_wav));
+    try std.testing.expect(app.import_mgr.busy());
+    // 删掉第一个垫（仪式上只摘它那个目标）
+    try std.testing.expect(app.kitPadRemove(@intCast(kit), 36));
+    try std.testing.expect(app.import_mgr.busy()); // 共享的 job 不能跟着死
+    app.pumpImports(5000);
+    const inst = app.instruments.items[@intCast(kit)];
+    const pad = inst.kit.?.find(38) orelse return error.NoPad;
+    try std.testing.expectEqual(@as(usize, 1), pad.layers.items.len);
+    try std.testing.expect(pad.layers.items[0].asset_idx >= 0); // 另一个垫照样导完
+    try std.testing.expect(!pad.layers.items[0].importing);
+    try std.testing.expect(!pad.layers.items[0].load_failed);
+}
+
+test "app: 删样式不误杀共享同一采样的鼓组层（目标级取消）" {
+    // 回归：`cancelStyle` 以前直接给整个 job 置 `cancel`——`enqueue` 会把**同路径**的
+    // 多个目标合并进一个 job（样式与鼓组层完全可以是同一个文件），
+    // 于是删掉样式会把还在等同一个文件的鼓组层一起弄死
+    // （那层永远 `asset_idx = -1` + “导入中”不退出）。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const shared = try std.fs.path.join(alloc, &.{ dirp, "shared.wav" });
+    defer alloc.free(shared);
+    try writeWavForTest(io, alloc, shared, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    // 样式 + 鼓组层指向同一个文件 → 第二个目标挂到同一个 job 上（只解一次）
+    const s0: usize = @intCast(app.audioStyleAddAsync(shared, "A") orelse return error.StyleAsyncFailed);
+    const kit = app.addDrumkit("鼓组");
+    try std.testing.expect(app.kitLayerAddSampler(@intCast(kit), 36, shared));
+    try std.testing.expect(app.import_mgr.busy());
+    // 删样式（只该摘掉它那个目标，不能把共享的 job 杀掉）
+    _ = app.removeAudioStyle(s0);
+    try std.testing.expect(app.import_mgr.busy());
+    app.pumpImports(5000);
+    try std.testing.expectEqual(@as(usize, 0), app.audio_styles.items.len);
+    const ly = app.kitLayerPtr(@intCast(kit), 36, 0) orelse return error.NoLayer;
+    try std.testing.expect(ly.asset_idx >= 0);
+    try std.testing.expect(!ly.importing);
+    try std.testing.expect(!ly.load_failed);
+}
+
+test "app: 换套鼓预设——旧层的导入不能落到新预设的层上（uid 复用陷阱）" {
+    // 回归：层的 uid 会被套鼓预设**原样复用**，所以“加载中换预设”时旧 job 会按 uid
+    // 找到新预设里的同号层，把旧采样灌进去（连带把 fp/字节数/时长也写成旧文件）。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_a = try std.fs.path.join(alloc, &.{ dirp, "a.wav" });
+    const wav_b = try std.fs.path.join(alloc, &.{ dirp, "b.wav" });
+    defer alloc.free(wav_a);
+    defer alloc.free(wav_b);
+    try writeWavForTest(io, alloc, wav_a, 4800, 48000, 2, 16); // 100 ms
+    try writeWavForTest(io, alloc, wav_b, 9600, 48000, 2, 16); // 200 ms
+    const fp_b = audio_import.hashFile(io, wav_b).fp;
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const kit = app.addDrumkit("鼓组");
+    try std.testing.expect(app.kitLayerAddSampler(@intCast(kit), 36, wav_a)); // A 正在导入
+    const old_uid = app.instruments.items[@intCast(kit)].kit.?.find(36).?.layers.items[0].uid;
+    try std.testing.expect(app.import_mgr.busy());
+
+    // 模拟“载入一套从同一套鼓存出来的预设”：**同 uid、不同采样路径 B**
+    const synth0 = persist.defaultSavedSynth();
+    var lyrs = [_]persist.SavedDrumLayer{.{
+        .uid = old_uid,
+        .kind = 3, // sampler
+        .synth = synth0,
+        .gain = 1.0,
+        .asset_path = wav_b,
+    }};
+    var pads = [_]persist.SavedDrumPad{.{ .pitch = 36, .name = "底鼓", .layers = &lyrs }};
+    const payload = persist.SavedDrumKit{ .pads = &pads };
+    try std.testing.expect(app.loadKitInto(@intCast(kit), &payload));
+    app.pumpImports(5000);
+
+    const ly = app.kitLayerPtr(@intCast(kit), 36, 0) orelse return error.NoLayer;
+    try std.testing.expectEqualStrings(wav_b, ly.assetPath());
+    try std.testing.expect(ly.asset_idx >= 0);
+    // 身份字段必须是 **B** 的（旧 job 没把 fp/时长写进来）
+    try std.testing.expectEqual(fp_b, ly.fp);
+    try std.testing.expect(ly.dur_ms >= 198 and ly.dur_ms <= 202);
+}
+
+test "app: 陈旧导入结果不会挂到已换路径的目标上（路径对账）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_a = try std.fs.path.join(alloc, &.{ dirp, "a.wav" });
+    const wav_b = try std.fs.path.join(alloc, &.{ dirp, "b.wav" });
+    defer alloc.free(wav_a);
+    defer alloc.free(wav_b);
+    try writeWavForTest(io, alloc, wav_a, 4800, 48000, 2, 16);
+    try writeWavForTest(io, alloc, wav_b, 9600, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    // 资产池里先有一份 A（同步解码 → 立即可用）
+    const ai: i32 = app.audioStyleAdd(wav_a, "") orelse return error.StyleFailed;
+    const st_a = &app.audio_styles.items[@intCast(ai)];
+    const asset_a: i32 = st_a.asset;
+    try std.testing.expect(asset_a >= 0);
+    // 一个指向 B 的采样层（还在导入）
+    const kit = app.addDrumkit("鼓组");
+    try std.testing.expect(app.kitLayerAddSampler(@intCast(kit), 36, wav_b));
+    const inst_uid = app.instruments.items[@intCast(kit)].uid;
+    const ly = app.kitLayerPtr(@intCast(kit), 36, 0) orelse return error.NoLayer;
+    const layer_uid = ly.uid;
+    // **陈旧结果**：拿 A 的资产去挂 B 的层 → 必须被丢弃（不碰 importing/身份）
+    app.attachAssetToTarget(.{ .kit_layer = .{ .instrument_uid = inst_uid, .layer_uid = layer_uid } }, asset_a);
+    try std.testing.expectEqual(@as(i32, -1), ly.asset_idx);
+    try std.testing.expect(ly.importing);
+    try std.testing.expectEqual(@as(u64, 0), ly.fp);
+
+    // 样式侧：路径一致的正常挂上（对照）——不然上面的“丢弃”可能是路径对账写反了
+    app.audio_styles.items[@intCast(ai)].asset = -1;
+    app.attachAssetToTarget(.{ .style = @intCast(ai) }, asset_a);
+    try std.testing.expectEqual(asset_a, app.audio_styles.items[@intCast(ai)].asset);
+}
+
+test "app: 波形窗“换文件”——样式源文件可替换（先清身份再异步导入）" {
+    // 场景：样式指向的音频丢失/不被喜欢 → 在波形窗里点“换文件…”换一个；
+    // 同时验证它是**文档修改**（dirty + 待提交历史）。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const a = try std.fmt.allocPrint(alloc, "{s}/a.wav", .{dirp});
+    const b = try std.fmt.allocPrint(alloc, "{s}/b.wav", .{dirp});
+    defer alloc.free(a);
+    defer alloc.free(b);
+    try writeWavForTest(io, alloc, a, 4800, 48000, 2, 16);
+    try writeWavForTest(io, alloc, b, 9600, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const si: usize = @intCast(app.audioStyleAdd(a, "样式A") orelse return error.StyleFailed);
+    try std.testing.expect(app.audio_styles.items[si].fp != 0);
+
+    app.markSaved();
+    app.replaceAudioStyleFile(si, b);
+    try std.testing.expectEqualStrings(b, app.audio_styles.items[si].path);
+    // **用户亲手命名过**（`audioStyleAdd(a, "样式A")`）→ 换文件不改名
+    try std.testing.expectEqualStrings("样式A", app.audio_styles.items[si].name);
+    try std.testing.expect(app.audio_styles.items[si].name_custom);
+    try std.testing.expect(app.dirty); // 文档已改
+    try std.testing.expectEqualStrings("更换音频文件", app.history_pending orelse "");
+    app.pumpImports(5000);
+    try std.testing.expect(app.audio_styles.items[si].asset >= 0);
+    try std.testing.expect(!app.audio_styles.items[si].missing);
+    // 新文件的时长（9600 帧）已反映到 frames_hint（旧文件是 4800）
+    try std.testing.expectEqual(@as(u64, 9600), app.audio_styles.items[si].frames_hint);
+
+    // **自动命名**的样式（名字没被用户改过）→ 换文件后名字跟新文件名；
+    // 用户改过名的（上面那个）保持不动（同 `Instrument.name_custom` 的约定）
+    const si2: usize = @intCast(app.audioStyleAdd(a, "") orelse return error.StyleFailed);
+    try std.testing.expect(!app.audio_styles.items[si2].name_custom);
+    app.replaceAudioStyleFile(si2, b);
+    try std.testing.expectEqualStrings(std.fs.path.basename(b), app.audio_styles.items[si2].name);
+    try std.testing.expect(!app.audio_styles.items[si2].name_custom);
+    app.pumpImports(5000);
+
+    // 存档里也要带上这个标志（v12 字段；旧档读入 → false = 可自动命名）
+    {
+        const proj = try app.exportProject();
+        defer app.freeProject(proj);
+        try std.testing.expect(proj.audio_styles[si].name_custom);
+        try std.testing.expect(!proj.audio_styles[si2].name_custom);
+    }
 }
 
 test "app: 8 kHz 素材的音频片段在 48 kHz 引擎里**响满整段**（回归：clipSpan 把采样帧当引擎帧）" {

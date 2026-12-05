@@ -9,9 +9,25 @@ const App = app_mod.App;
 const util = @import("view_util.zig");
 
 const title_h: i32 = 22;
-const ctl_h: i32 = 30; // 顶部控制行（试听/增益/通道）
-const min_w: i32 = 320;
+const ctl_h: i32 = 34; // 顶部控制行
+/// 控制行内的控件高度：**与工具栏 transport（36×26）对齐**（用户要求“画风统一”）
+const btn_h: i32 = 26;
+const btn_w: i32 = 36;
+const min_w: i32 = 640;
 const min_h: i32 = 150;
+
+// 控件 id（**专属号段 9940-9949**）：
+// - 98xx 被嵌入式 VST3 面板占（`view_synth` 用 `9800 + slot`，最大 9927）；
+// - 9600 是敲击测速窗、9700/9701 是插件管理器与导出窗、9930+ 是媒体重定位面板。
+// 撞车的后果实测过：“拖着两个窗一起动”。
+const id_win_drag: u64 = 9940;
+const id_loop: u64 = 9941;
+const id_play: u64 = 9942;
+const id_stop: u64 = 9943;
+const id_knob_gain: u64 = 9944;
+const id_knob_speed: u64 = 9945;
+const id_channel: u64 = 9946;
+const id_action: u64 = 9947;
 
 /// 目标解析：返回（资产 idx、trim 指针、增益、通道、名称）
 const Target = struct {
@@ -24,12 +40,25 @@ const Target = struct {
     channel: i32,
     channel_editable: bool,
     name: []const u8,
+    /// 目标最终指向的**音频样式下标**（片段/样式目标有；采样器层没有）
+    style_ref: ?usize = null,
     /// 采样器层：可换采样（片段无此项）
     layer_ref: ?app_mod.WaveLayerRef = null,
     /// **异步导入中**的进度（null = 不在导入）：采样层/样式/片段均可能遇到——
     /// 以前只区分“有资产 / 没资产”，异步化后“没资产”还可能是“正在解码”，不能报“缺失”。
     import_progress: ?f32 = null,
 };
+
+/// 缺失时该开哪一个过滤：采样器层 → 本鼓组；样式/片段 → 音频样式
+fn missingFilter(app: *App, layer_ref: ?app_mod.WaveLayerRef) app_mod.MediaFilter {
+    if (layer_ref) |lr| {
+        if (lr.instrument >= 0 and lr.instrument < @as(i32, @intCast(app.instruments.items.len))) {
+            return .{ .kits = app.instruments.items[@intCast(lr.instrument)].uid };
+        }
+        return .{ .kits = null };
+    }
+    return .styles;
+}
 
 fn resolveTarget(app: *App) ?Target {
     const ww = &app.wave_win;
@@ -50,6 +79,7 @@ fn resolveTarget(app: *App) ?Target {
                 .channel = st.channel,
                 .channel_editable = true,
                 .name = st.name,
+                .style_ref = @intCast(c.audio_style),
             };
         }
         return .{
@@ -61,6 +91,7 @@ fn resolveTarget(app: *App) ?Target {
             .channel = st.channel,
             .channel_editable = true,
             .name = st.name,
+            .style_ref = @intCast(c.audio_style),
         };
     }
     if (ww.layer) |ref| {
@@ -99,6 +130,7 @@ fn resolveTarget(app: *App) ?Target {
             .channel = st.channel,
             .channel_editable = true,
             .name = st.name,
+            .style_ref = si,
         };
     }
     return null;
@@ -129,7 +161,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     var rs_h0: i32 = 0;
     var rs_mx: i32 = 0;
     var rs_my: i32 = 0;
-    if (util.windowChrome(ui, 9600, 0, title, title_h, 24, &ww.x, &ww.y, &ww.w, &ww.h, &ww.grab_dx, &ww.grab_dy, &rs_w0, &rs_h0, &rs_mx, &rs_my, false)) {
+    if (util.windowChrome(ui, id_win_drag, 0, title, title_h, 24, &ww.x, &ww.y, &ww.w, &ww.h, &ww.grab_dx, &ww.grab_dy, &rs_w0, &rs_h0, &rs_mx, &rs_my, false)) {
         app.previewStop();
         ww.open = false;
         return true;
@@ -138,33 +170,34 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     ww.x = std.math.clamp(ww.x, 0, @max(0, w - ww.w));
     ww.y = std.math.clamp(ww.y, 0, @max(0, h - ww.h));
 
-    // ── 控制行：[循环][▶/⏸][■] / 增益 / 速度 / 通道（采样器层无通道框——跟随鼓组乐器）──
+    // ── 控制行：[循环][▶/⏸][■] / 增益 / 速度 / 通道 / [换采样…] ──
+    // 尺寸全部对齐工具栏 transport：图标按钮 36×26、文本按钮高 26、旋钮 26×26。
+    // 右侧控件用**固定宽度**（标签/数值宽度预先量）→ 旋钮不会随着数值宽度跳位。
     const ctl_y = y + title_h + 4;
     {
         const asset = if (tgt.asset >= 0 and tgt.asset < @as(i32, @intCast(app.audio_assets.items.len)))
             app.audio_assets.items[@intCast(tgt.asset)]
         else
             null;
-        // [循环] + [▶/⏸ 播放/暂停] + [■ 停止]（循环按钮在播放**左边**——用户拍板）
         const playing_this = app.preview.playing and app.preview.asset == tgt.asset and asset != null;
-        const loop_w: i32 = 56;
-        const loop_x = x + 8;
-        const play_x = loop_x + loop_w + 6;
-        const play_w: i32 = 64;
-        const stop_w: i32 = 44;
+        const row_y = ctl_y + @divTrunc(ctl_h - btn_h, 2) - 2;
+        var gx = x + 8;
+
+        // [循环]：**全目标可用**（用户拍板：以前只给采样器层开是错的）；
+        // 打开态 = 强调色底（与 transport 图标按钮同一套配色，`ui.buttonSt` 统一实现）
         {
-            // 循环开关（仅采样器层有意义；其它目标变灰不可点）
-            const loop_ok = tgt.layer_ref != null;
-            const lh = util.hitUI(ui, loop_x, ctl_y, loop_w, ctl_h - 8);
-            const on = app.preview.loop and loop_ok;
-            ui.renderer.fillRect(loop_x, ctl_y, loop_w, ctl_h - 8, if (!loop_ok) ui.theme.slider_track else if (on) ui.theme.accent else if (lh) ui.theme.item_hover else ui.theme.slider_track);
-            ui.renderer.strokeRect(loop_x, ctl_y, loop_w, ctl_h - 8, ui.theme.panel_border);
-            const lt: i32 = @intFromFloat(ui.font.measure("循环"));
-            ui.labelCentered("循环", loop_x + @divTrunc(loop_w - lt, 2), ctl_y, ctl_h - 8, if (loop_ok) ui.theme.text else ui.theme.text_dim);
-            if (lh and ui.mouse_pressed and loop_ok) app.preview.loop = !app.preview.loop;
+            const tw: i32 = @intFromFloat(ui.font.measure("循环"));
+            const lw = tw + 16;
+            if (ui.buttonSt(id_loop, "循环", gx, row_y, lw, btn_h, .{ .active = app.preview.loop })) {
+                // 走 App 的入口：UI 态 + **推给音频线程**（播放中也要立刻生效）
+                app.setPreviewLoop(!app.preview.loop);
+            }
+            gx += lw + 6;
         }
+        // [▶/⏸ 播放/暂停] + [■ 停止]——与工具栏同一尺寸/图标
         {
-            if (ui.iconButton(9710, if (playing_this) .pause else .play, play_x, ctl_y, play_w, ctl_h - 8, playing_this, ui.theme.accent)) {
+            const play_x = gx;
+            if (ui.iconButton(id_play, if (playing_this) .pause else .play, play_x, row_y, btn_w, btn_h, playing_this, ui.theme.accent)) {
                 if (asset) |a| {
                     if (playing_this) {
                         app.previewPause(); // 暂停：保留暂停点（再按从该处继续）
@@ -183,14 +216,13 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                         } else if (app.preview.asset == tgt.asset and app.preview.pos > 0 and app.preview.pos < total_e) {
                             start = app.preview.pos;
                         }
-                        // 循环只看按钮状态（且仅采样器层）
-                        app.previewStartEx(tgt.asset, start, plen, tgt.channel, tgt.gain.*, tgt.speed.*, tgt.layer_ref != null and app.preview.loop);
+                        app.previewStartEx(tgt.asset, start, plen, tgt.channel, tgt.gain.*, tgt.speed.*);
                     }
                 } else {
-                    app.setToast("音频未加载（文件缺失/格式不支持）");
+                    app.setToast("音频未加载——文件缺失或格式不支持（可点波形区的「点此扫描并重新定位…」）");
                 }
             }
-            if (ui.iconButton(9711, .stop, play_x + play_w + 6, ctl_y, stop_w, ctl_h - 8, false, ui.theme.accent)) {
+            if (ui.iconButton(id_stop, .stop, play_x + btn_w + 6, row_y, btn_w, btn_h, false, ui.theme.accent)) {
                 // 停止 → 游标回**左端点**（采样器层）/ 素材开头（样式·片段）
                 var cp: i32 = 0;
                 if (tgt.layer_ref != null) {
@@ -198,73 +230,65 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 }
                 app.previewStopAt(cp);
             }
+            gx = play_x + btn_w * 2 + 6 + 14;
         }
 
-        // 增益旋钮（用户拍板：增益用旋钮）
-        var gx = play_x + play_w + 6 + stop_w + 12;
-        ui.label("增益", gx, ctl_y + 2, ui.theme.text_dim);
-        gx += 36;
-        var gv: f32 = std.math.clamp(tgt.gain.*, 0.0, 2.0) * 0.5; // 0..2（1.0 = 无增益＝旋钮正中）
-        if (ui.knob(9700, &gv, gx, ctl_y - 2, ctl_h - 2)) {
-            tgt.gain.* = gv * 2.0;
-            app.history_pending = if (tgt.layer_ref != null) "调整层增益" else "调整音频增益";
-        }
-        var gd: [16]u8 = undefined;
-        const gdt = std.fmt.bufPrint(&gd, "{d} dB", .{@as(i32, @intFromFloat(@round(20.0 * std.math.log10(@max(0.0001, tgt.gain.*)))))}) catch "";
-        ui.label(gdt, gx + ctl_h + 2, ctl_y + 2, ui.theme.text_dim);
-        gx += ctl_h + 34;
-        // 速度旋钮（百分比，上下限 50%..200%；v1 = 变速变调）
-        ui.label("速度", gx, ctl_y + 2, ui.theme.text_dim);
-        gx += 36;
+        // 增益（旋钮 + 居中在**固定窄格**里的 dB 读数——格子不宽，否则与下一组隔得太开）
         {
+            ui.labelCentered("增益", gx, row_y, btn_h, ui.theme.text_dim);
+            gx += @as(i32, @intFromFloat(ui.font.measure("增益"))) + 4;
+            var gv: f32 = std.math.clamp(tgt.gain.*, 0.0, 2.0) * 0.5; // 0..2（1.0 = 无增益 = 旋钮正中）
+            if (ui.knob(id_knob_gain, &gv, gx, row_y, btn_h)) {
+                tgt.gain.* = gv * 2.0;
+                app.history_pending = if (tgt.layer_ref != null) "调整层增益" else "调整音频增益";
+            }
+            gx += btn_h + 4;
+            var gd: [16]u8 = undefined;
+            const gdt = std.fmt.bufPrint(&gd, "{d} dB", .{@as(i32, @intFromFloat(@round(20.0 * std.math.log10(@max(0.0001, tgt.gain.*)))))}) catch "";
+            util.labelCenteredIn(ui, gdt, gx, row_y, 46, btn_h, ui.theme.text_dim);
+            gx += 46 + 10;
+        }
+        // 速度（百分比，50%..200%；v1 = 变速变调）
+        {
+            ui.labelCentered("速度", gx, row_y, btn_h, ui.theme.text_dim);
+            gx += @as(i32, @intFromFloat(ui.font.measure("速度"))) + 4;
             var kv: f32 = std.math.clamp(@log2(std.math.clamp(tgt.speed.*, 0.5, 2.0) / 0.5) / 2.0, 0.0, 1.0); // 对数：100% 在旋钮正中
-            if (ui.knob(9702, &kv, gx, ctl_y - 2, ctl_h - 2)) {
+            if (ui.knob(id_knob_speed, &kv, gx, row_y, btn_h)) {
                 tgt.speed.* = 0.5 * std.math.pow(f32, 4.0, kv); // 50%..200% 对数映射
                 app.history_pending = if (tgt.layer_ref != null) "调整采样速度" else "调整音频速度";
             }
+            gx += btn_h + 4;
             var vb: [8]u8 = undefined;
             const vt = std.fmt.bufPrint(&vb, "{d}%", .{Ui.roundF(tgt.speed.* * 100.0)}) catch "";
-            ui.label(vt, gx + ctl_h + 2, ctl_y + 2, ui.theme.text_dim);
+            util.labelCenteredIn(ui, vt, gx, row_y, 34, btn_h, ui.theme.text_dim);
+            gx += 34 + 10;
         }
-        gx += ctl_h + 30;
 
-        // 通道（音频片段 = 样式级推子，照机架乐器通道推子：方框数字 + 上下拖；
-        // 采样器层 = 跟随鼓组乐器 → **不画通道框、也不占行宽**）
-        var cval: i32 = std.math.clamp(tgt.channel, 0, 65535);
-        const n_ch: i32 = @max(1, @as(i32, @intCast(app.mixer_channels_state.items.len)));
+        // 通道（音频片段/音频样式 = 样式级；采样器层跟随鼓组乐器 → **不画通道框**）
         if (tgt.channel_editable) {
-            ui.label("通道", gx, ctl_y + 2, ui.theme.text_dim);
-            gx += 36;
-            if (ui.dragNumber(9701, gx, ctl_y - 2, 52, ctl_h - 2, &cval, 0, n_ch - 1, 24)) {
-                if (app.wave_win.clip) |ci| {
-                    if (ci < app.clips.items.len) {
-                        const c = app.clips.items[ci];
-                        if (c.audio_style >= 0 and c.audio_style < @as(i32, @intCast(app.audio_styles.items.len))) {
-                            app.audio_styles.items[@intCast(c.audio_style)].channel = cval;
-                        }
-                    }
+            var cval: i32 = std.math.clamp(tgt.channel, 0, 65535);
+            const n_ch: i32 = @max(1, @as(i32, @intCast(app.mixer_channels_state.items.len)));
+            ui.labelCentered("通道", gx, row_y, btn_h, ui.theme.text_dim);
+            gx += @as(i32, @intFromFloat(ui.font.measure("通道"))) + 4;
+            // 手感与机架通道推子对齐：**40px/通道**、上拖增大（`Ui.zoomStep` 同一套）。
+            // （旧实现用 24px/通道 → 太快；而且只写片段目标，选样式时写了也看不见→“推不动”）
+            if (ui.dragNumber(id_channel, gx, row_y, 52, btn_h, &cval, 0, n_ch - 1, 40)) {
+                if (tgt.style_ref) |si| {
+                    if (si < app.audio_styles.items.len) app.audio_styles.items[si].channel = cval;
                 }
                 app.history_pending = "调整音频通道";
             }
-            gx += 62;
-        } else {
-            // 采样器层：通道跟随鼓组乐器 → **不占行宽**（腾给循环按钮；用户拍板）
+            gx += 52 + 10;
         }
 
-        // 采样器层：[换采样…]
+        // [换采样…]（采样器层）/ [换文件…]（音频样式·片段）：
+        // **右对齐贴边、永远可见**——文件缺失时用户可能正是要从这里换掉它。
         if (tgt.layer_ref) |ref| {
-            const bw: i32 = 78;
-            // 与速度旋钮的“100%”标签拉开距离（实测：紧贴着，看着像一左一右）
-            gx += 44;
-            if (gx + bw < x + ww_w - 10) {
-                const h2 = util.hitUI(ui, gx, ctl_y, bw, ctl_h - 8);
-                ui.renderer.fillRect(gx, ctl_y, bw, ctl_h - 8, if (h2) ui.theme.item_hover else ui.theme.slider_track);
-                ui.renderer.strokeRect(gx, ctl_y, bw, ctl_h - 8, ui.theme.panel_border);
-                ui.labelCentered("换采样…", gx, ctl_y, ctl_h - 8, ui.theme.text);
-                if (h2 and ui.mouse_pressed) {
-                    app.pending_load_sample = .{ .instrument = ref.instrument, .pitch = ref.pitch, .layer = ref.layer };
-                }
+            if (ui.buttonText(id_action, "换采样…", x + ww_w - 8 - 78, row_y, 78, btn_h, true, null)) {
+                app.pending_load_sample = .{ .instrument = ref.instrument, .pitch = ref.pitch, .layer = ref.layer };
             }
+        } else if (tgt.style_ref) |si| {
+            if (ui.buttonText(id_action, "换文件…", x + ww_w - 8 - 78, row_y, 78, btn_h, true, null)) app.requestStyleFileReplace(si);
         }
     }
 
@@ -287,7 +311,17 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 const msg = std.fmt.bufPrint(&pb, "正在导入音频… {d}%", .{@as(i32, @intFromFloat(p * 100.0))}) catch "正在导入音频…";
                 ui.labelCentered(msg, wave_x, wave_y, wave_h, ui.theme.text_dim);
             } else {
-                ui.labelCentered("（音频未加载——文件缺失或格式不支持）", wave_x, wave_y, wave_h, ui.theme.danger);
+                // 缺失（不是“正在导入”）：除了报错，还给一条**就地入口**——
+                // 文件可能只是换了位置/换了盘（用户拍板：光说“未加载”等于让人自己去找）。
+                const mid_y = wave_y + @divTrunc(wave_h, 3) - 4;
+                ui.labelCentered("（音频未加载——文件缺失或格式不支持）", wave_x, mid_y, 16, ui.theme.danger);
+                const hint = "点此扫描并重新定位…";
+                const tw: i32 = @intFromFloat(ui.font.measure(hint));
+                const hx = wave_x + @divTrunc(wave_w - tw, 2);
+                const hy = mid_y + 20;
+                const hov = util.hitUI(ui, hx - 6, hy - 3, tw + 12, 18);
+                ui.labelCentered(hint, hx, hy, 14, if (hov) ui.theme.accent else ui.theme.warning);
+                if (hov and ui.mouse_pressed) app.openMediaRelocate(missingFilter(app, tgt.layer_ref));
             }
         } else {
             const total: i32 = @intCast(asset.?.data.frame_count);
@@ -415,4 +449,23 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     }
 
     return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww_w, ww_h);
+}
+
+test "view_wave: 缺失提示“点此扫描”的跳转过滤——采样器层看本鼓组，样式/片段看音频样式" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(app_mod.default_mixer_channels);
+    const kit = app.addDrumkit("鼓组");
+    const uid = app.instruments.items[@intCast(kit)].uid;
+    // 采样器层 → 本鼓组（带 uid：面板标题会写“采样层缺失”并按本套鼓看）
+    const f = missingFilter(&app, .{ .instrument = @intCast(kit), .pitch = 36, .layer = 0 });
+    try std.testing.expectEqual(@as(?u32, uid), f.kits);
+    // 乐器下标越界（防御）→ 全部鼓组
+    const f2 = missingFilter(&app, .{ .instrument = 999, .pitch = 36, .layer = 0 });
+    try std.testing.expectEqual(@as(?u32, null), f2.kits);
+    // 样式 / 片段 → 音频样式
+    try std.testing.expect(missingFilter(&app, null) == .styles);
 }

@@ -29,7 +29,7 @@ const synth = @import("synth.zig");
 /// **不变量**：任何 `Saved*`/`Project` 字段增删/调序**必须**跟上：
 /// 新增 → 登记 `introducedVersion`；删除 → 登记 `removed_fields`。
 /// v5 事故：改布局没登记 → 旧工程加载错位 → `integer does not fit…` 崩溃。
-pub const binary_version: u8 = 11;
+pub const binary_version: u8 = 12;
 /// v5（首版二进制，f4a7960）——兼容读取用
 const binary_version_legacy: u8 = 5;
 /// v6（鼓组 VST3 层 / 音频片段 / 音频样式字段）——引入版本**钉死为 6**，
@@ -46,6 +46,10 @@ const binary_version_v9: u8 = 9;
 const binary_version_v10: u8 = 10;
 /// **v11 引入的字段**（纯新增）：`SavedInstrument.bend_range`（乐器级弯音行程）。
 const binary_version_v11: u8 = 11;
+/// v12：媒体定位——绝对路径 + **相对路径兜底字段**（`*_rel`）+ 文件指纹（`fp`/`file_bytes`）。
+/// 注：读侧不需要迁移函数——旧档的 `path` 若仍旧是相对路径，解析器有 legacy 分支；
+/// 下一次保存就写成新形状（详见 `docs/save-format.md`）。
+const binary_version_v12: u8 = 12;
 
 /// **同名但类型变过**的字段：旧档按 `old_T` 读，再转成当前类型。
 ///
@@ -263,21 +267,29 @@ pub const SavedDrumLayer = struct {
     /// 音色状态（base64 文本；组件/控制器各一份；空 = 无）
     plugin_state: []const u8 = "",
     plugin_state_ctrl: []const u8 = "",
-    // ── 采样器层（kind == 3；路径按相对工程目录存）──
-    /// 采样源文件（相对路径）
+    // ── 采样器层（kind == 3；路径按绝对路径存，`*_rel` 作便携兜底）──
+    /// 采样源文件（**绝对路径**）
     asset_path: []const u8 = "",
     /// 采样内起点/长度（帧）
     trim_start: i32 = 0,
     trim_len: i32 = 0,
     /// 播放速度（1 = 原速）
     speed: f32 = 1.0,
+    /// 相对工程目录的路径（v12；空 = 无相对形式/不好算）——只在 `asset_path` 找不到时用
+    asset_path_rel: []const u8 = "",
+    /// 文件内容指纹（v12；xxh3-64 of 文件字节；0 = 未知/旧档）
+    fp: u64 = 0,
+    /// 文件字节数（v12；用来给扫描预筛候选；0 = 未知）
+    file_bytes: u64 = 0,
+    /// 文件时长（v12；**原生**毫秒；0 = 未知/旧档）——重定位按「时长」匹配
+    dur_ms: u32 = 0,
 };
 
 /// 存档中的**音频样式**（与音符样式对称：共享内容 = 通道/增益；片段引用样式序号）
 pub const SavedAudioStyle = struct {
     /// 名称（默认 = 文件名；用户信息）
     name: []const u8 = "",
-    /// 源文件（**相对工程目录**的路径；空 = 无源）
+    /// 源文件（**绝对路径**；v12 起）
     path: []const u8 = "",
     /// 混音通道（0 起）
     channel: i32 = 0,
@@ -285,6 +297,16 @@ pub const SavedAudioStyle = struct {
     gain: f32 = 1.0,
     /// 播放速度（1 = 原速；变速变调）
     speed: f32 = 1.0,
+    /// 相对工程目录的路径（v12；空 = 无相对形式）——只在 `path` 找不到时用
+    path_rel: []const u8 = "",
+    /// 名字被**用户亲手改过**（v12；旧档缺失 → false = 可随源文件自动命名）
+    name_custom: bool = false,
+    /// 文件内容指纹（v12；xxh3-64；0 = 未知/旧档）
+    fp: u64 = 0,
+    /// 文件字节数（v12）
+    file_bytes: u64 = 0,
+    /// 文件时长（v12；**原生**毫秒；0 = 未知/旧档）
+    dur_ms: u32 = 0,
 };
 
 /// 存档中的鼓垫（一个音高 + 名字 + 层列表）
@@ -332,7 +354,7 @@ pub const SavedInstrument = struct {
     plugin_state_ctrl: []const u8 = "",
     /// 插件类 CID（32 hex；空 = 未知）——重绑定自愈的匹配身份
     plugin_cid: []const u8 = "",
-    // ── SF2 乐器（kind == 4；路径按**相对路径**存，与鼓组采样层一致）──
+    // ── SF2 乐器（kind == 4；绝对路径 + 相对兜底，与音频同一套口径）──
     sf2_path: []const u8 = "",
     sf2_bank: u32 = 0,
     sf2_program: u32 = 0,
@@ -340,6 +362,8 @@ pub const SavedInstrument = struct {
     /// SF2 规范没有 CID，只能自算：取扫描期已经读到的 INAM + 每个 program 的
     /// (bank, preset, name)，哈希成一个稳定值。**不读采样体**，所以扫库时零额外 IO。
     sf2_sig: []const u8 = "",
+    /// 相对工程目录的路径（v12；空 = 无相对形式）——只在 `sf2_path` 找不到时用
+    sf2_path_rel: []const u8 = "",
     /// 鼓组数据（`kind == 1` 时有效；空 = 无）
     kit: SavedDrumKit = .{},
     /// 合成器参数（减法合成器使用；鼓组类型的“本体”不使用）
@@ -602,6 +626,17 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         inline for (.{ "plugin_path", "plugin_cid", "plugin_state", "plugin_state_ctrl", "asset_path", "trim_start", "trim_len", "speed" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v6;
         }
+        // v12：相对兜底 + 指纹（漏登 = 读 v11 档多读字节 → 整档错位）
+        inline for (.{ "asset_path_rel", "fp", "file_bytes", "dur_ms" }) |fn_name| {
+            if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v12;
+        }
+        return null;
+    }
+    if (comptime std.mem.endsWith(u8, tn, "SavedAudioStyle")) {
+        // v12：绝对路径 + 相对兜底 + 指纹 + 名字是否用户自定义 + 时长
+        inline for (.{ "path_rel", "fp", "file_bytes", "name_custom", "dur_ms" }) |fn_name| {
+            if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v12;
+        }
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedClip")) {
@@ -644,6 +679,8 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         inline for (.{ "sf2_path", "sf2_bank", "sf2_program", "sf2_sig" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v11;
         }
+        // SF2 相对兜底（v12）
+        if (comptime std.mem.eql(u8, name, "sf2_path_rel")) return binary_version_v12;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedSynth")) {
@@ -796,9 +833,15 @@ const BinReader = struct {
         var shift: u6 = 0;
         while (true) {
             const b = try self.byte();
+            // 第 10 字节（shift 63）：只剩 1 个有效位——**不能**跟前面的情况同规则
+            // （旧实现 `shift >= 56` 就报 VarintOverflow → `u64` 哈希值只要最高位是 1 就写不进去）
+            if (shift == 63) {
+                if (b & 0xFE != 0) return error.VarintOverflow;
+                x |= @as(u64, b & 1) << 63;
+                return x;
+            }
             x |= @as(u64, b & 0x7F) << shift;
             if (b & 0x80 == 0) return x;
-            if (shift >= 56) return error.VarintOverflow;
             shift += 7;
         }
     }
@@ -1362,6 +1405,24 @@ test "persist: 全字段非默认往返（防手写序列化漏字段）" {
     });
     // 音频样式 + 音频片段字段往返
     try expectRoundtrip(SavedAudioStyle, .{ .name = "Kick", .path = "samples/kick.wav", .channel = 2, .gain = 0.75 });
+    // v12 媒体身份字段（相对兜底 + 指纹 + 字节数 + 时长）
+    try expectRoundtrip(SavedAudioStyle, .{
+        .name = "Snare",
+        .path = "C:/s/snare.flac",
+        .path_rel = "../s/snare.flac",
+        .fp = 0x0123456789abcdef,
+        .file_bytes = 123456,
+        .dur_ms = 2510,
+        .name_custom = true,
+    });
+    try expectRoundtrip(SavedDrumLayer, .{
+        .kind = 3,
+        .asset_path = "C:/s/kick.wav",
+        .asset_path_rel = "../s/kick.wav",
+        .fp = 0xfedcba9876543210,
+        .file_bytes = 48044,
+        .dur_ms = 100,
+    });
     try expectRoundtrip(SavedClip, .{ .track = 1, .start = 96, .len = 24, .pattern = 0, .audio_style = 0, .trim_start = 100, .trim_len = 2000 });
     // VST3 层：插件字段全量往返（路径/CID/状态 base64）
     try expectRoundtrip(SavedDrumLayer, .{
@@ -1880,6 +1941,20 @@ test "persist: 版本门控——v9 新字段在 v8 档里必须全部跳过（�
     try std.testing.expect(!legacySkip(10, SavedInstrument, "pitch"));
     try std.testing.expect(legacySkip(10, SavedInstrument, "bend_range")); // v11 才有
     try std.testing.expect(!legacySkip(11, SavedInstrument, "bend_range"));
+    // **v12 新字段**（媒体定位：相对兜底/指纹/字节数/时长/名字自定义）：
+    // 旧档必须全部跳过——**漏登一个就是整档错位**（与 `SavedDrumLayer.uid` 同型）
+    try std.testing.expect(legacySkip(11, SavedAudioStyle, "path_rel"));
+    try std.testing.expect(legacySkip(11, SavedAudioStyle, "fp"));
+    try std.testing.expect(legacySkip(11, SavedAudioStyle, "file_bytes"));
+    try std.testing.expect(legacySkip(11, SavedAudioStyle, "dur_ms"));
+    try std.testing.expect(legacySkip(11, SavedAudioStyle, "name_custom"));
+    try std.testing.expect(legacySkip(11, SavedDrumLayer, "asset_path_rel"));
+    try std.testing.expect(legacySkip(11, SavedDrumLayer, "fp"));
+    try std.testing.expect(legacySkip(11, SavedDrumLayer, "file_bytes"));
+    try std.testing.expect(legacySkip(11, SavedDrumLayer, "dur_ms"));
+    try std.testing.expect(legacySkip(11, SavedInstrument, "sf2_path_rel"));
+    try std.testing.expect(!legacySkip(12, SavedAudioStyle, "dur_ms"));
+    try std.testing.expect(!legacySkip(12, SavedDrumLayer, "dur_ms"));
 }
 
 test "persist: v9 档（v10 前）——弯音字段不得入档，读后取默认值" {

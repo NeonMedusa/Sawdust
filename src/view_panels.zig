@@ -84,8 +84,9 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
 
     const item_h: i32 = @as(i32, @intFromFloat(ui.font.lineHeight())) + 10;
     const list_y = y + util.title_h;
-    // 底部“＋ 添加样式”按钮行（下/左/右贴边；高度 = 一行）——**仅音符页**
-    const add_row_h: i32 = if (audio_tab) 0 else item_h;
+    // 底部按钮行（下/左/右贴边；高度 = 一行）——**两个页都预留**：
+    // 音频页以前 `add_row_h = 0`，导致底部提示文字压在最后一行样式上（实测叠字）
+    const add_row_h: i32 = item_h;
     const list_h = h - util.title_h - add_row_h;
     const add_btn_y = y + h - 1 - item_h;
     const pat_count: usize = app.pattern_items.items.len;
@@ -102,11 +103,10 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
         const saved_clip = ui.renderer.pushClip(x + 1, list_y, w - 2, list_h);
         defer ui.renderer.popClip(saved_clip);
 
-        // 底部“＋ 添加样式”按钮行会压住列表底部半截行的**不可见部分**；而命中判定不看
-        // 裁剪 → 点“＋”会同时命中那半截行（穿透：点添加却选中了被压住的样式，实测）。
+        // 底部按钮行会压住列表底部半截行的**不可见部分**；而命中判定不看
+        // 裁剪 → 点按钮会同时命中那半截行（穿透：点添加却选中了被压住的样式，实测）。
         // 鼠标在按钮行内时，列表行的动作一律不响应（listItem 照画）。
-        // 音频页没有添加行 → in_add_row 恒 false（否则列表底部被误封）
-        const in_add_row = !audio_tab and util.inRect(ui.mouse_x, ui.mouse_y, x + 1, add_btn_y, w - 2, item_h);
+        const in_add_row = util.inRect(ui.mouse_x, ui.mouse_y, x + 1, add_btn_y, w - 2, item_h);
 
         var i: usize = 0;
         var iy = list_y - scroll.*;
@@ -123,8 +123,11 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                         const prev_my = ui.mouse_y;
                         if (in_add_row) ui.mouse_y = -100000;
                         defer ui.mouse_y = prev_my;
-                        if (ui.listItem(3000 + i, txt, x + 1, iy, w - 2 - sb_w, item_h, asel, false, null, null) and !in_add_row) {
+                        if (ui.listItem(3000 + i, txt, x + 1, iy, w - 2 - sb_w, item_h, asel, false, null, if (app.audioStyleMissing(i)) ui.theme.danger else null) and !in_add_row) {
                             app.audio_style_sel = @intCast(i); // 单击选中待放置
+                            // 波形窗开着 → **单击即切内容**（与乐器面板“跟随选择”同一习惯；
+                            // 双击仍然是“打开/置顶”）
+                            if (app.wave_win.open) app.openWaveForStyle(i);
                         }
                         if (util.hitUI(ui, x + 1, iy, w - 2 - sb_w, item_h) and ui.mouse_double and !in_add_row) app.openWaveForStyle(i);
                         // 右键 → 重命名/删除菜单（与音符样式同款）
@@ -183,10 +186,20 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
         _ = ui.scrollbarV(Ui.idOf("pattern_list", 0), x + w - 6, list_y, 5, list_h, scroll, content_h, list_h);
     }
 
-    // 底部：“＋ 添加样式”按钮（仅音符页；下/左/右贴边；列表满时显示提示文本）
+    // 底部：音频页 = “扫描缺失文件”（无缺失时置灰不可点，文案回到拖放提示）；
+    //             音符页 = “＋ 添加样式”
+    // 观感与 `ui.button`（“添加样式”）完全一致：panel 底色 / hover 亮一档 / 按下 accent
     if (audio_tab) {
-        // 音频页没有添加行：底部给拖入提示（用户拍板）
-        ui.label("将音频文件拖放到此", x + 8, add_btn_y + 4, ui.theme.text_dim);
+        const miss = app.mediaMissing();
+        const has = miss.files > 0;
+        var tb: [64]u8 = undefined;
+        const txt = if (has)
+            (std.fmt.bufPrint(&tb, "{d} 个音频缺失 · 点击扫描", .{miss.files}) catch "扫描缺失文件")
+        else
+            "将音频文件拖放到此";
+        if (ui.buttonText(2101, txt, x + 1, add_btn_y, w - 2, item_h, has, if (has) ui.theme.warning else ui.theme.text_dim)) {
+            app.openMediaRelocate(.styles);
+        }
     } else if (pat_count < model.max_patterns) {
         if (ui.button(2100, "＋ 添加样式", x + 1, add_btn_y, w - 2, item_h)) {
             const ni = app.addPattern();

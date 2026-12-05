@@ -15,12 +15,14 @@ const Ui = @import("ui.zig").Ui;
 const App = @import("app.zig").App;
 const PresetSaveSource = @import("app.zig").PresetSaveSource;
 const PresetTarget = @import("app.zig").PresetTarget;
+const app_mod = @import("app.zig");
 const synth = @import("synth.zig");
 const model = @import("model.zig");
 const util = @import("view_util.zig");
 const vst_host = @import("vst_host.zig");
 const view_vst_auto = @import("view_vst_auto.zig");
 const view_sf2 = @import("view_sf2.zig");
+const view_drumkit = @import("view_drumkit.zig");
 const PluginSlotRef = @import("app.zig").PluginSlotRef;
 
 const win_title_h: i32 = 22;
@@ -54,6 +56,14 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         return false;
     }
 
+    // **目标跟随选择**（`.instrument` = “当前选择”的同义词；`.kit_layer_replace` 是固定绑定）。
+    // 放在最前面：后面所有 `target_is_*` 都基于同一份目标（以前在钳制之后才跟 → 同一帧里
+    // 尺寸判定和正文分派看的可能不是同一个目标）。
+    switch (sw.target) {
+        .instrument => sw.target = .{ .instrument = app.sel.instrument },
+        else => {},
+    }
+
     // 约束在屏幕内（VST3 嵌入：尺寸固定=插件尺寸，松约束；其余：常规最小尺寸）
     var vst3_pl: ?*vst_host.Plugin = null;
     switch (sw.target) {
@@ -84,8 +94,13 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         .instrument => |ii| (ii >= 0 and ii < @as(i32, @intCast(app.instruments.items.len)) and app.instruments.items[@intCast(ii)].kind == .sf2),
         .kit_layer_replace => false,
     };
-    const min_w: i32 = if (expect_ui) 80 else win_min_w;
-    const min_h: i32 = if (expect_ui) 80 else win_min_h;
+    // 当前目标是**鼓组**吗（2026-12 合并：鼓组编辑器就是本窗口的一种正文）
+    const target_is_kit = switch (sw.target) {
+        .instrument => |ii| (ii >= 0 and ii < @as(i32, @intCast(app.instruments.items.len)) and app.instruments.items[@intCast(ii)].kind == .drumkit),
+        .kit_layer_replace => false,
+    };
+    const min_w: i32 = if (expect_ui) 80 else if (target_is_kit) app_mod.kit_edit_min_w else win_min_w;
+    const min_h: i32 = if (expect_ui) 80 else if (target_is_kit) app_mod.kit_edit_min_h else win_min_h;
     sw.w = std.math.clamp(sw.w, min_w, @max(min_w, w - 20));
     sw.h = std.math.clamp(sw.h, min_h, @max(min_h, h - 20));
     sw.x = std.math.clamp(sw.x, 0, @max(0, w - sw.w));
@@ -96,17 +111,13 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     const ww = sw.w;
     const hh = sw.h;
     const body_y = y + win_title_h;
-    // 乐器目标：**跟随当前选择**（旧行为）；鼓组层目标：固定绑定（不跟随）。
-    // 目标失效（乐器被删/变成鼓组/层被删）→ 自动关闭。
-    switch (sw.target) {
-        // 乐器目标跟随当前选择；滚动/搜索状态由参数表自己按宿主维护
-        .instrument => sw.target = .{ .instrument = app.sel.instrument },
-        else => {},
-    }
-    const p = app.resolvePresetTarget(sw.target) orelse {
+    // ── 目标解析 ──
+    // 鼓组**没有“本体合成器参数”**（`resolvePresetTarget` 对它恒为 null）——
+    // 不能走“目标无效就关窗”那条分支，否则鼓组编辑器根本打不开（实测：合并后鼓组窗一闪就没）。
+    const p_opt: ?*synth.SynthParams = if (target_is_kit) null else (app.resolvePresetTarget(sw.target) orelse {
         sw.open = false;
         return true;
-    };
+    });
     // 标题文本（动态：乐器/层名；外壳负责画标题栏与文字）
     // （右侧控件区的宽度由 `plan.reserve` 传入，标题不够位置就自动中略——
     //   控件区不再排除拖动命中：按钮自己按下时会 `ui.active_id = 0`）
@@ -159,6 +170,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     // **唯一的隐藏条件 = 面板正文已经嵌了参数表**（Linux 的 VST 乐器/鼓组层）。
     const show_auto_btn = blk_auto: {
         const body_embedded = builtin.os.tag == .linux and target_is_vst3;
+        // 鼓组（乐器本体）：自动化入口在鼓组层那一级，标题栏不摆（与旧鼓组窗一致）
+        if (target_is_kit) break :blk_auto false;
         break :blk_auto !body_embedded and switch (sw.target) {
             .instrument => true,
             .kit_layer_replace => target_is_vst3,
@@ -215,6 +228,15 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     // 点窗口即置顶由 main.drawApp 统一处理（只提升最上层那个）：
     // 标题栏按钮“刚打开子窗口”的置顶已在上面直接 `bringToFront`（z 更大 → 仍在上面）。
+
+    // ── 鼓组：正文 = 垫名表 + 垫详情（原独立窗口已并入；标题栏/动作条/缩放都是本窗口的）──
+    if (target_is_kit) {
+        view_drumkit.drawBody(ui, app, sw.target.instrument, x, y + win_title_h, ww, hh - win_title_h);
+        drawChromeMenu(ui, app, sw.target, plan.acts[0..plan.n], plan.arrow != null, opened_now);
+        return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
+    }
+    // 到这里的都不是鼓组 → `p_opt` 必然非空
+    const p = p_opt.?;
 
     // ── SF2 乐器：音色库 + program 列表 + 四个旋钮（须在振荡器/ADSR 之前分流）──
     // SF2 只作为乐器本体（鼓组层暂不支持，见 `docs/sf2.md`）。
@@ -385,9 +407,15 @@ fn runChromeAction(app: *App, target: PresetTarget, act: util.ChromeAct, r: util
             }
         },
         .save => {
-            // 输入框弹在控件下方（复用文本输入基建：支持中文 IME）；
-            // **预填当前关联预设名**（直接回车 → 覆写确认）
-            const save_src = PresetSaveSource{ .params = target };
+            // 鼓组：存的是**整组套鼓**（`PresetSaveSource.kit`）；其余是面板参数
+            const save_src = switch (target) {
+                .instrument => |ii| blk: {
+                    const is_kit = ii >= 0 and ii < @as(i32, @intCast(app.instruments.items.len)) and
+                        app.instruments.items[@intCast(ii)].kind == .drumkit;
+                    break :blk if (is_kit) PresetSaveSource{ .kit = ii } else PresetSaveSource{ .params = target };
+                },
+                .kit_layer_replace => PresetSaveSource{ .params = target },
+            };
             app.beginRenamePreset(r.x - 60, r.y + r.h + 2, save_src, app.presetPrefillName(save_src));
             app.preset_browser.open = false;
         },

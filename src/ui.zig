@@ -93,6 +93,8 @@ pub const Theme = struct {
     scrollbar_light: Color = r_mod.rgb(185, 190, 200),
     /// 危险操作（关闭按钮悬停等）
     danger: Color = r_mod.rgb(160, 60, 60),
+    /// **警告**（黄）：不是错误但需要留心——如“部分音频文件缺失”的行/垫（2026-12）
+    warning: Color = r_mod.rgb(226, 176, 72),
     /// 静音开关激活
     mute_on: Color = r_mod.rgb(190, 70, 70),
     /// **自动化激活**（旋钮/推子被启用中的自动化曲线驱动 → 绿色标记）
@@ -169,7 +171,9 @@ pub const Ui = struct {
     /// - `7150-7161`：调音台窗口交互（分割条/拖动/缩放）
     /// - `7600-7900`：效果器窗口（窗口 7600/7601、干湿 7602、EQ 7800+、VST3 参数行 7900+）
     /// - `8100-8711`：调音台控件（声像 8100+ / 音量 8150+ / 干湿 8200+）
-    /// - `9000-9601`：工具/管理浮窗（帮助 9500/9501、设置 9400+、插件管理、**敲击测速 9600/9601**）
+    /// - `9000-9601`：工具/管理浮窗（帮助 9500/9501、设置 9400+、插件管理 9700、**敲击测速 9600/9601**、导出窗 9800/9810/9811/9701）
+    /// - `9800-9927`：**嵌入式 VST3 面板**（`drawVst3Body` 传 `9800 + slot`，slot ≤ 127）
+    /// - `9900-9999`：媒体重定位面板（9900/9901 外壳、9902+ 行内）与**波形窗 9960-9967**
     active_id: u64 = 0,
     /// Debug：本帧已认领的 id（撞车检测用；见 `claimActive`）
     seen_ids: [128]u64 = @splat(0),
@@ -382,8 +386,10 @@ pub const Ui = struct {
         var budget: f32 = @max(0, limit - ell_w);
 
         // 码点边界（左/右各一套），用于从两头吃
-        var left_ends: [64]usize = undefined;
-        var left_adv: [64]f32 = undefined;
+        // 表大小 = “多长的文本还值得中段省略”：路径/长文件名能到 260+ 码点，
+        // 太小会退化成“看着没超但实际被后面裁掉”的假象（媒体面板实测）
+        var left_ends: [320]usize = undefined;
+        var left_adv: [320]f32 = undefined;
         var n_left: usize = 0;
         {
             var i: usize = 0;
@@ -439,9 +445,10 @@ pub const Ui = struct {
         }
     }
 
-    /// 绘制带**中段省略**的文本（超宽 → `头…尾`）——曲线名这类“存长、显短”的字段用它
+    /// 绘制带**中段省略**的文本（超宽 → `头…尾`）——曲线名、**文件路径**这类
+    /// “存长、显短”的字段用它（路径尤其要看得到尾部的文件名）
     pub fn labelMiddle(self: *Ui, text: []const u8, x: i32, y: i32, max_px: i32, color: Color) void {
-        var buf: [96]u8 = undefined;
+        var buf: [256]u8 = undefined;
         const shown = self.ellipsisMiddle(text, max_px, &buf);
         self.font.draw(self.renderer, shown, @floatFromInt(x), @floatFromInt(y + @as(i32, @intFromFloat(self.font.ascentL()))), color);
     }
@@ -459,30 +466,55 @@ pub const Ui = struct {
 
     /// 按钮：返回 true = 本帧被点击
     pub fn button(self: *Ui, id: u64, text: []const u8, x: i32, y: i32, w: i32, h: i32) bool {
+        return self.buttonText(id, text, x, y, w, h, true, null);
+    }
+
+    /// 文本按钮（**`ui.button` 的唯一实现**）：
+    /// - `enabled = false` → 仍然占位、照常画边/底，但变灰不可点（不返回点击）；
+    /// - `text_color = null` → 主题正文色；可传 `theme.danger` / `theme.text_dim`；
+    /// - 观感统一：panel 底色 / hover 亮一档 / 按下强调色。
+    /// 为什么抽这个：音频页扫描按钮、媒体重定位面板、波形窗右端动作按钮三处曾各写一遗
+    /// （底色/居中/vs 可点都漂移过）。
+    pub fn buttonText(self: *Ui, id: u64, text: []const u8, x: i32, y: i32, w: i32, h: i32, enabled: bool, text_color: ?Color) bool {
+        return self.buttonSt(id, text, x, y, w, h, .{ .enabled = enabled, .color = text_color });
+    }
+
+    /// 按钮的**唯一样式实现**（`button` / `buttonText` / `buttonEx` / 各视图的自绘按钮都收口到这里）。
+    pub const ButtonStyle = struct {
+        /// false → 仍然占位/照常画边底，但变灰不可点（不返回点击）
+        enabled: bool = true,
+        /// 文本颜色（null = 按 enabled 选自主题色）
+        color: ?Color = null,
+        /// 激活态（如“循环”已开）：强调色底 + 亮色文本
+        active: bool = false,
+    };
+
+    pub fn buttonSt(self: *Ui, id: u64, text: []const u8, x: i32, y: i32, w: i32, h: i32, st: ButtonStyle) bool {
         _ = id; // 预留：将来的焦点/键盘导航
-        const hovered = self.hit(x, y, w, h);
-        const bg = if (hovered and self.mouse_down) self.theme.accent else if (hovered) r_mod.rgb(60, 66, 76) else self.theme.panel;
+        const hovered = st.enabled and self.hit(x, y, w, h);
+        const bg = if (st.active)
+            (if (hovered and self.mouse_down) r_mod.rgb(70, 130, 200) else self.theme.accent)
+        else if (hovered and self.mouse_down)
+            self.theme.accent
+        else if (hovered)
+            r_mod.rgb(60, 66, 76)
+        else
+            self.theme.panel;
         self.renderer.fillRect(x, y, w, h, bg);
         self.renderer.strokeRect(x, y, w, h, self.theme.panel_border);
-
-        const tw = self.font.measure(text);
-        const tx: i32 = x + @divTrunc(w - @as(i32, @intFromFloat(tw)), 2);
-        self.font.draw(self.renderer, text, @floatFromInt(tx), @floatFromInt(self.centeredBaselineY(y, h)), self.theme.text);
-
+        const fg = if (st.active)
+            r_mod.rgb(240, 244, 250)
+        else
+            (st.color orelse if (st.enabled) self.theme.text else self.theme.text_dim);
+        const tw: i32 = @intFromFloat(self.font.measure(text));
+        const tx: i32 = x + @divTrunc(w - tw, 2);
+        self.font.draw(self.renderer, text, @floatFromInt(tx), @floatFromInt(self.centeredBaselineY(y, h)), fg);
         return hovered and self.mouse_pressed;
     }
 
     /// 按钮（带激活态）：active 时用强调色高亮（如当前视图的切换按钮）
     pub fn buttonEx(self: *Ui, id: u64, text: []const u8, x: i32, y: i32, w: i32, h: i32, active: bool) bool {
-        if (!active) return self.button(id, text, x, y, w, h);
-        const hovered = self.hit(x, y, w, h);
-        const bg = if (hovered and self.mouse_down) r_mod.rgb(70, 130, 200) else self.theme.accent;
-        self.renderer.fillRect(x, y, w, h, bg);
-        self.renderer.strokeRect(x, y, w, h, self.theme.panel_border);
-        const tw = self.font.measure(text);
-        const tx: i32 = x + @divTrunc(w - @as(i32, @intFromFloat(tw)), 2);
-        self.font.draw(self.renderer, text, @floatFromInt(tx), @floatFromInt(self.centeredBaselineY(y, h)), r_mod.rgb(240, 244, 250));
-        return hovered and self.mouse_pressed;
+        return self.buttonSt(id, text, x, y, w, h, .{ .active = active });
     }
 
     /// 图标按钮（自绘形状）：返回 true = 本帧被点击。

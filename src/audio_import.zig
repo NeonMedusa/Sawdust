@@ -76,6 +76,14 @@ pub const Header = struct {
     eng_frames: u64,
     /// 存储计划（声道数 + i16/f32）
     plan: Plan = .{},
+
+    /// **原生时长**（毫秒；0 = 未知）。媒体重定位的「时长」条件用它——
+    /// 与引擎采样率无关（改采样率/重编码都不变，所以比字节数更耐久）。
+    pub fn durMs(self: Header) u32 {
+        const sr: u64 = @max(1, self.native_sr);
+        const ms: u64 = self.total_frames * 1000 / sr;
+        return @intCast(@min(ms, std.math.maxInt(u32)));
+    }
 };
 
 /// 单文件内存预算：超过就拒绝导入。
@@ -179,6 +187,9 @@ pub const Job = struct {
     peak_frames: u32 = 0,
     /// 完成时实际解出的帧数（< total 表示文件比头里声明的短）
     got_frames: u64 = 0,
+    /// 文件内容指纹 + 字节数（worker 算；媒体重定位的身份）
+    fp: u64 = 0,
+    file_bytes: u64 = 0,
 
     state: std.atomic.Value(State) = .init(.queued),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -456,19 +467,66 @@ pub const Manager = struct {
         return null;
     }
 
-    /// 取消某个样式的导入：排队中的直接摘掉，正在解码的置取消标记
+    /// 取消某个样式的导入（**目标级**：摘掉目标；job 没目标了才丢）。
+    /// 以前是直接给整个 job 置 `cancel`——同一样采样文件被多个目标引用时
+    /// （`enqueue` 会合并），会把其他目标的导入**一起误杀** → 那些层永远卡在“导入中”。
     pub fn cancelStyle(self: *Manager, style: usize) void {
+        self.cancelTarget(.{ .style = style });
+    }
+
+    /// 取消**一个目标**的导入：
+    /// - 排队中的：从 job 的目标表里摘掉；**job 没目标了才整个丢掉**；
+    /// - 进行中的：同样只摘目标，摘空了才喊停（正在解的内容还能喂给其他目标）。
+    pub fn cancelTarget(self: *Manager, target: Target) void {
+        self.cancelMatching(.{ .one = target });
+    }
+
+    /// 取消**整套鼓组**（乐器 uid）的所有采样层目标。
+    /// 换套鼓预设 / 撤销 / 删乐器时用：否则旧层未完成的 job 会在新结构里
+    /// **按 uid 找到同号的层**，把旧采样灌进去（实测 bug）。
+    pub fn cancelInstrument(self: *Manager, instrument_uid: u32) void {
+        self.cancelMatching(.{ .instrument = instrument_uid });
+    }
+
+    /// 取消选择器：单个目标 / 整个乐器
+    pub const CancelSel = union(enum) { one: Target, instrument: u32 };
+
+    fn cancelMatching(self: *Manager, sel: CancelSel) void {
+        if (!self.started) return;
         var i: usize = 0;
         while (i < self.queue.items.len) {
-            if (self.queue.items[i].hasTarget(.{ .style = style })) {
-                const job = self.queue.orderedRemove(i);
-                self.destroyJob(job);
+            const job = self.queue.items[i];
+            removeJobTargets(job, sel);
+            if (job.targets.items.len == 0) {
+                const dead = self.queue.orderedRemove(i);
+                self.destroyJob(dead);
                 continue;
             }
             i += 1;
         }
         if (self.active) |a| {
-            if (a.hasTarget(.{ .style = style })) a.cancel.store(true, .release);
+            removeJobTargets(a, sel);
+            if (a.targets.items.len == 0) a.cancel.store(true, .release);
+        }
+    }
+
+    /// 摘掉 job 里命中选择器的目标（找不到 → 无所谓）
+    fn removeJobTargets(job: *Job, sel: Manager.CancelSel) void {
+        var i: usize = 0;
+        while (i < job.targets.items.len) {
+            const t = job.targets.items[i];
+            const hit = switch (sel) {
+                .one => |want| t.eql(want),
+                .instrument => |uid| switch (t) {
+                    .kit_layer => |kl| kl.instrument_uid == uid,
+                    .style => false,
+                },
+            };
+            if (hit) {
+                _ = job.targets.orderedRemove(i);
+                continue;
+            }
+            i += 1;
         }
     }
 
@@ -480,7 +538,6 @@ pub const Manager = struct {
         for (self.queue.items) |job| remapJobTargets(job, removed);
         if (self.active) |a| remapJobTargets(a, removed);
     }
-
     /// 单个 job 的样式类目标重定位（删样式用；两处共用，不碰 Manager 状态）
     fn remapJobTargets(job: *Job, removed: usize) void {
         var i: usize = 0;
@@ -611,11 +668,11 @@ pub const Manager = struct {
                 std.Io.futexWaitUncancelable(self.io, u32, &self.wake.raw, seq);
             }
             const job = self.handoff.swap(null, .acquire) orelse continue;
-            runJob(job);
+            runJob(job, self.io);
         }
     }
 
-    fn runJob(job: *Job) void {
+    fn runJob(job: *Job, io: std.Io) void {
         if (job.cancel.load(.acquire)) {
             job.state.store(.cancelled, .release);
             return;
@@ -625,6 +682,10 @@ pub const Manager = struct {
             .ok => |n| {
                 job.got_frames = @intCast(n);
                 job.done_frames.store(@intCast(n), .release);
+                // 指纹：流式读原始字节（不碰解码器输出，扫描候选时可等价重算）
+                const fh = hashFile(io, job.path);
+                job.fp = fh.fp;
+                job.file_bytes = fh.bytes;
                 job.state.store(.done, .release);
             },
             .cancelled => job.state.store(.cancelled, .release),
@@ -698,12 +759,80 @@ pub const Decoded = struct {
     peak_frames: u32,
     frame_count: usize,
     native_sr: u32,
+    /// 文件内容指纹（xxh3-64 of 原始文件字节；0 = 读不了）
+    fp: u64 = 0,
+    /// 文件字节数
+    file_bytes: u64 = 0,
 
     pub fn deinit(self: Decoded, allocator: std.mem.Allocator) void {
         self.frames.freeFrames(allocator);
         if (self.peaks.len > 0) allocator.free(self.peaks);
     }
 };
+
+/// 文件内容指纹（媒体重定位的身份）：流式读**原始字节**算 xxh3-64。
+///
+/// 为什么是“原始字节”而不是“解码后的 PCM”：
+/// - 扫描候选目录时**不需要解码**（重算一遍解码比读文件慢一个数量级）；
+/// - 不随解码器版本漂移（升 miniaudio 不会让老工程的指纹全部失效）。
+/// 代价：改标签/重新编码会让指纹不匹配 → 那条路径靠“同名建议 + 用户确认”兼底。
+pub const FileHash = struct { fp: u64 = 0, bytes: u64 = 0 };
+
+pub fn hashFile(io: std.Io, path: []const u8) FileHash {
+    if (path.len == 0) return .{};
+    var f = openAny(io, path) catch return .{};
+    defer f.close(io);
+    var h = std.hash.XxHash3.init(0);
+    var buf: [64 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const n = f.readPositionalAll(io, &buf, off) catch return .{};
+        if (n == 0) break;
+        h.update(buf[0..n]);
+        off += n;
+    }
+    return .{ .fp = h.final(), .bytes = off };
+}
+
+/// 文件是否存在（重定位解析用；不看格式）
+pub fn fileExists(io: std.Io, path: []const u8) bool {
+    if (path.len == 0) return false;
+    var f = openAny(io, path) catch return false;
+    f.close(io);
+    return true;
+}
+
+/// 文件字节数（扫描时先按它筛候选；不存在/打不开 → null）
+pub fn fileSize(io: std.Io, path: []const u8) ?u64 {
+    if (path.len == 0) return null;
+    var f = openAny(io, path) catch return null;
+    defer f.close(io);
+    const st = f.stat(io) catch return null;
+    return st.size;
+}
+
+fn openAny(io: std.Io, path: []const u8) !std.Io.File {
+    return if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openFileAbsolute(io, path, .{})
+    else
+        std.Io.Dir.cwd().openFile(io, path, .{});
+}
+
+/// 扩展名是不是我们支持的音频格式（扫描目录用；与 `filedialog.audio_filter` 同口径）
+pub fn isSupportedAudioPath(p: []const u8) bool {
+    const ext = std.fs.path.extension(p);
+    inline for (.{ ".wav", ".flac", ".mp3", ".ogg" }) |e| {
+        if (ext.len == e.len) {
+            var same = true;
+            for (ext, e) |x, y| if (std.ascii.toLower(x) != y) {
+                same = false;
+                break;
+            };
+            if (same) return true;
+        }
+    }
+    return false;
+}
 
 /// 解码结果（worker 用它区分失败类型 → 写入 `fail_reason`）
 const DecodeOutcome = union(enum) {
@@ -768,7 +897,12 @@ fn decodeInto(
 
 /// 同步整文件解码（与异步路径**共用**存储计划/解码循环/宽路径）。
 /// 失败/超预算 → null。
+/// 注：`decodeAllWithHash` 是带指纹的包装（同步兜底/测试用）
 pub fn decodeAll(allocator: std.mem.Allocator, path: []const u8, eng_sr: u32) ?Decoded {
+    return decodeAllImpl(allocator, path, eng_sr);
+}
+
+fn decodeAllImpl(allocator: std.mem.Allocator, path: []const u8, eng_sr: u32) ?Decoded {
     const hdr = Manager.probeFile(path, eng_sr) orelse return null;
     const plan = hdr.plan;
     const nframes: usize = @intCast(@max(1, hdr.total_frames));
@@ -805,6 +939,17 @@ pub fn decodeAll(allocator: std.mem.Allocator, path: []const u8, eng_sr: u32) ?D
             out.deinit(allocator);
             return null;
         },
+    }
+    return out;
+}
+
+/// 同上，但顺手算文件指纹（同步入口用：无 io 兜底 + 测试）
+pub fn decodeAllWithHash(allocator: std.mem.Allocator, path: []const u8, eng_sr: u32, io: ?std.Io) ?Decoded {
+    var out = decodeAll(allocator, path, eng_sr) orelse return null;
+    if (io) |i| {
+        const fh = hashFile(i, path);
+        out.fp = fh.fp;
+        out.file_bytes = fh.bytes;
     }
     return out;
 }
