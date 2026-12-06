@@ -220,6 +220,9 @@ pub const Manager = struct {
     queue: std.ArrayListUnmanaged(*Job) = .empty,
     /// 正在解码的 job（同一时刻最多一个）
     active: ?*Job = null,
+    /// **僵尸 job**：`drain` 超时后不敢当场释放（worker 可能仍在里面读文件/哈希，
+    /// 释放就是 use-after-free）。交给 worker 跑完，等状态终结后再回收。
+    zombies: std.ArrayListUnmanaged(*Job) = .empty,
     /// 交给 worker 的指针：UI 写 → wake；worker 取走后清 null
     handoff: std.atomic.Value(?*Job) = .init(null),
     /// 唤醒序号（配合 futex；worker 侧零轮询、空闲零 CPU）
@@ -345,12 +348,15 @@ pub const Manager = struct {
     }
 
     /// 首次使用时启动 worker（拿到 allocator/io 后必须调一次）
+    /// **起线程失败不能当成“已启动”**：否则 `enqueue` 会一直往队列塞、`promote` 把 job
+    /// 交给一个不存在的 worker → 状态栏“后台载入音频 (N)…”永远卡着不动（静默永久阻塞）。
+    /// 起不来就让 `enqueue` 返回 null（调用方按“导入失败”处理：标缺失 + toast）。
     fn ensureStarted(self: *Manager, allocator: std.mem.Allocator, io: std.Io) void {
         if (self.started) return;
         self.allocator = allocator;
         self.io = io;
         self.worker = std.Thread.spawn(.{}, workerMain, .{self}) catch null;
-        self.started = true;
+        self.started = self.worker != null;
     }
 
     // ── 阶段 A：入队（UI 线程）──
@@ -365,6 +371,7 @@ pub const Manager = struct {
         eng_sr: u32,
     ) ?*Job {
         self.ensureStarted(allocator, io);
+        if (!self.started) return null; // 线程起不来 → 当导入失败（不要塞进一个没人消费的队列）
         // 同路径已在排队/进行中 → 直接追加目标
         if (self.findPending(path)) |job| {
             job.targets.append(self.allocator, target) catch {};
@@ -454,6 +461,15 @@ pub const Manager = struct {
     /// 队列里还有活 / 正在解码
     pub fn busy(self: *const Manager) bool {
         return self.active != null or self.queue.items.len > 0;
+    }
+
+    /// 正在解码的文件路径（没在跑 → null）。
+    /// UI 拿来在状态栏显示“当前是哪个文件”——用户反馈“卡在某个数字不动”时靠它定位到文件。
+    /// 安全：job 由 UI 线程创建/销毁，`path` 内容不变；`active` 非空时它一定活着。
+    pub fn activePath(self: *const Manager) ?[]const u8 {
+        const a = self.active orelse return null;
+        if (a.path.len == 0) return null;
+        return a.path;
     }
 
     /// 某个目标（样式 / 鼓组采样层）的导入进度（含排队中的：按 0% 处理）
@@ -566,6 +582,11 @@ pub const Manager = struct {
 
     /// 阻塞等待 active 结束（换工程/退出前用；必须**在释放资产池之前**）。
     /// 只在 UI 线程的用户动作里调用，最多等一个解码块（毫秒级）。
+    ///
+    /// **超时绝不能当场 destroy**：worker 可能正卡在 `openDecoder`（网络盘）或
+    /// `hashFile`（大文件整读）里，它还在写这块内存——实测会在之后的音频回调里
+    /// 以“读到垃圾 SampleData*”的形式崩掉（堆被写坏）。超时 → 移进 `zombies`，
+    /// 由 `reapZombies` 在状态终结后才释放。
     pub fn drain(self: *Manager) void {
         if (!self.started) return;
         const io = self.io;
@@ -580,13 +601,28 @@ pub const Manager = struct {
             std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
             spins += 1;
             if (spins > 5000) { // 5 s 兜底：正常永远走不到
-                self.destroyJob(a);
+                self.zombies.append(self.allocator, a) catch {}; // 极端情况：宁漏一点内存也不 UAF
                 self.active = null;
                 break;
             }
         }
         for (self.queue.items) |job| self.destroyJob(job);
         self.queue.clearRetainingCapacity();
+    }
+
+    /// 回收已经跑完的僵尸 job（`pollImports` 每帧顺手调一次）
+    pub fn reapZombies(self: *Manager) void {
+        var i: usize = 0;
+        while (i < self.zombies.items.len) {
+            const job = self.zombies.items[i];
+            const st = job.state.load(.acquire);
+            if (st == .queued or st == .running) {
+                i += 1;
+                continue;
+            }
+            _ = self.zombies.swapRemove(i);
+            self.destroyJob(job);
+        }
     }
 
     /// 过继的缓冲（UI 线程拿到后写进资产池）
@@ -641,12 +677,15 @@ pub const Manager = struct {
         self.quit.store(true, .release);
         _ = self.wake.fetchAdd(1, .release);
         std.Io.futexWake(self.io, u32, &self.wake.raw, 1);
-        if (self.worker) |t| t.join();
+        if (self.worker) |t| t.join(); // join 后 worker 真的不在了 → 下面才能安全释放
         self.worker = null;
         if (self.active) |a| {
             self.destroyJob(a);
             self.active = null;
         }
+        for (self.zombies.items) |job| self.destroyJob(job);
+        self.zombies.deinit(self.allocator);
+        self.zombies = .empty;
         for (self.queue.items) |job| self.destroyJob(job);
         self.queue.deinit(self.allocator);
         self.queue = .empty;
@@ -682,6 +721,12 @@ pub const Manager = struct {
             .ok => |n| {
                 job.got_frames = @intCast(n);
                 job.done_frames.store(@intCast(n), .release);
+                // 取消优先：`hashFile` 要把整个文件再读一遍（大文件好几秒，且不支持中途中断），
+                // 已经叫停就别再花这个 IO（也让 `drain` 的等待窗口短得多）
+                if (job.cancel.load(.acquire)) {
+                    job.state.store(.cancelled, .release);
+                    return;
+                }
                 // 指纹：流式读原始字节（不碰解码器输出，扫描候选时可等价重算）
                 const fh = hashFile(io, job.path);
                 job.fp = fh.fp;
@@ -882,7 +927,6 @@ fn decodeInto(
         // 以前一律当 `decode_failed` → 用户看到“解码失败或内存不足”
         //（实测：Michael Jackson《Give In to Me》这类 VBR 文件必挂）。
         if (rc != ma.MA_SUCCESS and rc != ma.MA_AT_END) return .decode_failed;
-        if (got == 0) break;
         if (got == 0) break;
         const s0 = got_total;
         const s1 = got_total + @as(usize, @intCast(got));
