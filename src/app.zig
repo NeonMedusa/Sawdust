@@ -4248,6 +4248,13 @@ pub const App = struct {
                         const ly = &pad.layers.items[pad.layers.items.len - 1];
                         ly.importing = false;
                         ly.load_failed = true;
+                    } else {
+                        // **快路径补挂**：资产已在池里时，`audioImportAsyncFor` 会想直接 attach，
+                        // 但它按 uid 找层——此刻 `pad` 还没挂进 `kit.pads`，找不到（层永远“导入中”）。
+                        const ly = &pad.layers.items[pad.layers.items.len - 1];
+                        if (ly.importing) {
+                            if (self.findAssetByPath(ly.assetPath())) |ai| self.attachLayerAsset(ly, @intCast(ai));
+                        }
                     }
                 }
             }
@@ -5265,18 +5272,28 @@ pub const App = struct {
                 const ii = self.instrumentIndexByUid(kl.instrument_uid) orelse return;
                 const loc = self.kitLayerByUid(ii, kl.layer_uid) orelse return;
                 const ly = &self.instruments.items[ii].kit.?.pads.items[loc.pad].layers.items[loc.layer];
-                // 同上：uid 会被**套鼓预设**原样复用，旧 job 很容易落到“同号的另一层”
-                if (ai >= 0 and !std.mem.eql(u8, self.audio_assets.items[@intCast(ai)].path, ly.assetPath())) return;
-                ly.asset_idx = ai;
-                ly.load_failed = ai < 0;
-                ly.importing = false;
-                if (ai >= 0) {
-                    const as = self.audio_assets.items[@intCast(ai)];
-                    ly.fp = as.fp;
-                    ly.file_bytes = as.file_bytes;
-                    ly.dur_ms = self.assetDurMs(@intCast(ai));
-                }
+                self.attachLayerAsset(ly, ai);
             },
+        }
+    }
+
+    /// 把资产挂到**某个采样层**（不走 uid 查找）。
+    /// 为什么要这个入口：`importDrumKit` 重建套鼓时，层是**先 append 进本地 `pad`**、
+    /// 最后才把 `pad` 挂进 `kit.pads`——那一刻 `kitLayerByUid` 还找不到它。
+    /// 若此时资产已在池里（重载同一套预设、或同一文件已被样式导入），`audioImportAsyncFor`
+    /// 走“快路径”直接 attach → 按 uid 找不到层 → 白白丢掉 → 该层永远 `importing = true`
+    /// （用户实测：重选同 40 层预设后状态栏永远停在 `后台载入音频 (40)…（排队中）`）。
+    fn attachLayerAsset(self: *App, ly: *model.DrumLayer, ai: i32) void {
+        // 陈旧任务防呆：资产路径必须还是这一层当前指向的文件
+        if (ai >= 0 and !std.mem.eql(u8, self.audio_assets.items[@intCast(ai)].path, ly.assetPath())) return;
+        ly.asset_idx = ai;
+        ly.load_failed = ai < 0;
+        ly.importing = false;
+        if (ai >= 0) {
+            const as = self.audio_assets.items[@intCast(ai)];
+            ly.fp = as.fp;
+            ly.file_bytes = as.file_bytes;
+            ly.dur_ms = self.assetDurMs(@intCast(ai));
         }
     }
 
@@ -5316,6 +5333,12 @@ pub const App = struct {
     pub fn importProgressForTarget(self: *const App, target: audio_import.Target) ?f32 {
         if (!self.import_mgr.started) return null;
         return self.import_mgr.progressForTarget(target);
+    }
+
+    /// 正在后台解码的那个文件（状态栏诊断用；没在解码 → null）
+    pub fn audioLoadingPath(self: *const App) ?[]const u8 {
+        if (!self.import_mgr.started) return null;
+        return self.import_mgr.activePath();
     }
 
     /// **等导入跑完**（测试 / 同步语义的内部入口）：主循环每帧调 `pollImports`，
@@ -5381,17 +5404,26 @@ pub const App = struct {
     }
 
     /// 释放全部资产（**契约：先暂停设备**——音频线程可能正在读；工程切换/退出时用）
+    /// 除了暂停设备，这里还会**先把所有已发布的采样指针置 null** 再 free（见下面的注释）。
     pub fn resetAudioAssets(self: *App) void {
         // 先停掉导入（worker 可能正在往将要释放的样式/资产里写）——阻塞最多一个解码块
         self.import_mgr.cancelAll();
         self.import_mgr.drain();
+        // **先发布 null、再释放**（防御）：即时暂停设备这一层逻辑出任何意外，
+        // 音频线程读到的也是 null 而不是已 free 的 `SampleData`——
+        // 实测过一次“音频回调里读到垃圾 SampleData*”的段错误，
+        // 只靠“暂停设备”一个栅栏太薄（改的是共享状态，宁可贵几十次原子写）。
+        for (0..self.params.instruments_cap) |i| {
+            for (0..audio.kit_max_layers) |l| self.params.kit_layer_asset[i][l].store(null, .monotonic);
+        }
+        self.params.preview_asset.store(null, .release);
+        self.params.preview_playing.store(false, .monotonic);
         for (self.audio_assets.items) |asset| {
             asset.deinit(self.allocator);
             self.allocator.destroy(asset);
         }
         self.audio_assets.deinit(self.allocator);
         self.audio_assets = .empty;
-        self.params.preview_asset.store(null, .release);
         self.preview = .{};
     }
 
@@ -5504,6 +5536,7 @@ pub const App = struct {
     /// 调用点在 `main` 主循环里、`rebuildAudioTable` **之前**——保证同帧出声。
     pub fn pollImports(self: *App) void {
         if (!self.import_mgr.started) return;
+        self.import_mgr.reapZombies(); // drain 超时留下的僵尸：跑完了才释放
         while (self.import_mgr.takeFinished()) |job| self.finalizeImport(job);
         self.import_mgr.promote();
     }
@@ -16460,6 +16493,132 @@ test "app: 试听循环开关——点灭后音频线程必须看到 false（播
     app.setPreviewLoop(true);
     app.previewStop();
     try std.testing.expect(app.params.preview_loop.load(.monotonic));
+}
+
+test "app: 状态栏诊断——能报出“正在解码的文件”（卡住时靠它定位）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_path = try std.fs.path.join(alloc, &.{ dirp, "big.wav" });
+    defer alloc.free(wav_path);
+    try writeWavForTest(io, alloc, wav_path, 48000, 48000, 2, 16); // 1 s，够慢到能观察
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    _ = app.audioStyleAddAsync(wav_path, "") orelse return error.StyleAsyncFailed;
+    // ① 还没 promote：没有“正在解码”的文件，但确实在等（计数 > 0）
+    try std.testing.expect(app.audioLoadingPath() == null);
+    try std.testing.expect(app.audioLoadPending() > 0);
+    // ② promote 之后、收尾之前：active 就是那个文件（状态栏靠它显示路径）
+    app.pollImports();
+    try std.testing.expectEqualStrings(wav_path, app.audioLoadingPath() orelse return error.NoActivePath);
+    // ③ 跑完 → 都不再有
+    app.pumpImports(5000);
+    try std.testing.expect(app.audioLoadingPath() == null);
+    try std.testing.expectEqual(@as(usize, 0), app.audioLoadPending());
+}
+
+test "app: 换回同一套鼓组预设——40 层不能停在“排队中”（用户实测回归）" {
+    // 场景（用户反馈）：一套 40 层的采样鼓组加载完后，“更换乐器”重新选同一套预设 →
+    // 状态栏永远停在 `后台载入音频 (40)…（排队中）`。
+    // 这里用 5 层缩小复现：同一套鼓、同 uid、同路径，快照 → 重新载入 → 计数必须归零。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const kit: i32 = app.addDrumkit("鼓组");
+    const kit_usize: usize = @intCast(kit);
+
+    var paths: [5][]u8 = undefined;
+    var n_paths: usize = 0;
+    defer for (paths[0..n_paths]) |p| alloc.free(p);
+    for (0..5) |i| {
+        const p = try std.fmt.allocPrint(alloc, "{s}/s{d}.wav", .{ dirp, i });
+        paths[i] = p;
+        n_paths += 1;
+        try writeWavForTest(io, alloc, p, 4800, 48000, 2, 16);
+        const pitch: u8 = @intCast(36 + i);
+        try std.testing.expect(app.kitLayerAddSampler(kit, pitch, p));
+    }
+    app.pumpImports(5000);
+    try std.testing.expectEqual(@as(usize, 0), app.audioLoadPending()); // 第一次加载完
+
+    // 快照这套鼓（= 用户存下的预设）
+    var snap = app.exportKitForSave(kit_usize) orelse return error.NoKit;
+    defer app.freeSavedKit(&snap, false);
+
+    // “更换乐器”重新选同一套预设：载入两次，确保重复也不行
+    for (0..2) |round| {
+        try std.testing.expect(app.loadKitInto(kit_usize, &snap));
+        app.pumpImports(5000);
+        // 关键断言：不能停在“排队中”（旧 bug：计数永远 = 层数）
+        try std.testing.expectEqual(@as(usize, 0), app.audioLoadPending());
+        try std.testing.expect(app.audioLoadingPath() == null);
+        // 每层都得真的拿到资产
+        const inst = app.instruments.items[kit_usize];
+        for (inst.kit.?.pads.items) |pad| {
+            for (pad.layers.items) |ly| {
+                if (ly.kind != .sampler) continue;
+                if (ly.asset_idx < 0) {
+                    std.debug.print("\n[round {d}] 层未加载：pitch={d} path={s} importing={} failed={}\n", .{ round, pad.pitch, ly.assetPath(), ly.importing, ly.load_failed });
+                }
+                try std.testing.expect(ly.asset_idx >= 0);
+                try std.testing.expect(!ly.importing);
+            }
+        }
+    }
+}
+
+test "app: 释放资产前先把已发布的采样指针置 null（防音频线程读悬空指针）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    const wav_p = try std.fs.path.join(alloc, &.{ dirp, "k.wav" });
+    defer alloc.free(wav_p);
+    try writeWavForTest(io, alloc, wav_p, 4800, 48000, 2, 16);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const kit: i32 = app.addDrumkit("鼓组");
+    try std.testing.expect(app.kitLayerAddSampler(kit, 36, wav_p));
+    app.pumpImports(5000);
+    const ly = app.kitLayerPtr(kit, 36, 0) orelse return error.NoLayer;
+    const data = app.kitLayerAssetData(ly) orelse return error.NoAsset;
+    // 模拟 `rebuildAudioTable` 已把真实指针发布给音频线程
+    app.params.kit_layer_asset[0][0].store(data, .monotonic);
+    app.params.preview_asset.store(data, .release);
+    // 释放（= 新建/打开工程的路径）：已发布的指针必须先变 null，否则音频线程会读到悬空内存
+    app.resetAudioAssets();
+    try std.testing.expect(app.params.kit_layer_asset[0][0].load(.monotonic) == null);
+    try std.testing.expect(app.params.preview_asset.load(.acquire) == null);
+    try std.testing.expectEqual(@as(usize, 0), app.audio_assets.items.len);
 }
 
 test "app: PAT ⇄ SONG 保位切换（锚片段映射）" {

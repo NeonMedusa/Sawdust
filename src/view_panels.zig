@@ -229,19 +229,37 @@ pub fn drawStatusBar(ui: *Ui, app: *App, w: i32, h: i32) void {
         db,
     }) catch "";
     ui.label(left, 8, y + 4, if (app.out_over_hold > 0) ui.theme.danger else ui.theme.text_dim);
+    // 右边常显区（toast / 快捷键提示）的起点：分段宽度用它，避免两处各写一遍魔法数
+    const right_x = w - 620;
     // 后台音频解码进度（打开工程后陆续就位；**不阻塞任何操作**）
     const loading_n = app.audioLoadPending();
     if (loading_n > 0) {
         var lbuf: [64]u8 = undefined;
-        const ltxt = std.fmt.bufPrint(&lbuf, "后台载入音频 ({d})…", .{loading_n}) catch "";
-        ui.label(ltxt, 360, y + 4, ui.theme.accent);
+        // 不带省略号（用户拍板：后面跟着的就是“正在干什么”，省略号反而像没说完）
+        const ltxt = std.fmt.bufPrint(&lbuf, "后台载入音频 ({d})", .{loading_n}) catch "";
+        // **紧跟左边那串状态**（不再写死 360：左边短的时候空一大片）
+        const left_w: i32 = @intFromFloat(ui.font.measure(left));
+        const load_x = 8 + left_w + 18;
+        ui.label(ltxt, load_x, y + 4, ui.theme.accent);
+        // **正在解哪个文件**（用户反馈“卡在某个数字不动”时要能直接看出是哪个）：
+        // 中段省略保文件名；右侧与常显快捷键提示之间**至少留 28px**——
+        // 预留到底会跟提示连成一条长线（用户实测反馈）。
+        const lw: i32 = @intFromFloat(ui.font.measure(ltxt));
+        const path_x = load_x + lw + 14;
+        const path_w = @max(0, right_x - 28 - path_x);
+        if (path_w > 60) {
+            if (app.audioLoadingPath()) |p| {
+                ui.labelMiddle(p, path_x, y + 4, path_w, ui.theme.text_dim);
+            } else {
+                ui.label("（排队中）", path_x, y + 4, ui.theme.text_dim);
+            }
+        }
     }
     if (app.toast) |t| {
-        ui.label(t, w - 620, y + 4, ui.theme.accent);
-    } else if (app.piano.pattern != null) {
-        ui.label("左键放置/拖动 · Ctrl+拖 框选 · Del 删除 · Ctrl+A 全选 · Ctrl+B 克隆 · Ctrl+C/V · Ctrl+Z 撤销", w - 620, y + 4, ui.theme.text_dim);
+        ui.label(t, right_x, y + 4, ui.theme.accent);
     } else {
-        ui.label("左键放置/拖动 · Ctrl+拖 框选 · Del 删除 · Ctrl+A 全选 · Ctrl+B 克隆 · Ctrl+C/V · Ctrl+Z 撤销", w - 620, y + 4, ui.theme.text_dim);
+        // 常显快捷键提示（钢琴卷帘/播放列表同一串——两边文案一样，不必分叉）
+        ui.label("左键放置/拖动 · Ctrl+拖 框选 · Del 删除 · Ctrl+A 全选 · Ctrl+B 克隆 · Ctrl+C/V · Ctrl+Z 撤销", right_x, y + 4, ui.theme.text_dim);
     }
 }
 
