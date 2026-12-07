@@ -5460,16 +5460,33 @@ fn importMidiFromPath(app: *App, io: std.Io, path: []const u8) void {
     };
     defer parsed.deinit(app.allocator);
 
-    const r = app.importMidi(&parsed) catch |e| {
-        app.setToastWith("导入失败：{s}", .{@errorName(e)});
+    // 新样式名 = **MIDI 文件名（去后缀）**，过长先截（按 UTF-8 边界，不切半个字）
+    const base = std.fs.path.basename(path);
+    const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
+    var name_buf: [64]u8 = undefined;
+    const pat_name: []const u8 = blk: {
+        if (stem.len <= name_buf.len) break :blk stem;
+        var n: usize = name_buf.len;
+        while (n > 0 and (stem[n] & 0xC0) == 0x80) n -= 1; // 退到码点边界
+        @memcpy(name_buf[0..n], stem[0..n]);
+        break :blk name_buf[0..n];
+    };
+
+    const r = app.importMidiNamed(&parsed, pat_name) catch |e| {
+        if (e == error.EmptyMidi) {
+            app.setToast("这个 MIDI 里没有任何音符");
+        } else {
+            app.setToastWith("导入失败：{s}", .{@errorName(e)});
+        }
         return;
     };
     app.commitHistory("导入 MIDI"); // 一次性提交（导入是原子操作）
 
+    const pat_label: []const u8 = app.pattern_items.items[@intCast(r.pattern)];
     if (r.skipped > 0) {
-        app.setToastWith("已导入 {d} 个音符（{d} 个乐器，跳过 {d}）；样式 {d}", .{ r.notes, r.instruments, r.skipped, r.pattern + 1 });
+        app.setToastWith("已导入 {d} 个音符（{d} 个乐器，跳过 {d}）；样式「{s}」", .{ r.notes, r.instruments, r.skipped, pat_label });
     } else {
-        app.setToastWith("已导入 {d} 个音符（{d} 个乐器）；样式 {d}", .{ r.notes, r.instruments, r.pattern + 1 });
+        app.setToastWith("已导入 {d} 个音符（{d} 个乐器）；样式「{s}」", .{ r.notes, r.instruments, pat_label });
     }
 }
 
