@@ -13304,31 +13304,75 @@ pub const App = struct {
         return n;
     }
 
-    /// 导入 MIDI：每个用到的通道 → 一个新乐器（默认减法合成器参数）；
+    /// 导入 MIDI：**每条用到的轨道（MTrk）→ 一个新乐器**（默认减法合成器参数）；
+    /// 乐器名优先用该轨的轨道名（meta FF 03），没名 → “MIDI 轨 N”。
     /// 音符全部写进**一个新建样式**（不自动放片段——由用户自己放置）。
     /// 失败返回错误；成功返回统计信息。
+    ///
+    /// 为什么分组键是 **(轨道, 通道)** 而不是只按通道（旧行为）：实际工程里多条轨道
+    /// 常常共用一个 MIDI 通道（实测那个 10 轨文件：Drums/Guitar/String/BGVocal 都在 ch0）
+    /// → 只按通道会把它们拼成一个乐器（音色串味，且 “10 轨只生成 5 个乐器”）。
+    /// 也不能只按轨道：format 0 是“单轨多通道”，那样会全并回一个。
     pub fn importMidi(self: *App, parsed: *const midi.Parsed) !MidiImportResult {
-        // 1) 收集用到的通道（升序稳定）
-        var ch_used: [16]bool = @splat(false);
-        for (parsed.notes) |n| ch_used[n.channel & 0x0F] = true;
+        return self.importMidiNamed(parsed, "");
+    }
+
+    /// 同上，但新样式用 `pattern_name` 命名（空 → 默认“样式 N”；重名自动加 ` (2)`）。
+    /// 乐器一律置 `name_custom = true`：轨道名是**导入带来的名字**，之后换预设不该被改掉。
+    pub fn importMidiNamed(self: *App, parsed: *const midi.Parsed, pattern_name: []const u8) !MidiImportResult {
+        // 1) 收集用到的 **(轨道, 通道)** 组合（文件顺序 = 首次出现的顺序）
+        const Group = struct { track: u16, ch: u8, inst: i32 = -1 };
+        var groups: std.ArrayListUnmanaged(Group) = .empty;
+        defer groups.deinit(self.allocator);
+        for (parsed.notes) |n| {
+            const ch = n.channel & 0x0F;
+            var seen = false;
+            for (groups.items) |g| {
+                if (g.track == n.track and g.ch == ch) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try groups.append(self.allocator, .{ .track = n.track, .ch = ch });
+        }
+        if (groups.items.len == 0) return error.EmptyMidi;
 
         // 2) 新建样式（达到上限 → 报错，不做半途导入）
         const new_pat = self.addPattern();
         if (new_pat < 0) return error.TooManyPatterns;
+        if (pattern_name.len > 0) self.setPatternNameUnique(@intCast(new_pat), pattern_name);
 
-        // 3) 通道 → 乐器（顺序建立，保持通道升序）
-        var ch_to_inst: [16]i32 = @splat(-1);
+        // 3) 每组 → 一个乐器（名字优先用轨道名；同一轨道多通道时补通道号）
         var inst_count: usize = 0;
-        for (ch_used, 0..) |u, ch| {
-            if (!u) continue;
-            const idx = self.addInstrument("MIDI 通道");
-            if (idx < 0) continue; // 乐器已达上限：该通道音符将被跳过
+        for (groups.items) |*g| {
+            var same_track: usize = 0;
+            for (groups.items) |g2| {
+                if (g2.track == g.track) same_track += 1;
+            }
+            const raw: []const u8 = if (g.track < parsed.track_names.len) parsed.track_names[g.track] else "";
+            // 轨道名可能是 GBK/Shift-JIS（非 UTF-8）——直接上屏会乱码/缺字，退回序号
+            const name_ok = raw.len > 0 and std.unicode.utf8ValidateSlice(raw);
+            var base_buf: [96]u8 = undefined;
+            const base: []const u8 = if (name_ok)
+                raw
+            else
+                (std.fmt.bufPrint(&base_buf, "MIDI 轨 {d}", .{g.track + 1}) catch "MIDI 轨");
+            var name_buf: [96]u8 = undefined;
+            const name: []const u8 = if (same_track > 1)
+                (std.fmt.bufPrint(&name_buf, "{s}（通道 {d}）", .{ base, g.ch + 1 }) catch base)
+            else
+                base;
+
+            const idx = self.addInstrument(name);
+            if (idx < 0) continue; // 乐器已达上限：该组音符将被跳过
             const inst = &self.instruments.items[@intCast(idx)];
-            inst.midi_channel = @intCast(ch); // 记住来源通道
+            inst.midi_channel = @intCast(g.ch); // 记住来源通道
+            // 轨道名 = 导入带来的名字（用户拍板）：之后换预设**不该**自动改乐器名
+            inst.name_custom = true;
             // MIDI 声像是**通道级**的（无音符级声像）→ 映射为乐器的静态声像
             // （取该通道首个 CC10；动态曲线以后再做）
-            inst.pan = model.panFromMidi(@floatFromInt(parsed.channel_pan[ch]));
-            ch_to_inst[ch] = idx;
+            inst.pan = model.panFromMidi(@floatFromInt(parsed.channel_pan[g.ch]));
+            g.inst = idx;
             inst_count += 1;
         }
 
@@ -13336,7 +13380,14 @@ pub const App = struct {
         var imported: usize = 0;
         var skipped: usize = 0;
         for (parsed.notes) |pn| {
-            const inst = ch_to_inst[pn.channel & 0x0F];
+            const ch = pn.channel & 0x0F;
+            var inst: i32 = -1;
+            for (groups.items) |g| {
+                if (g.track == pn.track and g.ch == ch) {
+                    inst = g.inst;
+                    break;
+                }
+            }
             if (inst < 0) {
                 skipped += 1;
                 continue;
@@ -13364,6 +13415,30 @@ pub const App = struct {
         // **纯追加，不干扰视图**（用户拍板：自动跳到新样式/新乐器迷惑性太强——
         // 导入只追加，样式号在 toast 里告知，用户自行前往）。
         return .{ .pattern = new_pat, .notes = imported, .instruments = inst_count, .skipped = skipped };
+    }
+
+    /// 样式改名（内部用）：重名时自动加 ` (2)`、` (3)`…（避免导入后列表里两个同名样式）
+    fn setPatternNameUnique(self: *App, idx: usize, text: []const u8) void {
+        if (idx >= self.pattern_items.items.len or text.len == 0) return;
+        var buf: [96]u8 = undefined;
+        var chosen: []const u8 = text;
+        var attempt: usize = 2;
+        while (attempt <= 66) : (attempt += 1) {
+            var taken = false;
+            for (self.pattern_items.items, 0..) |nm, i| {
+                if (i == idx) continue;
+                if (std.mem.eql(u8, nm, chosen)) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) break;
+            chosen = std.fmt.bufPrint(&buf, "{s} ({d})", .{ text, attempt }) catch return;
+        }
+        const copy = self.allocator.dupe(u8, chosen) catch return;
+        self.allocator.free(self.pattern_items.items[idx]);
+        self.pattern_items.items[idx] = copy;
+        self.dirty = true;
     }
 
     /// 导出用：按**显示顺序**列出“真的有音符”的乐器槽位（`pattern` < 0 = 全部样式）。
@@ -15711,6 +15786,96 @@ test "app: 音符叠放——沉底轮换（点中即沉到同音高同左端点
     // 同音高但左端不同：不跨组成团
     app.addNote(.{ .step = 48, .len = 24, .pitch = 60, .pattern = 0, .instrument = 0 });
     try std.testing.expectEqual(@as(usize, 3), app.sinkNoteToTieBottom(3));
+}
+
+/// 测试用：拼一个 MTrk 块（可带轨道名；`ch2` 非空时再放一个另通道的音符）
+fn testAddMidiTrack(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, name: []const u8, ch: u8, pitch: u8, ch2: ?u8, pitch2: u8) !void {
+    var body: std.ArrayListUnmanaged(u8) = .empty;
+    defer body.deinit(a);
+    if (name.len > 0) {
+        try body.appendSlice(a, &.{ 0x00, 0xFF, 0x03 });
+        try body.append(a, @intCast(name.len));
+        try body.appendSlice(a, name);
+    }
+    try body.appendSlice(a, &.{ 0x00, 0x90 | (ch & 0x0F), pitch, 100 });
+    try body.appendSlice(a, &.{ 0x83, 0x60, 0x80 | (ch & 0x0F), pitch, 0 });
+    if (ch2) |c2| {
+        try body.appendSlice(a, &.{ 0x00, 0x90 | (c2 & 0x0F), pitch2, 100 });
+        try body.appendSlice(a, &.{ 0x83, 0x60, 0x80 | (c2 & 0x0F), pitch2, 0 });
+    }
+    try body.appendSlice(a, &.{ 0x00, 0xFF, 0x2F, 0x00 });
+    try list.appendSlice(a, "MTrk");
+    try list.appendNTimes(a, 0, 4);
+    const len_pos = list.items.len - 4;
+    std.mem.writeInt(u32, list.items[len_pos..][0..4], @intCast(body.items.len), .big);
+    try list.appendSlice(a, body.items);
+}
+
+test "app: MIDI 导入按轨道分组——共用一个通道的多条轨道各建一个乐器，名字用轨道名" {
+    // 回归（用户实测 10 轨 MIDI 只出 5 个乐器）：Drums/Guitar/String/BGVocal 都在 ch0，
+    // 旧代码按“通道”分组 → 它们被拼成一个乐器。现在按 **(轨道, 通道)** 分组。
+    const a = std.testing.allocator;
+    var mid: std.ArrayListUnmanaged(u8) = .empty;
+    defer mid.deinit(a);
+    try mid.appendSlice(a, "MThd");
+    try mid.appendSlice(a, &.{ 0, 0, 0, 6, 0, 1, 0, 3, 0x01, 0xE0 }); // format 1 / 3 轨 / 480 tpq
+    try testAddMidiTrack(&mid, a, "Drums", 0, 36, null, 0);
+    try testAddMidiTrack(&mid, a, "Guitar", 0, 60, null, 0);
+    try testAddMidiTrack(&mid, a, "\xFF\xFEbad", 0, 62, null, 0); // 非 UTF-8 轨道名 → 退回序号
+
+    var parsed = try @import("midi.zig").parse(a, mid.items);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), parsed.notes.len);
+    try std.testing.expectEqual(@as(u16, 0), parsed.notes[0].track);
+    try std.testing.expectEqual(@as(u16, 1), parsed.notes[1].track);
+    try std.testing.expectEqualStrings("Drums", parsed.track_names[0]);
+    try std.testing.expectEqualStrings("Guitar", parsed.track_names[1]);
+
+    var app = App{ .allocator = a };
+    defer app.clips.deinit(a);
+    defer app.notes.deinit(a);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const before = app.instruments.items.len;
+    const r = try app.importMidi(&parsed);
+    try std.testing.expectEqual(@as(usize, 3), r.instruments); // 旧行为：同通道 → 只 1 个
+    try std.testing.expectEqual(@as(usize, 3), r.notes);
+    try std.testing.expectEqualStrings("Drums", app.instruments.items[before].name);
+    try std.testing.expectEqualStrings("Guitar", app.instruments.items[before + 1].name);
+    try std.testing.expectEqualStrings("MIDI 轨 3", app.instruments.items[before + 2].name);
+    // 乐器名是“导入带来的名字” → 一律 name_custom（之后换预设不要被自动改名）
+    try std.testing.expect(app.instruments.items[before].name_custom);
+    try std.testing.expect(app.instruments.items[before + 1].name_custom);
+    // 音符分属各自乐器（旧代码：全进同一个）
+    try std.testing.expectEqual(@as(i32, @intCast(before)), app.notes.items[0].instrument);
+    try std.testing.expectEqual(@as(i32, @intCast(before + 1)), app.notes.items[1].instrument);
+    try std.testing.expectEqual(@as(i32, @intCast(before + 2)), app.notes.items[2].instrument);
+
+    // 对照组：**format 0**（单轨多通道）——不能只按轨道分（那会全并成一个），
+    // 也要按通道拆，名字带通道号区分
+    var mid0: std.ArrayListUnmanaged(u8) = .empty;
+    defer mid0.deinit(a);
+    try mid0.appendSlice(a, "MThd");
+    try mid0.appendSlice(a, &.{ 0, 0, 0, 6, 0, 0, 0, 1, 0x01, 0xE0 }); // format 0 / 1 轨
+    try testAddMidiTrack(&mid0, a, "Song", 0, 60, 3, 64);
+    var parsed0 = try @import("midi.zig").parse(a, mid0.items);
+    defer parsed0.deinit(a);
+    const before0 = app.instruments.items.len;
+    const r0 = try app.importMidi(&parsed0);
+    try std.testing.expectEqual(@as(usize, 2), r0.instruments);
+    try std.testing.expectEqualStrings("Song（通道 1）", app.instruments.items[before0].name);
+    try std.testing.expectEqualStrings("Song（通道 4）", app.instruments.items[before0 + 1].name);
+
+    // 新样式名：给名字就用它（重名自动加 ` (2)`）
+    var parsed1 = try @import("midi.zig").parse(a, mid.items);
+    defer parsed1.deinit(a);
+    const r1 = try app.importMidiNamed(&parsed1, "Escape2");
+    try std.testing.expectEqualStrings("Escape2", app.pattern_items.items[@intCast(r1.pattern)]);
+    var parsed2 = try @import("midi.zig").parse(a, mid.items);
+    defer parsed2.deinit(a);
+    const r2 = try app.importMidiNamed(&parsed2, "Escape2");
+    try std.testing.expectEqualStrings("Escape2 (2)", app.pattern_items.items[@intCast(r2.pattern)]);
 }
 
 test "app: MIDI 导入为纯追加（不干扰已有乐器/音符/样式；含撤销往返）" {

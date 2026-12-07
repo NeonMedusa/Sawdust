@@ -78,6 +78,9 @@ pub const ParsedNote = struct {
     channel: u8,
     /// 力度（1-127）——note-on 的力度字节
     velocity: u8 = 100,
+    /// 来自第几个 MTrk（0 起）。**导入按“轨道”分组**而不是只按通道：
+    /// 多条轨道共用一个通道（如 Drums/Guitar/String 都在 ch0）以前会被拼成一个乐器。
+    track: u16 = 0,
 };
 
 pub const Parsed = struct {
@@ -88,10 +91,18 @@ pub const Parsed = struct {
     /// 语义：MIDI 声像是**通道级**的（没有音符级声像）——导入时映射到乐器声像；
     /// 音符级声像一律居中（动态曲线以后再做）。
     channel_pan: [16]u8 = @splat(64),
+    /// 每条 MTrk 的**轨道名**（meta FF 03；没有 → 空串）。长度 = 文件声明的轨数。
+    /// 导入时用作乐器名（非法 UTF-8 / 空 → 退回“MIDI 轨 N”）。
+    track_names: [][]u8 = &.{},
 
     pub fn deinit(self: *Parsed, allocator: std.mem.Allocator) void {
         allocator.free(self.notes);
         self.notes = &.{};
+        for (self.track_names) |nm| {
+            if (nm.len > 0) allocator.free(nm);
+        }
+        if (self.track_names.len > 0) allocator.free(self.track_names);
+        self.track_names = &.{};
     }
 };
 
@@ -105,6 +116,7 @@ fn closeNote(
     channel: u8,
     pitch: u8,
     end_tick: i64,
+    track: u16,
 ) !void {
     for (pending.items, 0..) |p, i| {
         if (p.channel == channel and p.pitch == pitch) {
@@ -115,6 +127,7 @@ fn closeNote(
                 .pitch = pitch,
                 .channel = channel,
                 .velocity = p.velocity,
+                .track = track,
             });
             return;
         }
@@ -126,12 +139,16 @@ fn closeNote(
 fn parseTrack(
     allocator: std.mem.Allocator,
     data: []const u8,
+    track_idx: u16,
     notes: *std.ArrayListUnmanaged(ParsedNote),
     chan_pan: *[16]u8,
     chan_pan_set: *[16]bool,
+    name_out: *?[]u8,
 ) !void {
     var pending: std.ArrayListUnmanaged(Pending) = .empty;
     defer pending.deinit(allocator);
+    // 轨道名已 dup 给调用方前就出错 → 得自己还回去（否则解析失败时漏一块）
+    errdefer if (name_out.*) |nm| allocator.free(nm);
 
     var i: usize = 0;
     var abs: i64 = 0;
@@ -162,7 +179,7 @@ fn parseTrack(
                 if (kind == 0x90 and vel > 0) {
                     try pending.append(allocator, .{ .channel = ch, .pitch = key, .start = abs, .velocity = vel });
                 } else {
-                    try closeNote(allocator, notes, &pending, ch, key, abs);
+                    try closeNote(allocator, notes, &pending, ch, key, abs, track_idx);
                 }
             },
             0xB0 => {
@@ -189,7 +206,15 @@ fn parseTrack(
                     const meta_type = data[i];
                     i += 1;
                     const len = readVlq(data, &i) orelse return;
-                    i += @intCast(@max(0, len));
+                    const nbytes: usize = @intCast(@max(0, len));
+                    const payload_end = @min(data.len, i + nbytes);
+                    // 轨道名（FF 03）：只取本轨**首个**非空值（容忍尾部 NUL）
+                    if (meta_type == 0x03 and name_out.* == null and payload_end > i) {
+                        var nm = data[i..payload_end];
+                        while (nm.len > 0 and nm[nm.len - 1] == 0) nm = nm[0 .. nm.len - 1];
+                        if (nm.len > 0) name_out.* = try allocator.dupe(u8, nm);
+                    }
+                    i = payload_end;
                     if (meta_type == 0x2F) break; // end of track
                 },
                 else => return, // 其他系统消息：宽容停止本轨
@@ -206,6 +231,7 @@ fn parseTrack(
             .pitch = p.pitch,
             .channel = p.channel,
             .velocity = p.velocity,
+            .track = track_idx,
         });
     }
 }
@@ -225,6 +251,16 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) !Parsed {
     var notes: std.ArrayListUnmanaged(ParsedNote) = .empty;
     errdefer notes.deinit(allocator);
 
+    // 每条轨的轨道名（FF 03）；自己拥有 → `Parsed.deinit` 释放
+    const names = try allocator.alloc([]u8, ntrks);
+    @memset(names, &.{});
+    errdefer {
+        for (names) |nm| {
+            if (nm.len > 0) allocator.free(nm);
+        }
+        allocator.free(names);
+    }
+
     var pos: usize = 8 + header_len;
     var track_i: usize = 0;
     // CC10 跨轨全局（format 1 多轨共享同一声像状态）
@@ -235,11 +271,18 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) !Parsed {
         const tlen = std.mem.readInt(u32, data[pos + 4 .. pos + 8][0..4], .big);
         pos += 8;
         const end = @min(data.len, pos + tlen);
-        try parseTrack(allocator, data[pos..end], &notes, &chan_pan, &chan_pan_set);
+        var nm: ?[]u8 = null;
+        try parseTrack(allocator, data[pos..end], @intCast(track_i), &notes, &chan_pan, &chan_pan_set, &nm);
+        if (nm) |s| names[track_i] = s;
         pos = end;
     }
 
-    return .{ .ticks_per_quarter = tpq, .notes = try notes.toOwnedSlice(allocator), .channel_pan = chan_pan };
+    return .{
+        .ticks_per_quarter = tpq,
+        .notes = try notes.toOwnedSlice(allocator),
+        .channel_pan = chan_pan,
+        .track_names = names,
+    };
 }
 
 // ── 写出 ──

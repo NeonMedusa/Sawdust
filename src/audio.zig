@@ -1099,6 +1099,36 @@ fn allocAtomicArr(comptime T: type, a: std.mem.Allocator, n: usize, val: T) ![]s
     return s;
 }
 
+/// 一维扩容（旧内容保留，新元素填 `init_v`）
+fn grow1D(comptime T: type, a: std.mem.Allocator, old: *[]T, n: usize, init_v: T) !void {
+    const dst = try a.alloc(T, n);
+    @memset(dst, init_v);
+    const keep = @min(n, old.*.len);
+    @memcpy(dst[0..keep], old.*[0..keep]);
+    if (old.*.len > 0) a.free(old.*);
+    old.* = dst;
+}
+
+/// 二维行表扩容（`ic × 128`）：旧行整行保留（长度不缩），新行填 `init_v`
+fn growRows2D(comptime T: type, a: std.mem.Allocator, old: *[][]T, ic: usize, init_v: T) !void {
+    const dst = try a.alloc([]T, ic);
+    var built: usize = 0;
+    errdefer {
+        for (dst[0..built]) |r| a.free(r);
+        a.free(dst);
+    }
+    while (built < dst.len) : (built += 1) {
+        const cols: usize = if (built < old.*.len) @max(128, old.*[built].len) else 128;
+        const r = try a.alloc(T, cols);
+        @memset(r, init_v);
+        if (built < old.*.len) @memcpy(r[0..old.*[built].len], old.*[built]);
+        dst[built] = r;
+    }
+    for (old.*) |r| a.free(r);
+    if (old.*.len > 0) a.free(old.*);
+    old.* = dst;
+}
+
 fn allocAtomicRows(comptime T: type, a: std.mem.Allocator, rows: usize, cols: usize, val: T) ![][]std.atomic.Value(T) {
     const outer = try a.alloc([]std.atomic.Value(T), rows);
     @memset(outer, &.{});
@@ -1236,12 +1266,10 @@ pub const Engine = struct {
     bind_sm_key: [LaneSet.max_lanes]u32 = @splat(0),
     /// 不变量自检的节拍（每 8 块跑一次）
     overrun_tick: u32 = 0,
-    /// 长音记录用：上一块的发声位图（“空闲块整段跳过 128 循环”用）
-    long_prev_lo: [32]u64 = @splat(0),
-    long_prev_hi: [32]u64 = @splat(0),
     /// **每个 VSTi 乐器当前正在用的 MIDI 通道**（= 发 note-on 时的通道）。
     /// 通道改了要拿**旧通道**补 off，否则旧音挂住不释音（实测：改通道/暂停后挂音）。
-    vsti_chan: [32]u8 = @splat(0),
+    /// **长度 = 乐器容量**（旧实现写死 32 → 第 33 个乐器越界崩）。
+    vsti_chan: []u8 = &.{},
     /// 鼓组层声部池（**惰性**：每乐器的 16 层池按需分配，见 `App.ensureKitPool`——
     /// 指针数组按容量维护；普通（非鼓组）乐器零开销，扩容拷贝量不再含声部状态）。
     kit_chunks: []std.atomic.Value(?*KitPool) = &.{},
@@ -1307,13 +1335,15 @@ pub const Engine = struct {
     /// 诊断（仅 `--sched-log` 时维护）：最近派发的 64 条事件，用于挂音现场回溯
     trace: [64]Trace = @splat(.{}),
     trace_n: u64 = 0,
-    /// 诊断：每个（乐器, 音高）当前这轮“持续发声”的起始步（-1 = 没在响）
-    bit_since: [32][128]i32 = @splat(@splat(-1)),
+    /// 诊断：每个（乐器, 音高）当前这轮“持续发声”的起始步（-1 = 没在响）。
+    /// **行数 = 乐器容量**（与 `synths` 一起在 `setCapacity` 里扩）——
+    /// 旧实现写死 `[32][128]`，第 33 个乐器（如连续导入 MIDI）就在音频回调里越界崩。
+    bit_since: [][]i32 = &.{},
     /// 诊断：本轮是否已经记过“长音记录”（防同一次发声重复记）
-    long_rec_flag: [32][128]bool = @splat(@splat(false)),
+    long_rec_flag: [][]bool = &.{},
     /// 上一次看到的编辑代（变化 = 刚重扫过 → 跑一次“补 off”修补）
     /// VSTi 每个（乐器, 音高）**应该结束**的步（-1 = 未知/没在响）。诊断 + 方案 B 基础。
-    vsti_end: [32][128]i32 = @splat(@splat(-1)),
+    vsti_end: [][]i32 = &.{},
     /// 音频片段播放表的**逐行增益**（对 `row.gain` 平滑，防静音切换时的咔哒）。
     /// 行序与 `AudioTable.rows` 一致（UI 重建时保持片段顺序）。
     clip_gain: [64]f32 = @splat(-1),
@@ -1567,6 +1597,18 @@ pub const Engine = struct {
             self.inst_gain_sm = &.{};
             self.inst_pan_sm = &.{};
         }
+        // 诊断/发声记账表（与乐器容量同生同死）
+        for (self.bit_since) |r| self.allocator.free(r);
+        if (self.bit_since.len > 0) self.allocator.free(self.bit_since);
+        self.bit_since = &.{};
+        for (self.long_rec_flag) |r| self.allocator.free(r);
+        if (self.long_rec_flag.len > 0) self.allocator.free(self.long_rec_flag);
+        self.long_rec_flag = &.{};
+        for (self.vsti_end) |r| self.allocator.free(r);
+        if (self.vsti_end.len > 0) self.allocator.free(self.vsti_end);
+        self.vsti_end = &.{};
+        if (self.vsti_chan.len > 0) self.allocator.free(self.vsti_chan);
+        self.vsti_chan = &.{};
         for (self.kit_chunks) |*c| {
             if (c.load(.monotonic)) |kp| self.allocator.destroy(kp);
         }
@@ -1720,6 +1762,11 @@ pub const Engine = struct {
             @memcpy(nk2[0..@min(ic, self.last_kind.len)], self.last_kind[0..@min(ic, self.last_kind.len)]);
             if (self.last_kind.len > 0) a.free(self.last_kind);
             self.last_kind = nk2;
+            // 诊断/发声记账表（**必须跟着扩容**）：写死的 [32] 在第 33 个乐器就崩（实测）
+            try grow1D(u8, a, &self.vsti_chan, ic, 0);
+            try growRows2D(i32, a, &self.bit_since, ic, -1);
+            try growRows2D(bool, a, &self.long_rec_flag, ic, false);
+            try growRows2D(i32, a, &self.vsti_end, ic, -1);
             self.instruments_cap = ic;
         }
         if (cc != self.channels_cap) {
@@ -2308,6 +2355,37 @@ fn reconcileVoices(engine: *Engine, params: *Params, cur_step: i32, insts: []con
         _ = synth.noteOn(sy, @intCast(it.pitch), @intCast(@max(1, @min(127, it.velocity))), std.math.clamp(it.pan, 0.0, 1.0), it.start, it.end);
     }
 }
+test "audio: 乐器容量扩到 32 以上——发声记账表必须跟着长（第 33 个乐器不越界）" {
+    // 回归（用户实测）：连续导入 MIDI 建了 30+ 个乐器后，音频回调在
+    // `recordLongNotes` 里 panic：`index out of bounds: index 32, len 32`。
+    // 根因：`bit_since` / `long_rec_flag` / `vsti_end` / `vsti_chan` 写死 `[32]`，
+    // 而乐器池是可扩容的（“池化：乐器无人工上限”）。
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 32, 1, 0);
+    defer params.deinit(alloc);
+
+    var engine = Engine{ .params = &params };
+    engine.allocator = alloc;
+    try engine.setCapacity(32, 1, 0);
+    defer engine.freeStorage();
+    engine.bit_since[3][5] = 77; // 旧行里的值，扩容后要保留
+
+    try engine.setCapacity(64, 1, 0);
+    try std.testing.expectEqual(@as(usize, 64), engine.bit_since.len);
+    try std.testing.expectEqual(@as(usize, 64), engine.long_rec_flag.len);
+    try std.testing.expectEqual(@as(usize, 64), engine.vsti_end.len);
+    try std.testing.expectEqual(@as(usize, 64), engine.vsti_chan.len);
+    // 第 33 个乐器（下标 32）的形状 = 128，初值正确
+    try std.testing.expectEqual(@as(usize, 128), engine.bit_since[32].len);
+    try std.testing.expectEqual(@as(i32, -1), engine.bit_since[32][127]);
+    try std.testing.expectEqual(false, engine.long_rec_flag[32][0]);
+    try std.testing.expectEqual(@as(i32, -1), engine.vsti_end[63][127]);
+    try std.testing.expectEqual(@as(u8, 0), engine.vsti_chan[63]);
+    // 旧值保留
+    try std.testing.expectEqual(@as(i32, 77), engine.bit_since[3][5]);
+}
+
 test "audio: A3b 换代对账——多余声部被精确释放，应该响的留着" {
     const alloc = std.testing.allocator;
     var params = Params{};
