@@ -242,4 +242,7 @@ VST3 宿主见 `docs/plugin-hosting.md`；**Zig 0.17 迁移实录**见 `docs/zig
 
 ## 许可证
 
-MIT
+MIT（全文见 `LICENSE`）。
+
+本程序包含的第三方组件（miniaudio / stb / zig-vst3 / VST3 SDK）均为 MIT 或 Public Domain 类许可：
+组件、版权与链接列在程序内 **「帮助 → 关于」**，许可全文见各组件自带的 `libs/*/LICENSE` / 源文件头部。

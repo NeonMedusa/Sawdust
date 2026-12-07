@@ -1,5 +1,6 @@
-//! 帮助窗口：基本操作速查（工具栏「帮助」按钮打开；Esc 关闭）。
-//! 文案以**实际键位**为准——改动快捷键时记得同步这里。
+//! 帮助窗口：两页共用同一个浮窗（工具栏「帮助 ▾」下拉里选）——
+//! `.shortcuts` 基本操作速查、`.about` 关于（许可与第三方组件）。
+//! 快捷键文案以**实际键位**为准——改动快捷键时记得同步这里。
 
 const std = @import("std");
 const Ui = @import("ui.zig").Ui;
@@ -12,15 +13,22 @@ const title_h: i32 = 22;
 const min_w: i32 = 360;
 // 可滚动 + 可拉伸 → 允许缩得很小（缩放很大时逻辑屏幕也会很小）
 const min_h: i32 = 180;
+/// 「关于」页的最小高度：**一屏装下不滚**（与默认高度一致——用户拍板 250）
+const about_min_h: i32 = 250;
 const row_h: i32 = 21;
 /// 键位列宽（说明列从 `key_w` 之后开始）
 const key_w: i32 = 170;
 
-/// 「关于」节的仓库链接：显示文本（紧凑）/ 实际打开地址（带协议，ShellExecute 更稳）
+/// 外链：显示文本（紧凑）/ 实际打开地址（带协议，ShellExecute 更稳）
 const repo_display = "github.com/NeonMedusa/Sawdust";
 const repo_open: [:0]const u8 = "https://github.com/NeonMedusa/Sawdust";
+const miniaudio_open: [:0]const u8 = "https://github.com/mackron/miniaudio";
+const stb_open: [:0]const u8 = "https://github.com/nothings/stb";
+const zig_vst3_open: [:0]const u8 = "https://github.com/NeonMedusa/zig-vst3";
+const vst3sdk_open: [:0]const u8 = "https://github.com/steinbergmedia/vst3sdk";
 
-const Row = struct { sec: bool, key: []const u8, desc: []const u8, link: bool = false };
+/// 快捷键页的表格行（节标题 / 键位 + 说明）
+const Row = struct { sec: bool, key: []const u8, desc: []const u8 };
 const rows = [_]Row{
     .{ .sec = true, .key = "常用", .desc = "" },
     .{ .sec = false, .key = "空格", .desc = "播放 / 暂停" },
@@ -47,30 +55,49 @@ const rows = [_]Row{
     .{ .sec = false, .key = "Ctrl + 滚轮", .desc = "横向缩放" },
     .{ .sec = false, .key = "Shift + 滚轮", .desc = "纵向缩放" },
     .{ .sec = false, .key = "Ctrl + 单击横向滚动条", .desc = "跳转到点击位置" },
-
-    .{ .sec = true, .key = "关于", .desc = "" },
-    .{ .sec = false, .key = "开源许可", .desc = "免费开源（MIT）" },
-    .{ .sec = false, .key = "项目仓库", .desc = repo_display, .link = true },
 };
+
+/// 关于页的**第三方库**表：名称 / 许可 / 版权（版权行 = 许可要求随分发携带的那段）。
+/// 本程序自己的许可放在顶部“开源协议”行里（不占表）。
+const AboutItem = struct { name: []const u8, license: []const u8, copyright: []const u8, url: [:0]const u8 };
+const about_items = [_]AboutItem{
+    .{ .name = "miniaudio", .license = "Public Domain/MIT", .copyright = "Copyright (c) 2026 David Reid", .url = miniaudio_open },
+    .{ .name = "stb", .license = "Public Domain/MIT", .copyright = "Copyright (c) 2017 Sean Barrett", .url = stb_open },
+    .{ .name = "zig-vst3", .license = "MIT", .copyright = "Copyright (c) 2026 Josh Burgess", .url = zig_vst3_open },
+    .{ .name = "vst3sdk", .license = "MIT", .copyright = "Copyright (c) 2026 Steinberg Media Technologies GmbH", .url = vst3sdk_open },
+};
+
+/// 顶部那几行的标签（与组件表共用同一列宽 → 上下对齐）
+const about_header_labels = [_][]const u8{ "项目仓库", "软件版本", "开源协议" };
 
 /// 返回 true = 鼠标被窗口消费
 pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     const hw = &app.help_win;
     if (!hw.open) return false;
-    util.clampWindow(w, h, &hw.x, &hw.y, &hw.w, &hw.h, min_w, min_h); // 与机架/混音台共用
+    // 「关于」页：最小宽度 = **三列都在一行里的自然宽**（vst3sdk 那行不换行、不裁字），
+    // 但**不得超过屏幕宽**——大缩放下逻辑屏幕很小，否则窗口会宽出屏幕、右边永远看不到
+    const min_w_here: i32 = if (hw.page == .about)
+        @min(aboutNaturalWidth(ui), @max(min_w, w - 20))
+    else
+        min_w;
+    const min_h_here: i32 = if (hw.page == .about) about_min_h else min_h;
+    util.clampWindow(w, h, &hw.x, &hw.y, &hw.w, &hw.h, min_w_here, min_h_here); // 与机架/混音台共用
     const x = hw.x;
     const y = hw.y;
     const ww = hw.w;
     const hh = hw.h;
 
     // ── 窗口外壳（共享 `util.windowChrome`；关闭时本窗口无额外清理）──
-    if (util.windowChrome(ui, 9500, 9501, "帮助 — 基本操作", title_h, 24, &hw.x, &hw.y, &hw.w, &hw.h, &hw.grab_dx, &hw.grab_dy, &hw.resize_w0, &hw.resize_h0, &hw.resize_mx, &hw.resize_my, true)) {
+    const title = switch (hw.page) {
+        .shortcuts => "帮助 — 快捷键",
+        .about => "关于 Sawdust",
+    };
+    if (util.windowChrome(ui, 9500, 9501, title, title_h, 24, &hw.x, &hw.y, &hw.w, &hw.h, &hw.grab_dx, &hw.grab_dy, &hw.resize_w0, &hw.resize_h0, &hw.resize_mx, &hw.resize_my, true)) {
         hw.open = false;
         return true;
     }
 
-    // 内容：两列（键位 / 说明），节标题用强调色。
-    // **可滚动**：标题栏固定，内容区裁剪 + 滚轮（以前靠“窗口高刚刚好”，加两行就露尾巴）。
+    // 内容：**可滚动**（标题栏固定，内容区裁剪 + 滚轮；两页共用这套外壳）
     const content_top = y + title_h + 1;
     const content_vis: i32 = hh - title_h - 1;
     const max_scroll: i32 = @max(0, hw.content_h - content_vis);
@@ -80,6 +107,20 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     hw.scroll = std.math.clamp(hw.scroll, 0, max_scroll);
     const saved_clip = ui.renderer.pushClip(x + 1, content_top, ww - 2, content_vis);
     var yy = content_top + 10 - hw.scroll;
+    yy = switch (hw.page) {
+        .shortcuts => drawShortcuts(ui, x, yy, ww),
+        .about => drawAbout(ui, x, yy, ww),
+    };
+    ui.renderer.popClip(saved_clip);
+    // 内容总高：与 scroll 无关（yy 已被 scroll 偏移过，加回来才不变）
+    hw.content_h = (yy - content_top) + hw.scroll + 12;
+
+    return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
+}
+
+/// 快捷键页：两列（键位 / 说明），节标题用强调色。返回布局后的 `yy`
+fn drawShortcuts(ui: *Ui, x: i32, yy_in: i32, ww: i32) i32 {
+    var yy = yy_in;
     for (&rows) |r| {
         if (r.sec) {
             yy += 6;
@@ -89,24 +130,82 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             continue;
         }
         ui.label(r.key, x + 20, yy, ui.theme.text);
-        if (r.link) {
-            // 链接行：悬停高亮 + 下划线（链接外观）+ 单击 → 系统浏览器
-            const tw: i32 = @intFromFloat(ui.font.measure(r.desc));
-            const lx = x + 20 + key_w;
-            const hovered = util.hitUI(ui, lx, yy, tw, row_h);
-            const color = if (hovered) ui.theme.accent else ui.theme.text_dim;
-            ui.label(r.desc, lx, yy, color);
-            const baseline = yy + @as(i32, @intFromFloat(ui.font.ascentL()));
-            ui.renderer.hline(lx, baseline + 2, tw, color);
-            if (hovered and ui.mouse_pressed) window_mod.openExternalUrl(repo_open);
-        } else {
-            ui.label(r.desc, x + 20 + key_w, yy, ui.theme.text_dim);
-        }
+        ui.label(r.desc, x + 20 + key_w, yy, ui.theme.text_dim);
         yy += row_h;
     }
-    ui.renderer.popClip(saved_clip);
-    // 内容总高：与 scroll 无关（yy 已被 scroll 偏移过，加回来才不变）
-    hw.content_h = (yy - content_top) + hw.scroll + 12;
+    return yy;
+}
 
-    return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
+/// 「关于」表的列宽：按整块实测最大值（名字与协议挨得近，不用固定魔法数）
+const AboutCols = struct { name: i32, lic: i32, copy: i32 };
+fn aboutCols(ui: *Ui) AboutCols {
+    var c = AboutCols{ .name = 0, .lic = 0, .copy = 0 };
+    for (&about_items) |it| {
+        c.name = @max(c.name, @as(i32, @intFromFloat(ui.font.measure(it.name))));
+        c.lic = @max(c.lic, @as(i32, @intFromFloat(ui.font.measure(it.license))));
+        c.copy = @max(c.copy, @as(i32, @intFromFloat(ui.font.measure(it.copyright))));
+    }
+    // 顶部标签列也要塞得下（否则“开源协议”会顶到许可列）
+    for (about_header_labels) |lb| {
+        c.name = @max(c.name, @as(i32, @intFromFloat(ui.font.measure(lb))));
+    }
+    return c;
+}
+
+/// 「关于」页的最小窗口宽：左 20 + 名称列 + 16 + 许可列 + 16 + 版权列 + **右 20**
+/// （右边多留几个像素：最长那行贴边看着挤）
+fn aboutNaturalWidth(ui: *Ui) i32 {
+    const c = aboutCols(ui);
+    return 20 + c.name + 16 + c.lic + 16 + c.copy + 20;
+}
+
+/// 关于页：顶部四行（自由软件声明 / 软件版本 / 开源协议 / 项目仓库）+ “第三方库”三列表。
+/// 列宽**固定**（整块实测最大值）——窗口最小宽已保证最长那行放得下，**不做自动换行**。
+fn drawAbout(ui: *Ui, x: i32, yy_in: i32, ww: i32) i32 {
+    var yy = yy_in;
+    const cols = aboutCols(ui);
+    const label_w = cols.name + 16;
+    const lic_x = x + 20 + label_w;
+    const note_x = lic_x + cols.lic + 16;
+
+    // ① 一句话说明
+    ui.label("Sawdust是完全免费开源的自由软件", x + 20, yy, ui.theme.text);
+    yy += row_h;
+
+    // ② 软件版本
+    ui.label("软件版本", x + 20, yy, ui.theme.text);
+    ui.label(app_mod.app_version, x + 20 + label_w, yy, ui.theme.text_dim);
+    yy += row_h;
+
+    // ③ 开源协议（本程序自身的许可 + 版权）
+    ui.label("开源协议", x + 20, yy, ui.theme.text);
+    ui.label("MIT", lic_x, yy, ui.theme.text_dim);
+    ui.label("Copyright (c) 2026 NeonMedusa", note_x, yy, ui.theme.text_dim);
+    yy += row_h;
+
+    // ④ 项目仓库（可点；用户拍板放在开源协议下面）
+    {
+        const hovered = util.hitUI(ui, x + 16, yy - 2, ww - 32, row_h);
+        ui.label("项目仓库", x + 20, yy, if (hovered) ui.theme.accent else ui.theme.text);
+        ui.label(repo_display, x + 20 + label_w, yy, if (hovered) ui.theme.accent else ui.theme.text_dim);
+        if (hovered and ui.mouse_pressed) window_mod.openExternalUrl(repo_open);
+        yy += row_h + 6;
+    }
+
+    // ⑤ 第三方库（与上面同一套列宽）
+    ui.renderer.hline(x + 12, yy - 3, ww - 24, ui.theme.panel_border);
+    yy += 6;
+    ui.label("第三方库：", x + 20, yy, ui.theme.text);
+    yy += row_h;
+    for (&about_items) |it| {
+        // **整行悬停变强调色**（三段一起），点击开对应仓库
+        const hovered = util.hitUI(ui, x + 16, yy - 2, ww - 32, row_h);
+        const col = if (hovered) ui.theme.accent else ui.theme.text_dim;
+        ui.label(it.name, x + 20, yy, if (hovered) ui.theme.accent else ui.theme.text);
+        ui.label(it.license, lic_x, yy, col);
+        ui.label(it.copyright, note_x, yy, col);
+        if (hovered and ui.mouse_pressed) window_mod.openExternalUrl(it.url);
+        yy += row_h;
+    }
+    return yy;
 }

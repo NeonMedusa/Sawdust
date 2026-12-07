@@ -1890,16 +1890,27 @@ pub const ExportOptionsWindow = struct {
 /// 导出尾音时长（秒）：内容末尾后再渲染这么久，让混响/延迟/释音自然衰减
 const export_tail_sec: u64 = 2;
 
-/// 帮助窗口（基本操作速查；工具栏“帮助”按钮打开）
+/// **版本号**（发布时只改这一行；关于页会显示它）。
+/// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`34.0.0`），
+/// 与这里的展示用版本是两个东西——发版时两处一起改。
+pub const app_version = "V34";
+
+/// 帮助窗口的**页面**（工具栏「帮助 ▾」下拉里选）
+pub const HelpPage = enum { shortcuts, about };
+
+/// 帮助窗口（快捷键速查 / 关于；工具栏“帮助 ▾”菜单打开，Esc 关闭）
 pub const HelpWindow = struct {
     open: bool = false,
+    /// 当前页：快捷键 / 关于
+    page: HelpPage = .shortcuts,
     x: i32 = 420,
     y: i32 = 110,
     w: i32 = 500,
-    /// 高度：**刚好装下全部内容（不用滚）** = 内容 596 + 标题栏 22 + 边框 1 + 1 余量。
-    /// 内容 = 顶 10 + 4 节×(6+21+1)=112 + 22 行×21=462 + 底 12。
-    /// 加/删帮助行时跟着算（装不下也不会丢内容：内容区可滚 + 右下角可拉）。
-    h: i32 = 620,
+    /// 高度（快捷键页）：**刚好装下**——
+    /// 内容 = 顶 10 + 3 节×(6+21+1)=84 + 20 行×21=420 + 底 12 = 526；再加标题栏 23 → 549，
+    /// 取 560 留几像素余量。**加/删帮助行时重算**（装不下也不会丢：内容区可滚 + 右下角可拉）。
+    /// 关于页的默认高度由 `openHelp` 改写（250，实测刚好一屏）。
+    h: i32 = 560,
     /// 内容滚动 + 总高（每帧布局后回写；滚动上限靠它）
     scroll: i32 = 0,
     content_h: i32 = 640,
@@ -2656,6 +2667,14 @@ pub const App = struct {
     /// “文件”按钮位置（绘制时由工具栏写入；主循环用于菜单定位）
     file_menu_x: i32 = 8,
     file_menu_w: i32 = 140,
+
+    /// “帮助 ▾”下拉（快捷键 / 关于）展开中
+    help_menu_open: bool = false,
+    /// 刚打开（帧内标记，同文件菜单——区分“打开菜单那一下”与展开后再点按钮）
+    help_menu_just_opened: bool = false,
+    /// “帮助”按钮位置（工具栏写入；主循环用于菜单定位）
+    help_menu_x: i32 = 8,
+    help_menu_w: i32 = 120,
 
     // ── 预设库（合成器音色；`data/presets/<插件类型>/`）──
     /// 数据根目录（启动时由 `preset.resolveDataRoot` 解析；相对或绝对路径）
@@ -6586,6 +6605,22 @@ pub const App = struct {
         self.media_win.scroll = 0;
         self.refreshMediaRelocate();
         self.bringToFront(&self.media_win.z);
+    }
+
+    /// 打开帮助窗（工具栏「帮助 ▾」菜单里的两项）——每页有自己的**默认尺寸**。
+    /// 关于页的宽度只是预估值：`view_help.draw` 会用实测的“三列自然宽”当**最小宽**
+    /// （保证最长的那行版权不换行、不裁字）；高度取“一屏装下不滚”的实测值。
+    pub fn openHelp(self: *App, page: HelpPage) void {
+        const hw = &self.help_win;
+        hw.open = true;
+        hw.page = page;
+        hw.scroll = 0;
+        hw.w = 520;
+        hw.h = switch (page) {
+            .shortcuts => 560,
+            .about => 250,
+        };
+        self.bringToFront(&hw.z);
     }
 
     /// 面板顶部的过滤切换（`[全部] [音频样式] [鼓组]`）：**纯视图操作**（不重建行 → 候选不丢）
@@ -12704,7 +12739,7 @@ pub const App = struct {
         return self.chrome_menu != null or // 面板标题栏折叠菜单（`▾`：自动化/预设/保存为…）
             self.rack.ctx_instrument != null or
             self.rack.ctx_vol != null or self.rack.ctx_pan != null or
-            self.file_menu_open or self.panels.ctx_pattern != null or self.panels.ctx_audio_style != null or
+            self.file_menu_open or self.help_menu_open or self.panels.ctx_pattern != null or self.panels.ctx_audio_style != null or
             self.panels.ctx_track != null or self.panels.ctx_bpm or
             self.preset_browser.open or
             // VST 参数行内 `自动化` 菜单 / 播放列表曲线行菜单：不遮就变成“点菜单 = 同时点到下面的内容”
@@ -17562,6 +17597,12 @@ test "app: menuIsOpen——每种菜单都必须计入（漏项会穿透下层�
     app.file_menu_open = true;
     try std.testing.expect(app.menuIsOpen());
     app.file_menu_open = false;
+
+    // 「帮助 ▾」下拉（快捷键 / 关于）——同文件菜单：不遮就会点到下层工具栏/内容
+    app.help_menu_open = true;
+    try std.testing.expect(app.menuIsOpen());
+    app.help_menu_open = false;
+    try std.testing.expect(!app.menuIsOpen());
 
     // 机架右键菜单（乐器 / **音量·声像旋钮**）
     app.rack.ctx_instrument = 0;
