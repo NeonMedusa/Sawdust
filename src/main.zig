@@ -723,6 +723,8 @@ pub fn main(init: std.process.Init) !u8 {
                             app.chrome_menu = null; // 面板标题栏的折叠菜单（最轻的弹层，先收它）
                         } else if (app.file_menu_open) {
                             app.file_menu_open = false;
+                        } else if (app.help_menu_open) {
+                            app.help_menu_open = false;
                         } else if (app.help_win.open) {
                             app.help_win.open = false;
                         } else if (app.settings_win.open) {
@@ -1166,6 +1168,7 @@ pub fn main(init: std.process.Init) !u8 {
             // 文件菜单：在 UI 之后、endFrame **之前**（endFrame 会清 mouse_pressed——
             // 放在之后则菜单永远收不到点击，实测“点菜单没反应”）
             if (app.file_menu_open) drawFileMenu(&ui, &app);
+            if (app.help_menu_open) drawHelpMenu(&ui, &app);
             // 样式右键菜单：同上（浮动窗口之后，否则会被盖住）
             if (app.panels.ctx_pattern != null) view_panels.drawPatternCtxMenu(&ui, &app);
             if (app.panels.ctx_audio_style != null) view_panels.drawAudioStyleCtxMenu(&ui, &app);
@@ -3217,21 +3220,28 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
     // 帧首：清“刚打开”标记（文件菜单；与机架下拉同一模式——必须逐帧做，
     // 否则“点按钮关闭”失效，且用 `ui.button` 的点击会被模态层屏蔽）
     util.menuFrameBegin(&app.file_menu_just_opened);
+    util.menuFrameBegin(&app.help_menu_just_opened);
     const menus = [_][]const u8{ "文件", "选项", "乐器", "混音台" };
     // 工具栏顺序（用户拍板）：文件 选项 帮助 插件 乐器 混音台——
     // 菜单数组维持原下标（`i` 参与动作分派），按**绘制序列**遍历：
-    // 255 = 帮助按钮、254 = 插件按钮（插在菜单之间的非菜单项）
+    // 255 = 帮助（**带下拉：快捷键 / 关于**）、254 = 插件按钮（插在菜单之间的非菜单项）
     const seq = [_]usize{ 0, 1, 255, 254, 2, 3 };
     for (seq) |si| {
         if (si == 255) {
-            // “帮助”按钮（无下拉）：单击**切换**帮助页可见性（同“乐器/混音台”）
+            // “帮助 ▾”下拉菜单（快捷键 / 关于）——与“文件”同一套展开/关闭逻辑
             const hw2: i32 = @as(i32, @intFromFloat(ui.font.measure("帮助"))) + 16;
-            if (app.help_win.open) {
-                if (ui.buttonEx(110, "帮助", x, by, hw2, bh, true)) app.help_win.open = false;
+            const active = app.help_menu_open or app.help_win.open;
+            if (active) {
+                if (ui.buttonEx(110, "帮助", x, by, hw2, bh, true)) {
+                    app.help_menu_open = false;
+                    app.help_win.open = false; // 再点按钮 = 全收起（菜单 + 窗口）
+                }
             } else if (ui.button(110, "帮助", x, by, hw2, bh)) {
-                app.help_win.open = true;
-                app.bringToFront(&app.help_win.z); // 刚打开：置顶
+                app.help_menu_open = true;
+                app.help_menu_just_opened = true; // 同文件菜单：打开那一下不立即关
             }
+            app.help_menu_x = x;
+            app.help_menu_w = @max(hw2 + 76, 132);
             x += hw2 + 2;
             continue;
         }
@@ -3495,6 +3505,50 @@ fn drawFileMenu(ui: *Ui, app: *App) void {
             6 => .export_wav,
             else => null,
         };
+    }
+}
+
+/// 「帮助 ▾」下拉菜单（快捷键 / 关于）——结构与 `drawFileMenu` 完全一致：
+/// 本函数只置状态（打开窗口），不弹对话框。
+fn drawHelpMenu(ui: *Ui, app: *App) void {
+    const items = [_]struct { label: []const u8, page: app_mod.HelpPage }{
+        .{ .label = "快捷键", .page = .shortcuts },
+        .{ .label = "关于", .page = .about },
+    };
+    const item_h: i32 = 22;
+    const menu_x = app.help_menu_x;
+    const menu_w = app.help_menu_w;
+    const menu_y = util.toolbar_h;
+    const menu_h: i32 = @intCast(items.len * @as(usize, @intCast(item_h)) + 4);
+
+    ui.renderer.fillRect(menu_x, menu_y, menu_w, menu_h, ui.theme.panel);
+    ui.renderer.strokeRect(menu_x, menu_y, menu_w, menu_h, ui.theme.accent);
+    ui.noteOverlayRect(menu_x, menu_y, menu_w, menu_h); // 遮挡插件子窗口
+
+    var activated: ?app_mod.HelpPage = null;
+    for (items, 0..) |it, ii| {
+        const iy = menu_y + 2 + @as(i32, @intCast(ii)) * item_h;
+        const hovered = util.inRect(ui.mouse_x, ui.mouse_y, menu_x + 1, iy, menu_w - 2, item_h);
+        if (hovered) {
+            ui.renderer.fillRect(menu_x + 1, iy, menu_w - 2, item_h, ui.theme.item_hover);
+            ui.cursor = .arrow;
+        }
+        // 当前页加个对勾提示（“这是你正在看的那一页”）
+        const cur = app.help_win.open and app.help_win.page == it.page;
+        if (cur) util.drawCheckMark(ui, menu_x + 6, iy + 6, 10, ui.theme.accent);
+        ui.label(it.label, menu_x + 22, iy + 3, if (cur) ui.theme.accent else ui.theme.text);
+        if (hovered and ui.mouse_pressed) activated = it.page;
+    }
+
+    // 点击外部关闭（同一套规则：打开菜单那一帧不关）
+    if (ui.mouse_pressed and !util.inRect(ui.mouse_x, ui.mouse_y, menu_x, menu_y, menu_w, menu_h)) {
+        const on_button = util.inRect(ui.mouse_x, ui.mouse_y, menu_x, 7, menu_w, 26);
+        if (!on_button or !app.help_menu_just_opened) app.help_menu_open = false;
+    }
+
+    if (activated) |page| {
+        app.help_menu_open = false;
+        app.openHelp(page);
     }
 }
 
