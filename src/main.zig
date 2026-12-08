@@ -6302,6 +6302,7 @@ test {
     _ = @import("ui_test.zig");
     _ = @import("view_missing.zig");
     _ = @import("view_wave.zig");
+    _ = @import("note_preview.zig"); // 跨桶长音的遍历去重（重合提亮的前提）
 }
 test "main: 编辑器遮挡矩形相交判定（插件子窗口隐藏用）" {
     try std.testing.expect(rectsOverlap(0, 0, 10, 10, 5, 5, 10, 10));

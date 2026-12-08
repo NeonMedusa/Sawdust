@@ -10,6 +10,46 @@ const r_mod = @import("render.zig");
 /// 注意两点：① 色相偏红/橙（绿分量高的浅黄压在偏蓝背景上会读成"发绿"）；② 亮度要明显低于
 /// 可闻音符的选中橙（`theme.note_selected` ≈ 228,150,40），否则两者太接近。
 const muted_selected_note: r_mod.Color = r_mod.rgb(150, 106, 56);
+
+// ───────────────────── 音符亮度：力度 + 重合（用户拍板）─────────────────────
+// 只调**亮度**（`r_mod.scaleRgb`，不动色相）——不用不透明度：
+// 本区背景不是纯黑、上面还有竖向网格线，半透明会把网格透出来（读成“发虚/禁用”而不是“力度小”）。
+
+/// 力度 → 明度：`vel_bright_lo..vel_bright_hi`（低力度区更敏感：^0.6）。
+/// `vel_bright_hi` 超过 1.0 会让最亮的音符比主题色更亮（各通道到 255 截顶，颜色会略微向白偏）；
+/// 重合提亮靠 `bright_max` 的头（需保持 `vel_bright_hi + overlap_bright_step <= bright_max`）。
+pub const vel_bright_lo: f32 = 0.5; // 力度 1 的亮度（太小会看不见）
+pub const vel_bright_hi: f32 = 1.1; // 力度 127 的亮度
+/// **两段音符水平重合**时，重合区域再亮多少（“多一层墨就亮一层”）
+pub const overlap_bright_step: f32 = 0.18;
+pub const bright_max: f32 = 1.35;
+
+/// 力度 → 明度查表（**comptime 生成**：上面常量一改就跟着变，运行时零 `pow`）。
+const vel_bright_lut: [128]f32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [128]f32 = undefined;
+    for (&t, 0..) |*slot, i| {
+        const vn: f32 = @as(f32, @floatFromInt(i)) / 127.0;
+        slot.* = vel_bright_lo + (vel_bright_hi - vel_bright_lo) * std.math.pow(f32, vn, 0.6);
+    }
+    break :blk t;
+};
+
+pub fn noteVelBrightness(velocity: i32) f32 {
+    return vel_bright_lut[@intCast(std.math.clamp(velocity, 0, 127))];
+}
+
+pub fn noteOverlapBrightness(base: f32) f32 {
+    return @min(bright_max, base + overlap_bright_step);
+}
+
+/// 两段水平区间 `[a0,a1)` / `[b0,b1)` 的交集（无交集 → null）
+pub fn spanOverlap(a0: i32, a1: i32, b0: i32, b1: i32) ?struct { x0: i32, x1: i32 } {
+    const x0 = @max(a0, b0);
+    const x1 = @min(a1, b1);
+    if (x1 <= x0) return null;
+    return .{ .x0 = x0, .x1 = x1 };
+}
 const Ui = @import("ui.zig").Ui;
 const Theme = @import("ui.zig").Theme;
 const App = @import("app.zig").App;
@@ -21,8 +61,7 @@ const view_lane = @import("view_lane.zig");
 const view_note_lane = @import("view_note_lane.zig");
 const KeyMode = @import("app.zig").KeyMode;
 
-/// 命中容差（像素）。
-///
+/// 命中容差（像素）。///
 /// **为什么需要**：窄音符（最细网格下仅 1 步）在低缩放下不足 1px，而“像素→步”的命中
 /// （`topmostNoteAt(pattern, instrument, pitch, step)`）要求步号**精确相等**——
 /// 小球能算出的步号在 zoom 1 时只能是 8 的倍数，于是 1 步音符 7/8 的位置
@@ -703,8 +742,10 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             const saved_notes = ui.renderer.pushClip(lane_x, lane_y, view_w, lane_h);
             defer ui.renderer.popClip(saved_notes);
             // 层级（与片段同规则，用户拍板）：按左端点升序绘制（越靠右越上层）；
-            // 左端相同 → 数组序。暂存下标表排序（见 `PianoState.draw_order`）。
+            // 左端相同 → 数组序。暂存下标表排序（见 `app.PianoState.draw_order`）。
             app.piano.draw_order.clearRetainingCapacity();
+            app.piano.visible_notes.clearRetainingCapacity();
+            @memset(&app.piano.visible_max_end, std.math.minInt(i32)); // 128×4B，忽略不计
             // **只收可见步域窗口内的候选**（桶索引定位）；层级排序仍按 (step, 数组序)
             const OrderCtx = struct { order: *std.ArrayListUnmanaged(usize), alloc: std.mem.Allocator };
             const octx = OrderCtx{ .order = &app.piano.draw_order, .alloc = app.allocator };
@@ -739,14 +780,49 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     ui.theme.note_selected
                 else
                     ui.theme.waveform;
-                ui.renderer.fillRect(nx, ny, nw, kh - 1, note_color);
+                // **力度 → 明度**（只动亮度、不动色相，所以上面的颜色语义不变）：大力更亮、小力更暗。
+                // 宽度 ≤2px 太细、看不出明暗差异 → 保持基色（不然窄音符只会显得“脏”）。
+                const base_bright = noteVelBrightness(n.velocity);
+                const shown_color = if (nw > 2) r_mod.scaleRgb(note_color, base_bright) else note_color;
+                ui.renderer.fillRect(nx, ny, nw, kh - 1, shown_color);
+                // **重合提亮**（用户拍板）：只跟**已经画过的**（= 层级更低的）同音高音符求交，
+                // 重叠那一段再亮一档（“多一层墨亮一层”；部分重叠也算）。
+                // 因为只认“下层”，上层音符自己的**颜色/描边/音名**天然盖住下层（用户要求）；
+                // 提亮段**上下各内缩 1px**：不覆盖自身描边，否则那段看着比其它音符“高”一节（实测反馈）。
+                const pitch_i: usize = @intCast(std.math.clamp(n.pitch, 0, 127));
+                if (kh > 3) {
+                    // 快路：该音高已画过的音符里连“最右端点”都没探进来 → 不可能有重合，不回扫
+                    if (app.piano.visible_max_end[pitch_i] > nx) {
+                        const drawn = app.piano.visible_notes.items;
+                        var jd = drawn.len;
+                        while (jd > 0) {
+                            jd -= 1;
+                            const lo = drawn[jd];
+                            if (lo.pitch != n.pitch) continue; // 只比同一音高行
+                            if (lo.ni == ni) continue; // 自身（防御：上游若重复返还同一音符，不应当成“重叠”）
+                            const ov = spanOverlap(nx, nx + nw, lo.x, lo.x + lo.w) orelse continue;
+                            const k = noteOverlapBrightness(@max(base_bright, lo.base));
+                            ui.renderer.fillRect(ov.x0, ny + 1, ov.x1 - ov.x0, kh - 3, r_mod.scaleRgb(note_color, k));
+                        }
+                    }
+                    // 收进本帧可见表（供**后面画的**上层音符求交提亮用；不提亮就不必收）
+                    app.piano.visible_notes.append(app.allocator, .{
+                        .ni = ni,
+                        .pitch = @intCast(pitch_i),
+                        .x = nx,
+                        .w = nw,
+                        .base = base_bright,
+                    }) catch {};
+                    app.piano.visible_max_end[pitch_i] = @max(app.piano.visible_max_end[pitch_i], nx + nw);
+                }
                 // 描边只在“不会被填充满”时才画：宽/高 ≤ 2px 时描边会完全
                 // 覆盖填充（1px 音符被灰色描边包成灰线——实测 bug）。
+                // **画在提亮之后**：把被提亮段盖住的自身左右边补回来。
                 if (nw > 2 and kh > 3) {
                     ui.renderer.strokeRect(nx, ny, nw, kh - 1, ui.theme.panel_border);
                 }
 
-                // 音高文字（空间足够时）：宽度 ≥ 文字宽+6，高 ≥ 10px
+                // 音高文字（空间足够时）：宽度 ≥ 文字宽+8，高 ≥ 10px
                 if (kh >= 10) {
                     var pbuf: [8]u8 = undefined;
                     const pname = model.pitchName(&pbuf, n.pitch);
@@ -755,6 +831,7 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                         // 行内**垂直居中**：用全 app 同一算法（键列/按钮同款）。
                         // 不用 `ui.label` 手算 ty——它假定文字高 10px，而字体
                         // 实际约 16px → 文字整体偏下（用户反馈实测）。
+                        // 画在本音符填充/提亮**之后** → 后画的上层音符会盖住下层音名（用户要求）。
                         ui.labelCentered(pname, nx + 4, ny, kh - 1, if (active) ui.theme.bg else r_mod.rgb(16, 18, 22));
                     }
                 }
@@ -1661,6 +1738,45 @@ pub fn keyRowStyle(theme: *const Theme, drum: bool, black: bool, pressed: bool, 
             .{ .bg = theme.bg, .text = theme.text_dim };
     }
     return .{ .bg = if (black) theme.key_black else theme.key_white, .text = theme.key_label };
+}
+
+test "pianoroll: 音符亮度——力度单调、重合再亮一档且封顶" {
+    // 查表端点跟着常量走；越界夹进来不 panic
+    try std.testing.expectApproxEqAbs(vel_bright_lo, noteVelBrightness(0), 1e-6);
+    try std.testing.expectApproxEqAbs(vel_bright_hi, noteVelBrightness(127), 1e-6);
+    try std.testing.expectEqual(noteVelBrightness(0), noteVelBrightness(-20));
+    try std.testing.expectEqual(noteVelBrightness(127), noteVelBrightness(999));
+    // 在 `vel_bright_lo..vel_bright_hi` 之间、单调不减
+    var prev = noteVelBrightness(0);
+    var v: i32 = 1;
+    while (v <= 127) : (v += 1) {
+        const cur = noteVelBrightness(v);
+        try std.testing.expect(cur >= prev);
+        prev = cur;
+    }
+    // 单层最大亮度必须**低于**总封顶 —— 否则重合就没有“更亮”的余量
+    try std.testing.expect(noteVelBrightness(127) < bright_max);
+    // 重合 → 再亮一档；已到顶则不再加
+    const b = noteVelBrightness(100);
+    try std.testing.expect(noteOverlapBrightness(b) > b);
+    try std.testing.expectEqual(bright_max, noteOverlapBrightness(bright_max));
+}
+
+test "pianoroll: 水平区间求交——部分重叠/包含/错开" {
+    const a = spanOverlap(10, 20, 15, 30) orelse return error.NoOverlap;
+    try std.testing.expectEqual(@as(i32, 15), a.x0);
+    try std.testing.expectEqual(@as(i32, 20), a.x1);
+    // 完全包含（同长度完全重叠也属于这一种）
+    const b = spanOverlap(10, 40, 20, 30) orelse return error.NoOverlap;
+    try std.testing.expectEqual(@as(i32, 20), b.x0);
+    try std.testing.expectEqual(@as(i32, 30), b.x1);
+    // 相等区间
+    const c = spanOverlap(10, 20, 10, 20) orelse return error.NoOverlap;
+    try std.testing.expectEqual(@as(i32, 10), c.x0);
+    try std.testing.expectEqual(@as(i32, 20), c.x1);
+    // 错开（含贴边相接）→ 无交集
+    try std.testing.expect(spanOverlap(10, 20, 20, 30) == null);
+    try std.testing.expect(spanOverlap(10, 20, 30, 40) == null);
 }
 
 test "pianoroll: 键列配色——鼓组模式不用钢琴黑白键（修白底亮字对比度）" {
