@@ -2497,6 +2497,22 @@ X11 侧没有这个消息，靠 `RESOURCE_MANAGER` / `_XSETTINGS_SETTINGS` 的 `
   **未钳制值**，钳制靠下一帧的 `clampWindow`；若先拖完再取，内容用未钳制坐标、
   外壳用钳制前坐标 → **窗口贴边停住，里面的内容还在跟着鼠标跑**（媒体面板实测）。
 
+## 删/改字段时：`removed_fields` / `changed_fields` 登记**没运行时校验**，但没登记就是“打不开别人的档”
+
+- 背景：v13 把 v12 的 `*_rel` 删了（与锚点表的 `project` 项重复）。当时误以为 **v12 未发布**，
+  所以连 `removed_fields` 都没登——结果**用户的 V34 工程全部打不开**（`CorruptProject`，
+  报在 `SavedDrumLayer.synth` / `SavedInstrument.sf2_path`… 这类“后面才出现的字段”上）。
+  实际上 **v12 就是 V34 正式发布版的格式**（`binary_version = 12` 是 V34 引入的）。
+- 修法：给三个真 v12 字段加 `removed_fields`（`added_in=12 / removed_in=13`）：
+  `SavedDrumLayer.asset_path_rel`（before `fp`）、`SavedAudioStyle.path_rel`（before `name_custom`）、
+  `SavedInstrument.sf2_path_rel`（before `kit`）；`binReadRemoved` 新增“字符串只跳过不分配”分支。
+- **自己又踩了一次的坑**：第一版把 v13 开发期才存在的 `plugin_path_rel` 也当成 v12 字段登了 →
+  读 v12 时**多跳一个字符串** → 错位更靠后（从 `synth` 变成 `sf2_path`）。
+  → 新守卫测试 `persist: v12（V34）媒体字段清单——removed_fields 必须刚好补上……`：
+  硬编码 v12 字段清单，**多登少登都报错**。
+- 心得：**“未发布”不能靠记忆断言**——先在旧 exe / 旧档上验一遍（`Sawdust.exe --check-save=<档>`），
+  再动字段。代价：v12 的 `*_rel` **值被丢弃**（只剩绝对路径；失效则进重定位面板）。
+
 ## 锚片段是**值快照**：改任何片段几何都必须 `anchorFollow`
 
 - `piano.origin` 存的是片段的**值副本**；`patOriginClip()` 用 `(track,start,len,offset,pattern)`
