@@ -1459,14 +1459,16 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     // ── 中键拖动：平移视口（抓画布：内容跟手；标尺/轨道区均可起手）──
     {
         const pl = &app.playlist;
-        if (!pl.nav_active and ui.mouse_middle_pressed and
-            util.hitUI(ui, lane_x, ruler_y, view_w, tracks_y + tracks_h - ruler_y))
-        {
+        // 自动化曲线区也算起手区（与轨迹区共用 `scroll_x`/`zoom`）；在那里起手只平移时间轴
+        const in_tracks = util.hitUI(ui, lane_x, ruler_y, view_w, tracks_y + tracks_h - ruler_y);
+        const in_auto = auto_h >= 48 and util.hitUI(ui, main_x, lay.panel_y, @max(1, x + w - main_x), auto_h);
+        if (!pl.nav_active and ui.mouse_middle_pressed and (in_tracks or in_auto)) {
             pl.nav_active = true;
             pl.nav_mx = ui.mouse_x;
             pl.nav_my = ui.mouse_y;
             pl.nav_scroll_x0 = pl.scroll_x;
             pl.nav_scroll_y0 = pl.scroll;
+            pl.nav_h_only = in_auto and !in_tracks; // 曲线区里不能拿纵向去滚轨道
         }
         if (pl.nav_active) {
             if (!ui.mouse_middle_down) {
@@ -1478,7 +1480,7 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 // 屏幕位移 → 内容像素（/zoom）——“鼠标移 1px、内容移 1px”的 1:1
                 const dx_c = util.screenToContentPx(ui.mouse_x - pl.nav_mx, pl.zoom);
                 pl.scroll_x = std.math.clamp(pl.nav_scroll_x0 - dx_c, 0, 1 << 30);
-                pl.scroll = std.math.clamp(pl.nav_scroll_y0 - (ui.mouse_y - pl.nav_my), 0, 1 << 30);
+                if (!pl.nav_h_only) pl.scroll = std.math.clamp(pl.nav_scroll_y0 - (ui.mouse_y - pl.nav_my), 0, 1 << 30);
             }
         }
     }
