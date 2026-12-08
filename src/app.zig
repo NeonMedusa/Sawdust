@@ -1225,6 +1225,15 @@ pub const PlaylistState = struct {
     /// 叠放轮换：上一次按下命中的片段（双击打开用它——第一次按下的那个；
     /// 第二次按下时命中的可能已被轮换换人）
     prev_click_clip: ?usize = null,
+
+    // ── “放置片段”的 last-clip 记忆（与钢琴窗 `last_note_*` 同思路）──
+    /// 上次点击/拉动的**样式片段**长度（null = 还没有过）
+    last_clip_len: ?i32 = null,
+    /// 那个片段的“端点被拉过”标志（随长度一起复制给新片段）
+    last_clip_trimmed: bool = false,
+    /// **最近一次操作是“点片段”**（true）还是“在样式栏点样式”（false）——
+    /// 点为“样式”时放置片段用**内容长度**（当前行为）；否则沿用 last-clip
+    use_last_clip_for_place: bool = false,
     /// 绘制排序暂存（层序下标表；跨帧复用）
     draw_order: std.ArrayListUnmanaged(usize) = .empty,
 
@@ -1291,6 +1300,13 @@ pub const PlaylistState = struct {
     row_marquee: bool = false,
     /// 行框选起始轨道（按下时）
     row_marquee_track0: i32 = 0,
+
+    /// 清空“放置片段”的记忆（新建/打开工程时调：旧记忆属于上一个工程）
+    pub fn clearPlaceMemory(self: *PlaylistState) void {
+        self.last_clip_len = null;
+        self.last_clip_trimmed = false;
+        self.use_last_clip_for_place = false;
+    }
 };
 
 /// 钢琴卷帘视图状态
@@ -2742,6 +2758,8 @@ pub const App = struct {
     kit_reset: bool = false,
     /// 鼓组池删除位移日志（removeInstrument 记录 idx；帧末按序重放左移）
     kit_shift_log: std.ArrayListUnmanaged(usize) = .empty,
+    /// 片段自动加长挂起（音符一变就置位；帧末 `pollClipAutoGrow` 一趟处理）
+    clip_grow_pending: bool = true,
     /// 音频资产池（会话存活；工程切换时统一释放）
     /// ⚠️ **指针稳定**：元素是 `*AudioAsset`，资产本体单独分配——
     /// 播放表（音频线程）里存的是 `&asset.data`，池子扩容绝不能让它悬空。
@@ -3133,6 +3151,48 @@ pub const App = struct {
     pub fn touchNotes(self: *App) void {
         self.notes_ver +%= 1;
         self.snap_dirty = true;
+        // “端点没被拉过”的片段长度是**派生的** → 音符一变就重新算（帧末一趟，见
+        // `pollClipAutoGrow`；只加长不缩短，所以不会和撤销/移动打架）。
+        self.clip_grow_pending = true;
+    }
+
+    /// 端点未拉过的片段**随音符自动加长**（帧末一趟；向上取整到小节）。
+    /// 规则：`len = max(现长, 内容长度(ceil 到小节) − offset)` —— **只加长不缩短**：
+    /// 删音符/撤销不会把用户看到过的片段又神奇地缩短。
+    /// 音频片段、以及用户拉过端点的片段（`edges_trimmed`）不动。
+    pub fn pollClipAutoGrow(self: *App) void {
+        if (!self.clip_grow_pending) return;
+        self.clip_grow_pending = false;
+        if (self.clips.items.len == 0) return;
+        // 每个样式的“内容长度（ceil 到小节）”只算一次（小栈缓存；样式不多）
+        const Entry = struct { pat: i32, len: i32 };
+        var cache: [64]Entry = undefined;
+        var nc: usize = 0;
+        var grew = false;
+        for (self.clips.items) |*c| {
+            if (c.isAudio() or c.edges_trimmed) continue;
+            const content_len = blk: {
+                for (cache[0..nc]) |e| {
+                    if (e.pat == c.pattern) break :blk e.len;
+                }
+                const v = self.patternEffectiveLen(c.pattern);
+                if (nc < cache.len) {
+                    cache[nc] = .{ .pat = c.pattern, .len = v };
+                    nc += 1;
+                }
+                break :blk v;
+            };
+            const want = content_len - c.offset;
+            if (want > c.len) {
+                const before = c.*;
+                c.len = want;
+                // **锚快照跟着长**：`piano.origin` 是值副本，不同步的话
+                // `patOriginClip` 匹配不到 → 白环/窗外暗区掉到“该样式最左片段”（用户实测 bug）。
+                self.anchorFollow(before, c.*);
+                grew = true;
+            }
+        }
+        if (grew) self.dirty = true;
     }
 
     /// 重建/复用**桶索引**（`pattern` = 样式；桶里含该样式的**所有乐器**音符）。
@@ -3509,6 +3569,7 @@ pub const App = struct {
                     c.start = ns;
                     c.len = nl;
                     c.offset = no;
+                    c.markLenEdited(); // 用户拉了端点 → 长度不再是派生的
                     self.anchorFollow(before, c.*); // 锚在组里 → 跟着拉伸
                     changed = true;
                 }
@@ -3516,6 +3577,7 @@ pub const App = struct {
                 if (new_len != c.len) {
                     const before = c.*;
                     c.len = new_len;
+                    c.markLenEdited(); // 用户拉了端点 → 长度不再是派生的
                     self.anchorFollow(before, c.*);
                     changed = true;
                 }
@@ -3599,6 +3661,7 @@ pub const App = struct {
             const before = c.*;
             c.start = q.start;
             c.len = q.len; // `offset` / `trim_start` 不动：左端与内容的映射保持不变
+            c.markLenEdited(); // 用户显式量化了长度 → 不再随音符自动加长
             self.anchorFollow(before, c.*); // 锚在选区里 → 跟着走
             n += 1;
         }
@@ -11231,6 +11294,7 @@ pub const App = struct {
         // 音符清空；片段：样式 1 在 Track 1 最左（长度 = 样式有效长度）
         self.notes.clearRetainingCapacity();
         self.clips.clearRetainingCapacity();
+        self.playlist.clearPlaceMemory(); // 旧记忆属于上一个工程
         const len = self.patternEffectiveLen(0);
         self.clips.append(self.allocator, .{ .track = 0, .start = 0, .len = len, .pattern = 0 }) catch {};
         // 乐器：重建为 1 个减法合成器（removeInstrument 会退役旧指针——音频安全）
@@ -13112,7 +13176,7 @@ pub const App = struct {
         const clips = try alloc.alloc(persist.SavedClip, self.clips.items.len);
         errdefer alloc.free(clips);
         for (self.clips.items, 0..) |c, i| {
-            clips[i] = .{ .track = c.track, .start = c.start, .len = c.len, .pattern = c.pattern, .offset = c.offset, .audio_style = c.audio_style, .trim_start = c.trim_start, .trim_len = c.trim_len, .muted = c.muted };
+            clips[i] = .{ .track = c.track, .start = c.start, .len = c.len, .pattern = c.pattern, .offset = c.offset, .audio_style = c.audio_style, .trim_start = c.trim_start, .trim_len = c.trim_len, .muted = c.muted, .edges_trimmed = c.edges_trimmed };
         }
         const notes = try alloc.alloc(persist.SavedNote, self.notes.items.len);
         errdefer alloc.free(notes);
@@ -13433,7 +13497,7 @@ pub const App = struct {
     /// 阶段 3：其余内宇（片段/音符/乐器/全局设置；毫秒级）
     fn importProjectBody(self: *App, p: persist.Project) void {
         for (p.clips) |c| {
-            self.addClip(.{ .track = c.track, .start = c.start, .len = c.len, .pattern = c.pattern, .offset = c.offset, .audio_style = c.audio_style, .trim_start = c.trim_start, .trim_len = c.trim_len, .muted = c.muted });
+            self.addClip(.{ .track = c.track, .start = c.start, .len = c.len, .pattern = c.pattern, .offset = c.offset, .audio_style = c.audio_style, .trim_start = c.trim_start, .trim_len = c.trim_len, .muted = c.muted, .edges_trimmed = c.edges_trimmed });
         }
         // 容错：片段引用了不存在的音频样式（手工改档/旧 bug）→ 丢弃，避免“隐形空片段”
         {
@@ -13516,6 +13580,7 @@ pub const App = struct {
         self.sel.pattern = 0;
         self.sel.track = 0;
         self.playlist.scroll = 0; // 悬空/滚动位置不带入新工程
+        self.playlist.clearPlaceMemory(); // 同上：旧记忆不带入新工程
         self.sel.instrument = if (self.instruments.items.len > 0) 0 else -1;
         self.playback.song_step = 0;
         self.playback.piano_step = 0;
@@ -13967,6 +14032,36 @@ pub const App = struct {
             self.pat_end_pattern = pattern;
         }
         return self.pat_end_value;
+    }
+
+    /// 放置片段时的默认**长度 + “端点拉过”标志**（用户拍板）：
+    /// - 最近一次操作是“在样式栏点样式” → 用**内容长度**（向上取整到小节）、标志 false（现状）；
+    /// - 否则（最近点/拉过某片段）→ 用那个片段的长度与标志（last-clip 语义，同 `last_note_*`）；
+    /// - 两者都没有（首次）→ 内容长度 + false。
+    pub const PlaceClipDefaults = struct { len: i32, trimmed: bool };
+    pub fn clipPlaceDefaults(self: *const App, pattern: i32) PlaceClipDefaults {
+        // last-clip 优先（最近点/拉过片段）——命中就不必扫音符算内容长度
+        if (self.playlist.use_last_clip_for_place) {
+            if (self.playlist.last_clip_len) |l| {
+                return .{ .len = @max(1, l), .trimmed = self.playlist.last_clip_trimmed };
+            }
+        }
+        return .{ .len = self.patternEffectiveLen(pattern), .trimmed = false };
+    }
+
+    /// 记下“放置片段”的 last-clip 记忆（点/拉片段时调），并放弃“显式选样式”状态。
+    /// 音频片段不参与（它的“边”是裁切，不是长度语义）。
+    pub fn rememberClipForPlace(self: *App, c: model.Clip) void {
+        if (c.isAudio()) return;
+        self.playlist.last_clip_len = c.len;
+        self.playlist.last_clip_trimmed = c.edges_trimmed;
+        self.playlist.use_last_clip_for_place = true;
+    }
+
+    /// **显式选了样式**（点样式行 / 点“添加样式”/ 双击样式）→
+    /// 下次放置片段用**内容长度 + 未拉过**（而不是 last-clip 记忆）
+    pub fn pickPatternForPlace(self: *App) void {
+        self.playlist.use_last_clip_for_place = false;
     }
 
     /// 指定样式的**有效长度**（步）：按拍号向上取整到小节倍数，至少 1 小节。
@@ -19108,6 +19203,134 @@ test "app: 片段批量拉伸——全组同步（缩到组内最短片段 = 1 �
     try std.testing.expectEqual(@as(usize, 2), app.cloneSelectedClipsRight());
     try std.testing.expectEqual(@as(i32, 120), app.clips.items[4].start);
     try std.testing.expectEqual(@as(i32, 168), app.clips.items[5].start);
+}
+
+test "app: 片段自动加长——端点未拉过的随音符长（取整到小节），拉过的/音频片段不动" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const spb: i32 = app.steps_per_bar; // 4/4 → 3840（U=3840）
+
+    // A：未拉过（长度派生）—— 1 小节；B：拉过 —— 1 小节；C：音频片段
+    app.addClip(.{ .track = 0, .start = 0, .len = spb, .pattern = 0 });
+    app.addClip(.{ .track = 1, .start = 0, .len = spb, .pattern = 0, .edges_trimmed = true });
+    app.addClip(.{ .track = 2, .start = 0, .len = spb, .pattern = 0, .audio_style = 0 });
+
+    // 在 1.5 小节处放一个音符 → 内容 2 小节（ceil）→ A 加到 2 小节；B/C 不动
+    app.addNote(.{ .step = spb + @divTrunc(spb, 2), .len = 10, .pitch = 60, .pattern = 0 });
+    app.pollClipAutoGrow();
+    try std.testing.expectEqual(spb * 2, app.clips.items[0].len);
+    try std.testing.expectEqual(spb, app.clips.items[1].len);
+    try std.testing.expectEqual(spb, app.clips.items[2].len);
+
+    // **只加长不缩短**：删掉音符后再跑一轮 → 仍是 2 小节
+    app.notes.clearRetainingCapacity();
+    app.touchNotes();
+    app.pollClipAutoGrow();
+    try std.testing.expectEqual(spb * 2, app.clips.items[0].len);
+
+    // `offset` 计入：3 小节的内容、offset = 1 小节 → 只需 2 小节
+    app.clips.items[0].offset = spb;
+    app.clips.items[0].len = 1;
+    app.addNote(.{ .step = spb * 3 - 1, .len = 1, .pitch = 60, .pattern = 0 });
+    app.touchNotes();
+    app.pollClipAutoGrow();
+    try std.testing.expectEqual(spb * 2, app.clips.items[0].len);
+}
+
+test "app: 放置片段默认——last-clip 记忆；显式选样式则回到内容长度" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const spb: i32 = app.steps_per_bar;
+
+    // 内容 1.5 小节 → 内容长度 = 2 小节
+    app.addNote(.{ .step = spb + @divTrunc(spb, 2), .len = 1, .pitch = 60, .pattern = 0 });
+    // ① 首次：内容长度 + 未拉过
+    var d = app.clipPlaceDefaults(0);
+    try std.testing.expectEqual(spb * 2, d.len);
+    try std.testing.expect(!d.trimmed);
+    // ② 点/拉过某个片段（7 小节，拉过端点）→ 沿用它的长度与标志
+    app.rememberClipForPlace(.{ .track = 0, .start = 0, .len = spb * 7, .pattern = 0, .edges_trimmed = true });
+    d = app.clipPlaceDefaults(0);
+    try std.testing.expectEqual(spb * 7, d.len);
+    try std.testing.expect(d.trimmed);
+    // ③ 之后在样式栏显式点样式 → 回到“内容长度 + 未拉过”（现状行为）
+    app.pickPatternForPlace();
+    d = app.clipPlaceDefaults(0);
+    try std.testing.expectEqual(spb * 2, d.len);
+    try std.testing.expect(!d.trimmed);
+    // ④ 音频片段不进记忆（先清空再试）
+    app.playlist.clearPlaceMemory();
+    app.rememberClipForPlace(.{ .track = 0, .start = 0, .len = spb * 9, .pattern = 0, .audio_style = 0 });
+    try std.testing.expectEqual(@as(?i32, null), app.playlist.last_clip_len);
+
+    // ⑤ “添加样式”= 同一点击语义：新样式是空的 → 内容长度 = 至少 1 小节、未拉过
+    const ni = app.addPattern();
+    try std.testing.expect(ni >= 0);
+    app.sel.pattern = ni;
+    app.pickPatternForPlace();
+    const d2 = app.clipPlaceDefaults(ni);
+    try std.testing.expectEqual(spb, d2.len);
+    try std.testing.expect(!d2.trimmed);
+
+    // ⑥ 内容末尾装**音符尾部**（不是音符起点）：最后那个音符尾巴跨过小节线 → 取下一小节。
+    //   取整算的是 `step + len`（否则尾巴会被片段窗口裁掉听不到）——
+    //   用户看到“多一小节”时先看尾巴是否真的越线了。
+}
+
+test "app: 片段内容末尾按**音符尾部**取整（尾巴越线 → 下一小节，压线 → 不膨胀）" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const spb: i32 = app.steps_per_bar;
+    // 起点在最后一格、长度 = 一小节 → 尾巴伸进第 2 小节 → 有效长度 2 小节
+    app.addNote(.{ .step = spb - 240, .len = spb, .pitch = 60, .pattern = 0 });
+    try std.testing.expectEqual(spb * 2, app.clipPlaceDefaults(0).len);
+    // 而尾巴**刚好落在**小节线上 → 仍是 1 小节（不膨胀）
+    app.notes.clearRetainingCapacity();
+    app.addNote(.{ .step = spb - 240, .len = 240, .pitch = 60, .pattern = 0 });
+    try std.testing.expectEqual(spb, app.clipPlaceDefaults(0).len);
+}
+
+test "app: 片段自动加长时锚快照跟着长（暗区/白环不掉到最左片段）" {
+    // 用户实测：双击右边那个“未拉过”的片段写窗外音符 → 暗区回缩、白环跑到最左片段。
+    // 根因：加长只改了模型，`piano.origin` 快照（值副本）还是旧 len → `patOriginClip`
+    // 匹配不到 → 退化到“该样式最左片段”。
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    const spb: i32 = app.steps_per_bar;
+
+    // 左：4 小节（拉过端点 → 不参与加长）；右：1 小节（未拉过）
+    app.addClip(.{ .track = 0, .start = 0, .len = spb * 4, .pattern = 0, .edges_trimmed = true });
+    app.addClip(.{ .track = 0, .start = spb * 4, .len = spb, .pattern = 0 });
+    // 双击右侧片段 → 锚 = 它（`openPiano` 的行为）
+    app.sel.pattern = 0;
+    app.piano.pattern = 0;
+    app.piano.origin = app.clips.items[1];
+
+    // 在 1.5 小节处写音符（= 窗外的本地步）→ 内容 2 小节 → 右侧片段长到 2 小节
+    app.addNote(.{ .step = spb + @divTrunc(spb, 2), .len = 10, .pitch = 60, .pattern = 0 });
+    app.pollClipAutoGrow();
+    try std.testing.expectEqual(spb * 2, app.clips.items[1].len);
+    // 锚快照必须跟着（否则白环/暗区掉到最左）
+    try std.testing.expectEqual(@as(?i32, spb * 2), if (app.piano.origin) |o| o.len else null);
+    const o = app.patOriginClip() orelse return error.NoAnchor;
+    try std.testing.expectEqual(spb * 4, o.start); // ← 仍是右边那个，不是最左
+    try std.testing.expectEqual(spb * 2, o.len);
 }
 
 test "app: 片段批量操作——框选删除 + 批量移动（幂等、轨道钳制）" {

@@ -1270,6 +1270,7 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
         app.pollGestureHistory();
+        app.pollClipAutoGrow(); // 端点未拉过的片段随音符自动加长（帧末一趟）
         app.pollCapacityReclaim();
         app.pollSnapshotRebuild(); // pull 模型：内容指纹门控的快照重建/发布
 

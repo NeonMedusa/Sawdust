@@ -27,7 +27,7 @@
 | **v10** | 纯新增：`SavedInstrument.pitch`（弯音位置） | v9 档：不读（取默认 0.5） |
 | **v11** | `SavedInstrument.bend_range` / `name_custom` + **SF2 字段**（`sf2_path`/`sf2_bank`/`sf2_program`/`sf2_sig`） | v10 档：不读（取默认）——**漏登就整档错位**（实测：真实 v10 工程打不开） |
 | **v12** | **媒体定位**：`SavedAudioStyle.fp/file_bytes/dur_ms/name_custom`、`SavedDrumLayer.fp/file_bytes/dur_ms`（+ 当时还有 `*_rel` 相对字段，**v13 已删**） | v11 及以前：这些字段跳过 → `fp = 0`、`file_bytes = 0`、`dur_ms = 0`（不参与指纹/尺寸/时长匹配）、`name_custom = false`（会随换文件自动改名）；旧档 `path` 若是相对路径 → 读取时当 project 相对项拼 base_dir。**无需迁移函数**（值域没变，只是多一种写法） |
-| **v13（当前）** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **删 `view_lane.Unit.db`**（后面成员序号前移） | ① v12 及以前：锚点字段跳过 → 空表；v12 的 `*_rel` 被删 → **开发期 v12 档会读失败**（v13 未发布，按纪律不管）；② v12 及以前：`display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1） |
+| **v13（当前）** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **`SavedClip.edges_trimmed`**（片段左右端点是否被用户拉过 → 端点未拉过的随音符自动加长）；③ **删 `view_lane.Unit.db`**（后面成员序号前移） | ① v12 及以前：锚点字段跳过 → 空表；v12 的 `*_rel` 被删 → **开发期 v12 档会读失败**（v13 未发布，按纪律不管）；② `edges_trimmed` 缺失 → false（= 长度派生，与旧行为一致）；③ `display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1） |
 
 > **v9 已随正式版发布 → 格式冻结**。旧档已经在用户手上，所以：
 > - **只加字段**（旧档填默认）→ 仍旧登记 `introducedVersion = 9`，不必抬版；
@@ -627,7 +627,13 @@ pub const SavedPathAnchor = struct { base: u8, rel: []const u8 };
   （便携/dev 模式）先用 CWD 归一成绝对（`absBaseFor`）。
 - 分发约定（写进 `docs/drumkit.md`）：**把 zip 里的 `samples/` 解到 `data/` 下**。
 
-### 2. 删掉 `view_lane.Unit.db`（**值迁移**，不是字段增删）
+### 2. `SavedClip.edges_trimmed`（新增字段）
+
+片段“左右端点是否被用户拉过”：false（默认）= 长度**派生**，钢琴窗里放音符时片段
+自动加长（向上取整到小节，只加长不缩短）；true = 用户手动定长，不再自动加长。
+放置新片段时的默认长度见 `docs/drag-snap.md` §10（last-clip 语义）。
+
+### 3. 删掉 `view_lane.Unit.db`（**值迁移**，不是字段增删）
 
 - `Unit` 的序号就是存档里的 `SavedLane.display_unit` 值；`db` 原本在**中间**：
   `percent=0 midi=1 db=2 bpm=3 pan=4 semitone=5 semitone_range=6`。
