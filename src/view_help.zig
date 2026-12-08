@@ -39,6 +39,7 @@ const rows = [_]Row{
     .{ .sec = true, .key = "选择与编辑", .desc = "" },
     .{ .sec = false, .key = "Ctrl + 左键拖动", .desc = "框选音符 / 片段" },
     .{ .sec = false, .key = "Ctrl + Shift + 左键拖动", .desc = "追加到选区" },
+    .{ .sec = false, .key = "Ctrl + Shift + 右键拖动", .desc = "从选区中剔除" },
     .{ .sec = false, .key = "Ctrl + A", .desc = "全选" },
     .{ .sec = false, .key = "Delete", .desc = "删除选中内容" },
     .{ .sec = false, .key = "Ctrl + B", .desc = "克隆选中内容" },

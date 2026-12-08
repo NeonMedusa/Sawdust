@@ -8,6 +8,8 @@ const model = @import("model.zig");
 const note_preview = @import("note_preview.zig");
 const util = @import("view_util.zig");
 const view_lane = @import("view_lane.zig");
+const MarqueeMode = @import("app.zig").MarqueeMode;
+const marqueeSelected = @import("app.zig").marqueeSelected;
 
 /// 片段在轨道内容区的绘制矩形（x / 宽；屏幕像素，含 zoom 换算）。
 /// **边缘与格子对齐**（不缩进）；起点/终点各自取整 → 并排片段严格相接、无 1px 缝。
@@ -497,7 +499,10 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     app.commitHistory(if (!muted) "静音轨道" else "取消静音轨道");
                 }
                 // 右键轨道头 → 重命名/清空菜单（位置快照；与样式右键同一模式）
-                if (in_row and ui.mouse_right_pressed and util.inRect(ui.mouse_x, ui.mouse_y, main_x, ty, header_w, track_h)) {
+                // Ctrl+Shift+右键 是“框选剔除”（也允许从轨道名列起手）→ 不弹菜单
+                if (in_row and ui.mouse_right_pressed and !(ui.mods_ctrl and ui.mods_shift) and
+                    util.inRect(ui.mouse_x, ui.mouse_y, main_x, ty, header_w, track_h))
+                {
                     app.panels.ctx_track = i;
                     app.panels.ctx_trk_x = ui.mouse_x;
                     app.panels.ctx_trk_y = ui.mouse_y;
@@ -785,13 +790,15 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             }
         }
 
-        // 框选矩形（半透明填充 + 描边；画在片段之上；裁剪到轨道内容区）
+        // 框选矩形（半透明填充 + 描边；画在片段之上；裁剪到轨道内容区）。
+        // **剔除框选用偏红色**：一眼看出这次是“减”而不是“加”
         if (app.playlist.marquee_active) {
             const mx0 = @min(app.playlist.marquee_x0, ui.mouse_x);
             const mx1 = @max(app.playlist.marquee_x0, ui.mouse_x);
             const my0 = @min(app.playlist.marquee_y0, ui.mouse_y);
             const my1 = @max(app.playlist.marquee_y0, ui.mouse_y);
-            const fill = (@as(u32, 40) << 24) | (ui.theme.accent & 0x00FFFFFF);
+            const band: r_mod.Color = if (app.playlist.marquee_mode == .sub) r_mod.rgb(230, 96, 84) else ui.theme.accent;
+            const fill = (@as(u32, 40) << 24) | (band & 0x00FFFFFF);
             if (app.playlist.row_marquee) {
                 // 按行框选：**横跨整个内容区**的行带（轨道行范围；当前行 = 鼠标所在行）
                 const cur_track: i32 = @divFloor(ui.mouse_y - tracks_y + app.playlist.scroll, track_h);
@@ -800,10 +807,10 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 const ry0 = tracks_y + t0 * track_h - app.playlist.scroll;
                 const rh = (t1 - t0 + 1) * track_h;
                 ui.renderer.fillRect(lane_x, ry0, view_w, rh, fill);
-                ui.renderer.strokeRect(lane_x, ry0, view_w, rh, ui.theme.accent);
+                ui.renderer.strokeRect(lane_x, ry0, view_w, rh, band);
             } else {
                 ui.renderer.fillRect(mx0, my0, mx1 - mx0, my1 - my0, fill);
-                ui.renderer.strokeRect(mx0, my0, mx1 - mx0, my1 - my0, ui.theme.accent);
+                ui.renderer.strokeRect(mx0, my0, mx1 - mx0, my1 - my0, band);
             }
         }
     }
@@ -922,10 +929,10 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     const snap_step: i32 = @max(0, model.snapRound(step_i, snap_steps));
     const valid_track = track_i >= 0 and track_i < rows_draw;
 
-    // ── 框选（Ctrl+左键拖；Ctrl+Shift = 追加）——片段──
+    // ── 框选（Ctrl+左键拖 = 替换；Ctrl+Shift+左键拖 = 追加；**Ctrl+Shift+右键拖 = 剔除**）——片段──
     // **按行框选**：起点在**轨道名列**时切换成“整行选择”（垂直拖选轨道行、水平不限）
     // Ctrl+Shift+**单击片段** = 切换选中（未选中 → 加入；已选中 → 剔除）——
-    // 本次按下不再启动框选（与钢琴卷帘同语义）。
+    // 本次左键按下不再启动框选（与钢琴卷帘同语义）。
     var toggle_consumed = false;
     if (ui.mods_ctrl and ui.mods_shift and ui.mouse_pressed and ui.active_id == 0 and in_lane and valid_track) {
         if (model.topmostClipAt(app.clips.items, track_i, step_i)) |ci| {
@@ -933,60 +940,72 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             toggle_consumed = true;
         }
     }
-    if (ui.mods_ctrl and ui.mouse_pressed and ui.active_id == 0 and !toggle_consumed) {
-        const in_header = ui.hitRect(main_x, tracks_y, header_w, tracks_h);
-        if (in_lane or in_header) {
-            app.playlist.marquee_active = true;
-            app.playlist.marquee_add = ui.mods_shift;
-            app.playlist.marquee_x0 = ui.mouse_x;
-            app.playlist.marquee_y0 = ui.mouse_y;
-            app.playlist.row_marquee = in_header;
-            app.playlist.row_marquee_track0 = track_i;
-            ui.active_id = 7400; // 片段框选手势
-            if (!app.playlist.marquee_add) {
-                app.clearClipSelection();
-            } else {
-                // 追加模式：拍快照（每帧用“快照 ∪ 框内”重建 → 框缩回时自动回退）
-                app.allocator.free(app.playlist.marquee_snap);
-                app.playlist.marquee_snap = app.allocator.alloc(bool, app.clips.items.len) catch &.{};
-                for (app.clips.items, 0..) |cc, kk| {
-                    if (kk < app.playlist.marquee_snap.len) app.playlist.marquee_snap[kk] = cc.selected;
-                }
+    const in_header = ui.hitRect(main_x, tracks_y, header_w, tracks_h);
+    // 两个按钮、三种模式 → 共用下面一套启动代码
+    var mq_start: ?MarqueeMode = null;
+    var mq_right = false;
+    if (ui.mods_ctrl and ui.mods_shift and ui.mouse_right_pressed and ui.active_id == 0 and (in_lane or in_header)) {
+        // **镜像操作**：Ctrl+Shift+右键拖 = 从选区里剔除
+        mq_start = .sub;
+        mq_right = true;
+    } else if (ui.mods_ctrl and ui.mouse_pressed and ui.active_id == 0 and !toggle_consumed) {
+        if (in_lane or in_header) mq_start = if (ui.mods_shift) .add else .replace;
+    }
+    if (mq_start) |mode| {
+        app.playlist.marquee_active = true;
+        app.playlist.marquee_mode = mode;
+        app.playlist.marquee_right = mq_right;
+        app.playlist.marquee_x0 = ui.mouse_x;
+        app.playlist.marquee_y0 = ui.mouse_y;
+        app.playlist.row_marquee = in_header;
+        app.playlist.row_marquee_track0 = track_i;
+        ui.active_id = 7400; // 片段框选手势
+        if (mode == .replace) {
+            app.clearClipSelection();
+        } else {
+            // 追加/剔除：拍快照（每帧用“快照 ∪/− 框内”重建 → 框缩回时自动回退）
+            app.allocator.free(app.playlist.marquee_snap);
+            app.playlist.marquee_snap = app.allocator.alloc(bool, app.clips.items.len) catch &.{};
+            for (app.clips.items, 0..) |cc, kk| {
+                if (kk < app.playlist.marquee_snap.len) app.playlist.marquee_snap[kk] = cc.selected;
             }
         }
     }
-    if (ui.active_id == 7400 and !ui.mouse_down) {
+    // 松手判定用**发起框选的那个键**（剔除框选跑在右键上）；松手这一帧还要再应用一次
+    const mq_btn_down = if (app.playlist.marquee_right) ui.mouse_right_down else ui.mouse_down;
+    var marquee_release = false;
+    if (ui.active_id == 7400 and !mq_btn_down) {
         ui.active_id = 0;
-        app.playlist.marquee_active = false;
-        app.playlist.row_marquee = false;
-        app.allocator.free(app.playlist.marquee_snap);
-        app.playlist.marquee_snap = &.{};
+        marquee_release = true;
     }
     if (app.playlist.marquee_active) {
         const mx0 = @min(app.playlist.marquee_x0, ui.mouse_x);
         const mx1 = @max(app.playlist.marquee_x0, ui.mouse_x);
         const my0 = @min(app.playlist.marquee_y0, ui.mouse_y);
         const my1 = @max(app.playlist.marquee_y0, ui.mouse_y);
-        // 每帧重建选区：追加模式 = 快照 ∪ 框内（框缩回时自动回退）；否则 = 框内
+        const snap = app.playlist.marquee_snap;
         for (app.clips.items, 0..) |*c, ci| {
-            if (app.playlist.marquee_add) {
-                c.selected = if (ci < app.playlist.marquee_snap.len) app.playlist.marquee_snap[ci] else false;
-            } else {
-                c.selected = false;
-            }
+            const was = if (ci < snap.len) snap[ci] else false;
+            var in_box = false;
             if (app.playlist.row_marquee) {
-                // 按行：轨道在起始/当前行之间 → 选中（**水平不限**）
+                // 按行：轨道在起始/当前行之间 → 命中（**水平不限**）
                 const t0 = @min(app.playlist.row_marquee_track0, track_i);
                 const t1 = @max(app.playlist.row_marquee_track0, track_i);
-                if (c.track >= t0 and c.track <= t1) c.selected = true;
-                continue;
+                in_box = c.track >= t0 and c.track <= t1;
+            } else {
+                const rect = clipXW(c.*, lane_x, step_px, app.playlist.scroll_x, zoom);
+                const cy = tracks_y + @as(i32, @intCast(c.track)) * track_h - app.playlist.scroll;
+                in_box = rect.x + rect.w >= mx0 and rect.x <= mx1 and cy + track_h >= my0 and cy <= my1;
             }
-            const rect = clipXW(c.*, lane_x, step_px, app.playlist.scroll_x, zoom);
-            const cy = tracks_y + @as(i32, @intCast(c.track)) * track_h - app.playlist.scroll;
-            if (rect.x + rect.w >= mx0 and rect.x <= mx1 and cy + track_h >= my0 and cy <= my1) {
-                c.selected = true;
-            }
+            c.selected = marqueeSelected(app.playlist.marquee_mode, was, in_box);
         }
+    }
+    if (marquee_release) {
+        app.playlist.marquee_active = false;
+        app.playlist.marquee_right = false;
+        app.playlist.row_marquee = false;
+        app.allocator.free(app.playlist.marquee_snap);
+        app.playlist.marquee_snap = &.{};
     }
 
     // 命中：鼠标下的片段 + 命中模式（左缘 / 中部 / 右缘，见 `clipHitMode`）
@@ -1042,7 +1061,9 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     // 右键：**起点在片段上 → 只删这一个**（之后拖到哪都不再处理）；
     // **起点在空白网格 → 按住拖动 = 擦除划过的一切**（划过即删；与旧行为相同）
     // **点在空白处**（没命中片段）→ 取消选区（与左键点空白的语义一致）
-    if (ui.mouse_right_pressed and ui.hitRect(main_x, tracks_y, main_w, tracks_h)) {
+    // **Ctrl+Shift+右键** 不是擦除：那是“框选剔除”（见上面框选段）→ 整段跳过
+    const mq_sub = ui.mods_ctrl and ui.mods_shift;
+    if (!mq_sub and ui.mouse_right_pressed and ui.hitRect(main_x, tracks_y, main_w, tracks_h)) {
         if (clip_hit) |ch| {
             app.playlist.erase_drag = false; // 起点有内容：拖动不再擦
             // 用**命中片段自己的 (轨道, 左端步)** 去套叠放擦除——像素命中只负责“指向哪个片段”，
