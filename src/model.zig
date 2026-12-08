@@ -38,6 +38,18 @@ pub const Clip = struct {
     selected: bool = false,
     /// 静音（**存档**；调度阶段只跳过 on，off 照发 → 不挂音）
     muted: bool = false,
+    /// **左右端点被用户拉过**（存档 v13）：
+    /// - false（默认）= 长度是**派生的** → 钢琴窗里放音符时片段会自动**加长**
+    ///   （向上取整到小节）；
+    /// - true = 用户手动定了长度 → 不再自动加长。
+    /// 只对**样式片段**有意义（音频片段的边就是裁切，恒 false）。
+    edges_trimmed: bool = false,
+
+    /// 用户**显式定了长度**（拉端点 / Ctrl+Q 量化）→ 置标志；音频片段不参与。
+    /// 集中一处：这条不变式（“音频的边是裁切”）不应在每个调用点重复。
+    pub fn markLenEdited(self: *Clip) void {
+        self.edges_trimmed = !self.isAudio();
+    }
 
     pub fn isAudio(self: *const Clip) bool {
         return self.audio_style >= 0;

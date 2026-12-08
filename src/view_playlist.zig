@@ -1135,15 +1135,18 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 app.playlist.batch_down_track = track_i;
                 app.playlist.rebase.reset(snap_steps);
                 app.history_pending = "批量移动片段"; // 松手时 coalesce 提交
+                app.rememberClipForPlace(c); // 点过就算“最后一个片段”
             } else if (batch_sel) {
                 app.beginClipBatchSnap();
                 app.beginDragSnaps(null); // 批量拉伸：同上
                 app.playlist.batch_trim = true;
                 app.playlist.resize_left = hit.mode == .left;
                 app.history_pending = "批量拉伸片段";
+                app.rememberClipForPlace(c); // 拉过的片段 → 当 last-clip
             } else {
                 // 单选语义：点未选中片段 → 清除旧选区（只操作当前这个）
                 if (!c.selected) app.clearClipSelection();
+                app.rememberClipForPlace(c); // last-clip 记忆（同钢琴窗 last_note_*）
                 app.history_pending = switch (hit.mode) {
                     .body => "移动片段",
                     .left, .right => "拉伸片段",
@@ -1182,11 +1185,14 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 app.addClip(.{ .track = track_i, .start = snap_step, .len = alen, .pattern = 0, .audio_style = @intCast(app.audio_style_sel), .trim_start = 0 });
                 app.commitHistory("放置音频片段"); // 原子操作：立即提交
             } else {
-                const new_len: i32 = app.patternEffectiveLen(app.sel.pattern);
-                app.addClip(.{ .track = track_i, .start = snap_step, .len = new_len, .pattern = app.sel.pattern });
+                // 放置样式片段：长度/标志看 last-clip 记忆（点过/拉过片段就有），
+                // 否则 = 内容长度（向上取整到小节）+ 未拉过（现状行为）
+                const d = app.clipPlaceDefaults(app.sel.pattern);
+                app.addClip(.{ .track = track_i, .start = snap_step, .len = d.len, .pattern = app.sel.pattern, .edges_trimmed = d.trimmed });
+                // 刚放的片段成为新的 last-clip（连放同样长度）
+                app.rememberClipForPlace(app.clips.items[app.clips.items.len - 1]);
                 app.commitHistory("放置片段"); // 原子操作：立即提交
             }
-            app.commitHistory("放置片段"); // 原子操作：立即提交
         }
     }
 
@@ -1324,8 +1330,10 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                                 app.playlist.preview_idx = ci;
                                 app.playlist.preview_clip = pc;
                             }
-                        } else if (model.clipTrimLeft(c, right - len, min_len)) |nc| {
+                        } else if (model.clipTrimLeft(c, right - len, min_len)) |nc_in| {
                             // 叠放实验：不再拦截重叠
+                            var nc = nc_in;
+                            nc.markLenEdited(); // 拉了左端点 → 长度不再是派生的
                             if (nc.len != want) app.playlist.rebase.settle(-drag_steps, snap_steps, delta, nc.len - app.playlist.resize_orig_len);
                             // **无条件写预览**：拖回“原值”那一帧也要写，否则画面停在上一帧（拉不动/跳两格）
                             app.playlist.preview_idx = ci;
@@ -1344,6 +1352,7 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                         {
                             var pc = c;
                             pc.len = new_len;
+                            pc.markLenEdited(); // 用户拉了端点 → 长度不再是派生的
                             app.playlist.preview_idx = ci;
                             app.playlist.preview_clip = pc;
                             app.piano.origin = pc; // 锚环跟着右缘拉伸
@@ -1356,10 +1365,15 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             _ = app.syncDragSnaps();
         }
     } else {
-        // **松手才应用**：提交拖动/拉伸预览（位置/长度/轨道）→ 旧实例释音 + 重扫
+        // **松手才应用**：提交拖动/拉伸预览（位置/长度/轨道）→ 旧实例释音 + 重扫。
+        // 拉过端点的片段成为新的 last-clip（长度/标志都取**提交后**的）。
+        const resized: ?usize = app.playlist.resize_clip;
         app.commitDragPreview();
         app.playlist.drag_clip = null;
         app.playlist.resize_clip = null;
+        if (resized) |ci| {
+            if (ci < app.clips.items.len) app.rememberClipForPlace(app.clips.items[ci]);
+        }
         app.endDragSnaps();
         app.playlist.drag_armed = false; // 下次按下重新评估死区
         app.playlist.drag_batch = false;
