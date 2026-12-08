@@ -18,7 +18,8 @@
 //! `App.ensureNoteIndex(pattern)` 的**时间桶**（4 小节一桶，见 `app.zig`），
 //! 只遍历覆盖窗口的那几个桶 → `O(窗口内音符)`。
 //!
-//! 长音符跨桶时在每个桶都会登记一次，所以"从窗口起点开始的桶"里一定能看到它；
+//! 长音符跨桶时在每个桶都会登记一次（保证不漏）；`forEachInWindow` **只认起始桶**去重，
+//! 所以每个音符只会被 `cb` 调用一次（调用方可以安全地按回调次数累加，比如重合提亮）。
 //! 调用方仍需按自己的窗口做一次范围判断（下面的 `forEachInWindow` 已代做）。
 
 const std = @import("std");
@@ -56,6 +57,14 @@ pub fn forEachInWindow(
             if (i >= app.notes.items.len) continue; // 索引过期：只漏扫，不越界
             const n = app.notes.items[i];
             if (n.pattern != pattern) continue;
+            // **只认音符起始的那个桶**：跨桶长音会被登记到它覆盖的**每个**桶
+            // （见 `App.ensureNoteIndex`），逐桶扫就会把同一个下标返还多次。
+            // 绘制端会把“同一颗音符又出现一次”当成两颗音符重叠（钢琴窗重合提亮
+            // → 同一力度的音符在不同位置亮度不同；实测 bug）。
+            // 不会漏：调用窗口的重叠判定保证 `start ≥ step_lo - max_len`，所以
+            // 起始桶一定落在 `b0..b1` 里；`look_lo` 就是为这个预留的。
+            const sb: usize = @intCast(@max(0, @divFloor(n.step, bu)));
+            if (sb != b) continue;
             if (inst) |want| {
                 if (n.instrument != want) continue;
             }
@@ -130,4 +139,38 @@ pub fn rasterize(
             }
         }
     }.cb);
+}
+
+test "note_preview: 跨桶长音只被返还**一次**（否则绘制端会当成两颗重叠）" {
+    // 回归（V35 实测 bug）：同一个长音跨了桶边界 → 它会被登记到多个桶（`App.ensureNoteIndex`），
+    // 而 `forEachInWindow` 逐桶扫 → 同一个下标被 `cb` 多次调用。
+    // 钢琴窗的重合提亮把“同一颗音符又出现一次”当成两颗音符重叠 → 该音符莫名
+    // 比同力度的其它音符亮一档（用户：“同力度音符在不同位置亮度不一样”）。
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.deinitAll();
+    defer app.notes.deinit(alloc); // 约定：`notes` 由调用方释放（同其它测试，`deinitAll` 不管）
+
+    const bu: i32 = @import("app.zig").bucket_units; // 4 小节一桶
+    // ① 跨桶长音：从第 0 桶末尾跨到第 1 桶
+    app.addNote(.{ .step = bu - 2, .len = 8, .pitch = 60, .pattern = 0, .instrument = 0 });
+    // ② 桶内短音：完全在第 1 桶里
+    app.addNote(.{ .step = bu + 4, .len = 2, .pitch = 62, .pattern = 0, .instrument = 0 });
+
+    const Ctx = struct { total: *usize, long: *usize, short: *usize };
+    var total: usize = 0;
+    var long: usize = 0;
+    var short: usize = 0;
+    const ctx = Ctx{ .total = &total, .long = &long, .short = &short };
+    forEachInWindow(&app, 0, null, 0, bu * 3, ctx, struct {
+        fn cb(c: Ctx, a: *const App, i: usize) void {
+            c.total.* += 1;
+            const n = a.notes.items[i];
+            if (n.pitch == 60) c.long.* += 1 else c.short.* += 1;
+        }
+    }.cb);
+
+    try std.testing.expectEqual(@as(usize, 1), long); // ← 曾经是 2（跨两个桶）
+    try std.testing.expectEqual(@as(usize, 1), short);
+    try std.testing.expectEqual(@as(usize, 2), total);
 }

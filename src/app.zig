@@ -1202,6 +1202,12 @@ pub const PianoState = struct {
     key_h: i32 = 16,
     /// 绘制排序暂存（音符层序下标表；跨帧复用）
     draw_order: std.ArrayListUnmanaged(usize) = .empty,
+    /// **重合高亮**的暂存：本帧可见音符的矩形（按绘制顺序累积，供上层音符求交）
+    visible_notes: std.ArrayListUnmanaged(VisibleNote) = .empty,
+    /// 每个音高“已画过的音符里最大的右端点”（像素；每帧重置）——
+    /// 连它都没探进当前音符时就不用回扫（绝大多数音符一次比较就过）。
+    visible_max_end: [128]i32 = @splat(std.math.minInt(i32)),
+
     /// 纵向滚动（像素）
     scroll: i32 = 0,
     /// 横向滚动（内容像素）
@@ -1309,6 +1315,11 @@ pub const PianoState = struct {
     lane_last_val: f32 = -1,
     /// 本次拖动是否已改动
     lane_drag_dirty: bool = false,
+
+    /// 可见音符矩形（`view_pianoroll` 每帧重建；**只为重合提亮服务**）。
+    /// `base` = 力度明度系数（上下两个取更亮的那个当基点）；`pitch` 直接存一份，
+    /// 回扫时不用再下标 `notes`（热循环里去一个随机访存）。
+    pub const VisibleNote = struct { ni: usize, pitch: u8, x: i32, w: i32, base: f32 };
 
     /// 记录“上一个被点击/编辑的音符”参考（新音符放置沿用其 长度/力度/声像）——
     /// 三个字段永远同步更新（同一交互逻辑；见放置/点击/拉伸/画笔各处调用）
@@ -6465,6 +6476,7 @@ pub const App = struct {
         self.clipboard_clips.deinit(self.allocator);
         self.playlist.draw_order.deinit(self.allocator);
         self.piano.draw_order.deinit(self.allocator);
+        self.piano.visible_notes.deinit(self.allocator);
         self.batch_snap.deinit(self.allocator);
         self.deinitMixerChannels();
         self.deinitHistory();

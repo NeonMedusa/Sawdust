@@ -25,6 +25,16 @@ pub fn rgba(r: u8, g: u8, b: u8, a: u8) Color {
     return (@as(u32, a) << 24) | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
 }
 
+/// 按系数缩放 **RGB**（alpha 不变）：k<1 变暗、k>1 提亮（各通道到 255 截顶）。
+/// 用于“力度→明暗”“重合变亮”——只动亮度、**不动色相**，所以可听/选中/静音的颜色语义不变。
+pub fn scaleRgb(c: Color, k: f32) Color {
+    const a: u32 = (c >> 24) & 0xFF;
+    const r: u32 = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt((c >> 16) & 0xFF)) * k, 0.0, 255.0));
+    const g: u32 = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt((c >> 8) & 0xFF)) * k, 0.0, 255.0));
+    const b: u32 = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt(c & 0xFF)) * k, 0.0, 255.0));
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
 /// 把 0xAARRGGBB 转成 DIB 期望的 0xAARRGGBB 内存序（BGRA 字节序 = 小端 u32 的 ARGB）
 inline fn toDib(c: Color) u32 {
     return c;
@@ -416,6 +426,22 @@ test "renderer: fillRect 裁剪与填充" {
     r.fillRect(-5, -5, 10, 10, rgb(0, 255, 0));
     try std.testing.expectEqual(rgb(0, 255, 0), buf[0]);
     try std.testing.expectEqual(rgb(0, 255, 0), buf[4 * 10 + 4]);
+}
+
+test "renderer: scaleRgb——只缩放 RGB、保留 alpha、逐通道封顶" {
+    const c = rgb(100, 200, 250);
+    const dim = scaleRgb(c, 0.5);
+    try std.testing.expectEqual(@as(u32, 0xFF), (dim >> 24) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 50), (dim >> 16) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 100), (dim >> 8) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 125), dim & 0xFF);
+    const bright = scaleRgb(c, 2.0); // 200→255、250→255 截顶
+    try std.testing.expectEqual(@as(u32, 200), (bright >> 16) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 255), (bright >> 8) & 0xFF);
+    try std.testing.expectEqual(@as(u32, 255), bright & 0xFF);
+    // 半透明色的 alpha 不被改
+    const half = rgba(10, 20, 30, 128);
+    try std.testing.expectEqual(@as(u32, 128), (scaleRgb(half, 1.0) >> 24) & 0xFF);
 }
 
 test "renderer: 半透明混合" {
