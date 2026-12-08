@@ -25,11 +25,17 @@ const synth = @import("synth.zig");
 ///   ⚠ 漏登 → 读 v9 档时多读字节 → 整档错位报 `CorruptProject`（实测：v9 工程打不开）。
 /// - **v11**（新增字段）：`SavedInstrument.bend_range`（乐器级弯音行程）。
 ///   注：它原在 `SavedSynth`（v10）里，本版**迁到乐器级**（旧档 → 默认 ±2）。
+/// - **v12**（新增字段）：媒体定位——`*_rel` 相对兜底 + `fp`/`file_bytes`/`dur_ms`。
+/// - **v13**（新增字段 + 值迁移）：
+///   ① **路径锚点表** `anchors`（媒体记录）——采样/SF2 可“相对应用 `data/`”定位，
+///      用户把 packages 丢进 exe 目录即可迁移（见 `SavedPathAnchor`）；
+///   ② 删掉 `view_lane.Unit` 的废弃成员 `db` → 后续成员序号前移，
+///      旧档 `SavedAutoCurve.display_unit` 需**值迁移**（见 `fromBinary` 里的重映射）。
 ///
 /// **不变量**：任何 `Saved*`/`Project` 字段增删/调序**必须**跟上：
 /// 新增 → 登记 `introducedVersion`；删除 → 登记 `removed_fields`。
 /// v5 事故：改布局没登记 → 旧工程加载错位 → `integer does not fit…` 崩溃。
-pub const binary_version: u8 = 12;
+pub const binary_version: u8 = 13;
 /// v5（首版二进制，f4a7960）——兼容读取用
 const binary_version_legacy: u8 = 5;
 /// v6（鼓组 VST3 层 / 音频片段 / 音频样式字段）——引入版本**钉死为 6**，
@@ -50,6 +56,9 @@ const binary_version_v11: u8 = 11;
 /// 注：读侧不需要迁移函数——旧档的 `path` 若仍旧是相对路径，解析器有 legacy 分支；
 /// 下一次保存就写成新形状（详见 `docs/save-format.md`）。
 const binary_version_v12: u8 = 12;
+/// **v13 引入的字段**（纯新增）：媒体记录里的**路径锚点表** `anchors`——
+/// 采样/SF2 可“相对应用 `data/`”定位（mod 式分发：把一个包丢进 exe 目录就能用）。
+const binary_version_v13: u8 = 13;
 
 /// **同名但类型变过**的字段：旧档按 `old_T` 读，再转成当前类型。
 ///
@@ -191,9 +200,8 @@ pub const SavedLane = struct {
     /// 0 = hold / 1 = linear / 2 = smooth
     interp: u8 = 2,
     /// 行头列显示单位（`view_lane.Unit` 的枚举序号；0 = 百分比；只影响 UI）
-    /// ⚠ 序号 `2` 对应的 **dB 已废弃**（不再能切到），但旧档里仍可能出现 →
-    /// 读取时照常当 dB 显示；若要删掉该枚举成员，**必须同时抬版本 + 写迁移**
-    /// （删它会改变后面枚举的序号 → 旧档单位读错，见 `view_lane.Unit` 的注释）。
+    /// **v13 起**：`Unit.db` 已删 → 序号整体前移（旧 2 → 0，旧 3..6 → −1），
+    /// 读旧档时由 `fromBinary` 里的 `remapDisplayUnitLegacy` 统一迁移。
     display_unit: u8 = 0,
     points: []SavedLanePoint = &.{},
 };
@@ -251,6 +259,30 @@ pub const SavedSynth = struct {
     lpf: SavedFilter = .{},
 };
 
+/// **媒体路径锚点**（v13）：采样/SF2 的“绝对路径之外”的定位信息。
+/// 旧字段 `*_rel`（v12）只能表示“相对**工程**”；预设（鼓组/乐器）是独立分发物，
+/// 对它而言工程相对没意义。这里存成**列表**，以后加锚点（用户数据目录、上次库根）
+/// 只是多一个枚举值，**不再动存档格式**。
+///
+/// 不变量：**非绝对路径命中必须过指纹校验**（`fp`），否则“同名不同文件”会被静默采信。
+pub const SavedPathAnchor = struct {
+    /// 基准（`SavedAnchorBase` 的序号；存 u8 与其它枚举字段口径一致）
+    base: u8 = 0,
+    /// 相对该基准的路径（**不存绝对路径**；空 = 无效项）
+    rel: []const u8 = "",
+};
+
+/// `SavedPathAnchor.base` 的取值
+pub const SavedAnchorBase = enum(u8) {
+    /// 相对**工程文件目录**（与 v12 的 `*_rel` 同义）
+    project = 0,
+    /// 相对**应用数据目录**（`<exe>/data`，见 `preset.resolveDataRoot`）——
+    /// mod 式分发：把“采样 + 预设”打包解到 `data/` 下就能直接加载
+    app_data = 1,
+    /// 相对**用户数据目录**（预留给录音临时落盘的兜底；目前不写）
+    user_data = 2,
+};
+
 /// 存档中的鼓组层（每垫一份内嵌合成器参数；见 `docs/drumkit.md` §8）
 pub const SavedDrumLayer = struct {
     /// **稳定 uid**（v9：鼓组层参数自动化按它引用层）
@@ -263,7 +295,7 @@ pub const SavedDrumLayer = struct {
     /// 来源预设名（`分类/名字`；展示用，空 = 手调/空层）
     source_preset: []const u8 = "",
     // ── VST3 层（kind == 2；字段/惯例同 `SavedInstrument` 插件段）──
-    /// 插件路径（空 = 非插件层/未定位）
+    /// 插件路径（空 = 非插件层/未定位）——相对兜底全在 `plugin_anchors`（v13）
     plugin_path: []const u8 = "",
     /// 插件类 CID（32 hex；空 = 未知）——重绑定自愈的匹配身份
     plugin_cid: []const u8 = "",
@@ -278,14 +310,17 @@ pub const SavedDrumLayer = struct {
     trim_len: i32 = 0,
     /// 播放速度（1 = 原速）
     speed: f32 = 1.0,
-    /// 相对工程目录的路径（v12；空 = 无相对形式/不好算）——只在 `asset_path` 找不到时用
-    asset_path_rel: []const u8 = "",
     /// 文件内容指纹（v12；xxh3-64 of 文件字节；0 = 未知/旧档）
     fp: u64 = 0,
     /// 文件字节数（v12；用来给扫描预筛候选；0 = 未知）
     file_bytes: u64 = 0,
     /// 文件时长（v12；**原生**毫秒；0 = 未知/旧档）——重定位按「时长」匹配
     dur_ms: u32 = 0,
+    /// **路径锚点表**（v13；空 = 无兜底）——按**固定顺序**尝试（project → app_data → …），
+    /// 与列表本身的排列无关（见 `App.resolveMedia`）
+    anchors: []SavedPathAnchor = &.{},
+    /// **VST3 层**的路径锚点（v13；kind == 2 时有效）——命中后仍需加载并比对 CID
+    plugin_anchors: []SavedPathAnchor = &.{},
 };
 
 /// 存档中的**音频样式**（与音符样式对称：共享内容 = 通道/增益；片段引用样式序号）
@@ -300,8 +335,6 @@ pub const SavedAudioStyle = struct {
     gain: f32 = 1.0,
     /// 播放速度（1 = 原速；变速变调）
     speed: f32 = 1.0,
-    /// 相对工程目录的路径（v12；空 = 无相对形式）——只在 `path` 找不到时用
-    path_rel: []const u8 = "",
     /// 名字被**用户亲手改过**（v12；旧档缺失 → false = 可随源文件自动命名）
     name_custom: bool = false,
     /// 文件内容指纹（v12；xxh3-64；0 = 未知/旧档）
@@ -310,6 +343,8 @@ pub const SavedAudioStyle = struct {
     file_bytes: u64 = 0,
     /// 文件时长（v12；**原生**毫秒；0 = 未知/旧档）
     dur_ms: u32 = 0,
+    /// **路径锚点表**（v13；见 `SavedPathAnchor`）
+    anchors: []SavedPathAnchor = &.{},
 };
 
 /// 存档中的鼓垫（一个音高 + 名字 + 层列表）
@@ -365,8 +400,10 @@ pub const SavedInstrument = struct {
     /// SF2 规范没有 CID，只能自算：取扫描期已经读到的 INAM + 每个 program 的
     /// (bank, preset, name)，哈希成一个稳定值。**不读采样体**，所以扫库时零额外 IO。
     sf2_sig: []const u8 = "",
-    /// 相对工程目录的路径（v12；空 = 无相对形式）——只在 `sf2_path` 找不到时用
-    sf2_path_rel: []const u8 = "",
+    /// **路径锚点表**（v13；见 `SavedPathAnchor`）——`sf2_path` 的兜底
+    sf2_anchors: []SavedPathAnchor = &.{},
+    /// **VST3 乐器**的路径锚点（v13；kind == 2 时有效）——`plugin_path` 的兜底
+    plugin_anchors: []SavedPathAnchor = &.{},
     /// 鼓组数据（`kind == 1` 时有效；空 = 无）
     kit: SavedDrumKit = .{},
     /// 合成器参数（减法合成器使用；鼓组类型的“本体”不使用）
@@ -400,6 +437,10 @@ pub const SavedEffectSlot = struct {
     plugin_state_ctrl: []const u8 = "",
     /// 插件类 CID（32 hex；空 = 未知）——重绑定自愈的匹配身份
     plugin_cid: []const u8 = "",
+    /// **路径锚点表**（v13；见 `SavedPathAnchor`）——VST3 与 SF2/采样同一套兜底。
+    /// 与采样不同的是：**插件身份是 CID**，所以命中后必须在**加载成功后比对 CID**
+    /// （不符 → 卸载 + 标失败；见 `App.syncPluginSlots`）。
+    plugin_anchors: []SavedPathAnchor = &.{},
 };
 
 /// 存档中的一个调音台通道
@@ -629,17 +670,22 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         inline for (.{ "plugin_path", "plugin_cid", "plugin_state", "plugin_state_ctrl", "asset_path", "trim_start", "trim_len", "speed" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v6;
         }
-        // v12：相对兜底 + 指纹（漏登 = 读 v11 档多读字节 → 整档错位）
-        inline for (.{ "asset_path_rel", "fp", "file_bytes", "dur_ms" }) |fn_name| {
+        // v12：指纹（相对兜底在 v13 已统一进 `anchors`）
+        inline for (.{ "fp", "file_bytes", "dur_ms" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v12;
         }
+        // v13：路径锚点表（采样 `anchors` + 插件 `plugin_anchors`）
+        if (comptime std.mem.eql(u8, name, "anchors")) return binary_version_v13;
+        if (comptime std.mem.eql(u8, name, "plugin_anchors")) return binary_version_v13;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedAudioStyle")) {
-        // v12：绝对路径 + 相对兜底 + 指纹 + 名字是否用户自定义 + 时长
-        inline for (.{ "path_rel", "fp", "file_bytes", "name_custom", "dur_ms" }) |fn_name| {
+        // v12：指纹 + 名字是否用户自定义 + 时长
+        inline for (.{ "fp", "file_bytes", "name_custom", "dur_ms" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v12;
         }
+        // v13：路径锚点表
+        if (comptime std.mem.eql(u8, name, "anchors")) return binary_version_v13;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedClip")) {
@@ -666,6 +712,8 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
     if (comptime std.mem.endsWith(u8, tn, "SavedEffectSlot")) {
         // **稳定 uid**（v9）：效果槽的参数自动化按它引用（位置会因插入/删除而漂）
         if (comptime std.mem.eql(u8, name, "uid")) return binary_version_v9;
+        // VST3 路径锚点（v13）
+        if (comptime std.mem.eql(u8, name, "plugin_anchors")) return binary_version_v13;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedInstrument") or std.mem.endsWith(u8, tn, "SavedMixerChannel")) {
@@ -682,8 +730,10 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         inline for (.{ "sf2_path", "sf2_bank", "sf2_program", "sf2_sig" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v11;
         }
-        // SF2 相对兜底（v12）
-        if (comptime std.mem.eql(u8, name, "sf2_path_rel")) return binary_version_v12;
+        // SF2 相对兜底（v12）→ v13 已删，统一由 `sf2_anchors` 的 project 项承担
+        // 路径锚点表（v13）
+        if (comptime std.mem.eql(u8, name, "sf2_anchors")) return binary_version_v13;
+        if (comptime std.mem.eql(u8, name, "plugin_anchors")) return binary_version_v13;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedSynth")) {
@@ -1142,7 +1192,25 @@ pub fn fromBinary(allocator: std.mem.Allocator, data: []const u8) !std.json.Pars
         // 但 64/127 = 0.5039 不是精确居中）→ 再用 `panFromMidi` 把 64 归成 0.5。
         for (out.notes) |*n| n.pan = model.panFromMidi(n.pan * 127.0);
     }
+    // v13：删掉了 `view_lane.Unit.db`（不再能切到，也不再是存档单位）→
+    // 后面成员序号整体前移。旧档的 `display_unit` 必须**值迁移**（否则单位读错）。
+    if (ver < binary_version_v13) {
+        for (out.auto_lanes) |*l| l.display_unit = remapDisplayUnitLegacy(l.display_unit);
+    }
     return .{ .arena = arena, .value = out };
+}
+
+/// 旧档（v12 及以前）的 `SavedLane.display_unit` 序号 → 新序号。
+/// 旧枚举：`percent=0 midi=1 db=2 bpm=3 pan=4 semitone=5 semitone_range=6`；
+/// v13 删掉 `db` → 旧 `2` 归到 `percent`（dB 对 0..1 曲线没意义，当初就因此被移出循环），
+/// 旧 `3..6` 各 −1。越界值（损坏档）一律归 `percent`，不 panic。
+pub fn remapDisplayUnitLegacy(v: u8) u8 {
+    return switch (v) {
+        0, 1 => v,
+        2 => 0, // 旧 dB → 百分比
+        3...6 => v - 1,
+        else => 0,
+    };
 }
 
 /// 自动识别存档（现在只有一种）：二进制 `SAWD` → 工程；其它 → `error.NotBinaryProject`。
@@ -1408,25 +1476,53 @@ test "persist: 全字段非默认往返（防手写序列化漏字段）" {
     });
     // 音频样式 + 音频片段字段往返
     try expectRoundtrip(SavedAudioStyle, .{ .name = "Kick", .path = "samples/kick.wav", .channel = 2, .gain = 0.75 });
-    // v12 媒体身份字段（相对兜底 + 指纹 + 字节数 + 时长）
+    // v12 媒体身份字段（指纹 + 字节数 + 时长）+ v13 锚点表（工程/应用相对全在这）
+    var style_anchors = [_]SavedPathAnchor{
+        .{ .base = @backingInt(SavedAnchorBase.project), .rel = "../s/snare.flac" },
+        .{ .base = @backingInt(SavedAnchorBase.app_data), .rel = "samples/snare.flac" },
+    };
     try expectRoundtrip(SavedAudioStyle, .{
         .name = "Snare",
         .path = "C:/s/snare.flac",
-        .path_rel = "../s/snare.flac",
         .fp = 0x0123456789abcdef,
         .file_bytes = 123456,
         .dur_ms = 2510,
         .name_custom = true,
+        .anchors = &style_anchors,
     });
     try expectRoundtrip(SavedDrumLayer, .{
         .kind = 3,
         .asset_path = "C:/s/kick.wav",
-        .asset_path_rel = "../s/kick.wav",
         .fp = 0xfedcba9876543210,
         .file_bytes = 48044,
         .dur_ms = 100,
+        .anchors = &style_anchors,
+    });
+    var sf2_anchors = [_]SavedPathAnchor{
+        .{ .base = @backingInt(SavedAnchorBase.app_data), .rel = "soundfonts/piano.sf2" },
+    };
+    try expectRoundtrip(SavedInstrument, .{
+        .kind = 4,
+        .sf2_path = "C:/sf/piano.sf2",
+        .sf2_sig = "0011223344556677",
+        .sf2_anchors = &sf2_anchors,
     });
     try expectRoundtrip(SavedClip, .{ .track = 1, .start = 96, .len = 24, .pattern = 0, .audio_style = 0, .trim_start = 100, .trim_len = 2000 });
+    // v13：VST3 路径锚点（乐器 / 效果槽各一条）
+    var plug_anchors = [_]SavedPathAnchor{
+        .{ .base = @backingInt(SavedAnchorBase.app_data), .rel = "vst3/Foo.vst3" },
+    };
+    try expectRoundtrip(SavedEffectSlot, .{
+        .kind = 5,
+        .plugin_path = "C:/v/Foo.vst3",
+        .plugin_cid = "0102030405060708090a0b0c0d0e0f10",
+        .plugin_anchors = &plug_anchors,
+    });
+    try expectRoundtrip(SavedInstrument, .{
+        .kind = 2,
+        .plugin_path = "C:/v/Foo.vst3",
+        .plugin_anchors = &plug_anchors,
+    });
     // VST3 层：插件字段全量往返（路径/CID/状态 base64）
     try expectRoundtrip(SavedDrumLayer, .{
         .kind = 2,
@@ -1510,6 +1606,23 @@ test "persist: v5 二进制往返（代表性子结构 + 全字段工程 + 空�
     var lyrs = [_]SavedDrumLayer{.{ .kind = 1, .gain = 0.5, .source_preset = "kit/k" }};
     var pads = [_]SavedDrumPad{.{ .pitch = 36, .name = "Kick", .layers = &lyrs }};
     try expectBinRoundtrip(SavedInstrument, .{ .name = "D", .kind = 1, .kit = .{ .pads = &pads } });
+    // v13 锚点表（二进制也要往返：它存的是变长列表 + 字符串）
+    var anch = [_]SavedPathAnchor{
+        .{ .base = @backingInt(SavedAnchorBase.project), .rel = "../s/kick.wav" },
+        .{ .base = @backingInt(SavedAnchorBase.app_data), .rel = "samples/kick.wav" },
+    };
+    try expectBinRoundtrip(SavedDrumLayer, .{ .kind = 3, .asset_path = "C:/s/kick.wav", .anchors = &anch });
+    try expectBinRoundtrip(SavedAudioStyle, .{ .name = "K", .path = "C:/s/kick.wav", .anchors = &anch });
+    try expectBinRoundtrip(SavedInstrument, .{ .kind = 4, .sf2_path = "C:/sf/p.sf2", .sf2_anchors = &anch });
+    // v13：VST3 插件路径锚点（乐器 / 效果槽 / 鼓组层各一条）
+    var plug_anch = [_]SavedPathAnchor{
+        .{ .base = @backingInt(SavedAnchorBase.app_data), .rel = "vst3/Foo.vst3" },
+    };
+    try expectBinRoundtrip(SavedInstrument, .{ .kind = 2, .plugin_path = "C:/v/Foo.vst3", .plugin_anchors = &plug_anch });
+    try expectBinRoundtrip(SavedEffectSlot, .{ .kind = 5, .plugin_path = "C:/v/Bar.vst3", .plugin_anchors = &plug_anch });
+    try expectBinRoundtrip(SavedDrumLayer, .{ .kind = 2, .plugin_path = "C:/v/Baz.vst3", .plugin_anchors = &plug_anch });
+    // 空锚点表（旧形状）也不能错
+    try expectBinRoundtrip(SavedAudioStyle, .{ .name = "E", .path = "C:/s/e.wav" });
     const pnames = [_][]const u8{"P1"};
     const clips = [_]SavedClip{.{ .track = 1, .start = 10, .len = 20, .pattern = 1 }};
     const notes2 = [_]SavedNote{.{ .step = 1, .len = 2, .pitch = 60 }};
@@ -1766,6 +1879,125 @@ test "persist: probeVersion——二进制看版本字节 / 截断或垃圾 → 
     try std.testing.expect(probeVersion(a, "{\"version\":3}") == null);
 }
 
+test "persist: v13 单位迁移——旧 `display_unit` 序号前移（dB 已删）、锚点表缺字段取默认" {
+    // v12 旧枚举：percent=0 midi=1 **db=2** bpm=3 pan=4 semitone=5 semitone_range=6
+    // v13 删了 db → 读 v12 档必须值迁移：2→percent，3..6 各 −1；越界 → percent
+    const a = std.testing.allocator;
+    var pts = [_]SavedLanePoint{.{ .step = 0, .value = 0 }};
+    var lanes = [_]SavedLane{
+        .{ .id = 1, .display_unit = 0, .points = &pts },
+        .{ .id = 2, .display_unit = 1, .points = &pts },
+        .{ .id = 3, .display_unit = 2, .points = &pts }, // 旧 dB
+        .{ .id = 4, .display_unit = 3, .points = &pts }, // 旧 bpm
+        .{ .id = 5, .display_unit = 4, .points = &pts }, // 旧 pan
+        .{ .id = 6, .display_unit = 5, .points = &pts }, // 旧 semitone
+        .{ .id = 7, .display_unit = 6, .points = &pts }, // 旧 semitone_range
+        .{ .id = 8, .display_unit = 99, .points = &pts }, // 损坏值
+    };
+    const proj = Project{ .auto_lanes = @constCast(&lanes) };
+
+    // ① 写 v12 旧布局 → 读回来应是**新序号**
+    {
+        const bytes = try toBinaryAtVersion(a, proj, 12);
+        defer a.free(bytes);
+        var parsed = try fromBinary(a, bytes);
+        defer parsed.deinit();
+        const got = parsed.value.auto_lanes;
+        try std.testing.expectEqual(@as(usize, 8), got.len);
+        try std.testing.expectEqual(@as(u8, 0), got[0].display_unit);
+        try std.testing.expectEqual(@as(u8, 1), got[1].display_unit);
+        try std.testing.expectEqual(@as(u8, 0), got[2].display_unit); // 旧 dB → 百分比
+        try std.testing.expectEqual(@as(u8, 2), got[3].display_unit); // 旧 bpm
+        try std.testing.expectEqual(@as(u8, 3), got[4].display_unit); // 旧 pan
+        try std.testing.expectEqual(@as(u8, 4), got[5].display_unit); // 旧 semitone
+        try std.testing.expectEqual(@as(u8, 5), got[6].display_unit); // 旧 semitone_range
+        try std.testing.expectEqual(@as(u8, 0), got[7].display_unit); // 损坏值 → 百分比
+    }
+
+    // ② 写当前版本 → 不再迁移（值就是写进去的那个）
+    {
+        const bytes = try toBinary(a, proj);
+        defer a.free(bytes);
+        var parsed = try fromBinary(a, bytes);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u8, 3), parsed.value.auto_lanes[3].display_unit);
+    }
+
+    // ③ 迁移表本身（纯函数）
+    try std.testing.expectEqual(@as(u8, 0), remapDisplayUnitLegacy(0));
+    try std.testing.expectEqual(@as(u8, 1), remapDisplayUnitLegacy(1));
+    try std.testing.expectEqual(@as(u8, 0), remapDisplayUnitLegacy(2));
+    try std.testing.expectEqual(@as(u8, 5), remapDisplayUnitLegacy(6));
+    try std.testing.expectEqual(@as(u8, 0), remapDisplayUnitLegacy(7));
+    try std.testing.expectEqual(@as(u8, 0), remapDisplayUnitLegacy(255));
+}
+
+test "persist: 媒体记录只有「绝对 + 锚点表」（v13 删掉了 v12 的 `*_rel`）" {
+    // **绊线**：再加回任何“\(相对字段\)”就等于恢复双份表示（同一份信息两种存法 →
+    // 迟早漂移成“工程搬走后一半素材找不到”）。相对路径**只有一处**：
+    // `SavedPathAnchor` 列表里的 `project` / `app_data` 项。
+    try std.testing.expect(!@hasField(SavedAudioStyle, "path_rel"));
+    try std.testing.expect(!@hasField(SavedDrumLayer, "asset_path_rel"));
+    try std.testing.expect(!@hasField(SavedDrumLayer, "plugin_path_rel"));
+    try std.testing.expect(!@hasField(SavedInstrument, "sf2_path_rel"));
+    try std.testing.expect(!@hasField(SavedInstrument, "plugin_path_rel"));
+    try std.testing.expect(!@hasField(SavedEffectSlot, "plugin_path_rel"));
+    // 锚点表必须在
+    try std.testing.expect(@hasField(SavedAudioStyle, "anchors"));
+    try std.testing.expect(@hasField(SavedDrumLayer, "anchors"));
+    try std.testing.expect(@hasField(SavedDrumLayer, "plugin_anchors"));
+    try std.testing.expect(@hasField(SavedInstrument, "sf2_anchors"));
+    try std.testing.expect(@hasField(SavedInstrument, "plugin_anchors"));
+    try std.testing.expect(@hasField(SavedEffectSlot, "plugin_anchors"));
+}
+
+test "persist: v12 档里 v13 字段必须全部跳过（漏登 = 整档错位）" {
+    // v13 新增的字段（所有媒体记录）：`anchors` / `sf2_anchors` / `plugin_anchors`。
+    // （漏登一个 → 读 v12 档时会从下个字段开始错位，最后报 `TrailingBinaryData`/`CorruptProject`）
+    // 注：v12 的 `*_rel` 已在 v13 **删除**（与锚点表的 project 项重复），故意不管旧开发档。
+    const a = std.testing.allocator;
+    const anch = [_]SavedPathAnchor{.{ .base = @backingInt(SavedAnchorBase.app_data), .rel = "vst3/Foo.vst3" }};
+    var lyrs = [_]SavedDrumLayer{
+        .{ .kind = 2, .plugin_path = "C:/v/A.vst3", .plugin_anchors = @constCast(&anch) },
+        .{ .kind = 3, .asset_path = "C:/s/k.wav", .anchors = @constCast(&anch) },
+    };
+    var pads = [_]SavedDrumPad{.{ .pitch = 36, .name = "Kick", .layers = &lyrs }};
+    var insts = [_]SavedInstrument{
+        .{ .name = "V", .kind = 2, .plugin_path = "C:/v/A.vst3", .plugin_anchors = @constCast(&anch), .kit = .{ .pads = &pads } },
+        .{ .name = "S", .kind = 4, .sf2_path = "C:/sf/p.sf2", .sf2_anchors = @constCast(&anch) },
+    };
+    const bands = [_]SavedEqBand{.{ .freq = 320, .gain_db = 3.5, .q = 2 }};
+    var effs = [_]SavedEffectSlot{.{ .kind = 5, .plugin_path = "C:/v/B.vst3", .plugin_anchors = @constCast(&anch), .bands = &bands }};
+    var mix = [_]SavedMixerChannel{.{ .volume = 0.9, .effects = &effs, .effect_count = 1 }};
+    const styles = [_]SavedAudioStyle{.{ .name = "K", .path = "C:/s/k.wav", .anchors = @constCast(&anch) }};
+    const proj = Project{
+        .instruments = &insts,
+        .mixer = &mix,
+        .audio_styles = @constCast(&styles),
+    };
+
+    // 写 v12 旧布局 → 读回来：v13 字段全部是默认值，且**没有多余字节**
+    {
+        const bytes = try toBinaryAtVersion(a, proj, 12);
+        defer a.free(bytes);
+        var parsed = try fromBinary(a, bytes); // ← 漏登则这里报错
+        defer parsed.deinit();
+        const p = parsed.value;
+        try std.testing.expectEqualStrings("C:/v/A.vst3", p.instruments[0].plugin_path);
+        try std.testing.expectEqual(@as(usize, 0), p.instruments[0].plugin_anchors.len);
+        try std.testing.expectEqualStrings("C:/sf/p.sf2", p.instruments[1].sf2_path);
+        try std.testing.expectEqual(@as(usize, 0), p.instruments[1].sf2_anchors.len);
+        const ly0 = p.instruments[0].kit.pads[0].layers[0];
+        try std.testing.expectEqual(@as(usize, 0), ly0.plugin_anchors.len);
+        const ly1 = p.instruments[0].kit.pads[0].layers[1];
+        try std.testing.expectEqualStrings("C:/s/k.wav", ly1.asset_path);
+        try std.testing.expectEqual(@as(usize, 0), ly1.anchors.len);
+        try std.testing.expectEqual(@as(usize, 0), p.mixer[0].effects[0].plugin_anchors.len);
+        try std.testing.expectEqualStrings("C:/s/k.wav", p.audio_styles[0].path);
+        try std.testing.expectEqual(@as(usize, 0), p.audio_styles[0].anchors.len);
+    }
+}
+
 test "persist: v6 / v7 / v8 三种旧布局都能读（字段门控不吞字节 + ×40 迁移）" {
     // 版本 → 引入内容（读者靠 `introducedVersion` 跳字段，**不靠补丁函数**）：
     //   v6 = 鼓组 VST3 层 / 音频片段 / 音频样式；v7 = instrument_order；
@@ -1944,18 +2176,24 @@ test "persist: 版本门控——v9 新字段在 v8 档里必须全部跳过（�
     try std.testing.expect(!legacySkip(10, SavedInstrument, "pitch"));
     try std.testing.expect(legacySkip(10, SavedInstrument, "bend_range")); // v11 才有
     try std.testing.expect(!legacySkip(11, SavedInstrument, "bend_range"));
-    // **v12 新字段**（媒体定位：相对兜底/指纹/字节数/时长/名字自定义）：
+    // **v12 新字段**（指纹/字节数/时长/名字自定义）：
     // 旧档必须全部跳过——**漏登一个就是整档错位**（与 `SavedDrumLayer.uid` 同型）
-    try std.testing.expect(legacySkip(11, SavedAudioStyle, "path_rel"));
+    // 注：v12 的 `*_rel` 在 v13 已删（被锚点表的 project 项取代），不再有门控要验。
     try std.testing.expect(legacySkip(11, SavedAudioStyle, "fp"));
     try std.testing.expect(legacySkip(11, SavedAudioStyle, "file_bytes"));
     try std.testing.expect(legacySkip(11, SavedAudioStyle, "dur_ms"));
     try std.testing.expect(legacySkip(11, SavedAudioStyle, "name_custom"));
-    try std.testing.expect(legacySkip(11, SavedDrumLayer, "asset_path_rel"));
     try std.testing.expect(legacySkip(11, SavedDrumLayer, "fp"));
     try std.testing.expect(legacySkip(11, SavedDrumLayer, "file_bytes"));
     try std.testing.expect(legacySkip(11, SavedDrumLayer, "dur_ms"));
-    try std.testing.expect(legacySkip(11, SavedInstrument, "sf2_path_rel"));
+    try std.testing.expect(legacySkip(11, SavedInstrument, "fp") == false); // SavedInstrument 没这字段
+    // **v13 新字段**（锚点表）也要门控
+    try std.testing.expect(legacySkip(12, SavedAudioStyle, "anchors"));
+    try std.testing.expect(legacySkip(12, SavedDrumLayer, "anchors"));
+    try std.testing.expect(legacySkip(12, SavedDrumLayer, "plugin_anchors"));
+    try std.testing.expect(legacySkip(12, SavedInstrument, "sf2_anchors"));
+    try std.testing.expect(legacySkip(12, SavedInstrument, "plugin_anchors"));
+    try std.testing.expect(legacySkip(12, SavedEffectSlot, "plugin_anchors"));
     try std.testing.expect(!legacySkip(12, SavedAudioStyle, "dur_ms"));
     try std.testing.expect(!legacySkip(12, SavedDrumLayer, "dur_ms"));
 }

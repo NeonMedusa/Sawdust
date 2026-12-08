@@ -149,7 +149,7 @@ pub fn draw(ui: *Ui, app: *App) void {
                 // 自动化是**位置域叠加**（默认：曲线最低点 = 静音、最高点 = +5 dB），所以“合成 dB”才是听感值。
                 if (view_lane.Target.isVolume(win.target)) {
                     var db_buf: [16]u8 = undefined;
-                    const dbt = view_lane.formatValue(.db, v, &db_buf);
+                    const dbt = view_lane.formatDb(v, &db_buf);
                     break :blk2 std.fmt.bufPrint(&sb, "基准 {d:.2}（{s} · {s}）  →  合成 {d:.2}（{s} dB）", .{ base, kind_txt, pol_txt, v, dbt }) catch "";
                 }
                 break :blk2 std.fmt.bufPrint(&sb, "基准 {d:.2}（{s} · {s}）  →  合成 {d:.2}", .{ base, kind_txt, pol_txt, v }) catch "";

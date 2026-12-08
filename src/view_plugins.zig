@@ -18,6 +18,22 @@ const row_h: i32 = 20;
 const list_row_h: i32 = 18;
 const tag_w: i32 = 80; // 结果行角色标签列宽
 
+/// 扫描路径的**显示形态**：落在应用目录下 → 把 **exe 目录**前缀换成 `~`。
+/// 例：`<exe>/data/vst3` → `~/data/vst3`（用户自己挑的普通目录原样返回）。
+/// 只在两边都是绝对路径时替换（便携模式 `data/` 是相对路径 → 原样显示，不抄写）。
+pub fn displayScanPath(app: *const App, path: []const u8, out: []u8) []const u8 {
+    const dr = app.dataRoot();
+    if (dr.len == 0 or path.len == 0) return path;
+    if (!std.fs.path.isAbsolute(dr) or !std.fs.path.isAbsolute(path)) return path;
+    const parent = std.fs.path.dirname(dr) orelse return path;
+    if (parent.len == 0) return path;
+    // 前缀相等（Windows 路径忽略大小写）+ 后一个字符是分隔符
+    if (path.len <= parent.len) return path;
+    if (!std.ascii.eqlIgnoreCase(path[0..parent.len], parent)) return path;
+    if (path[parent.len] != '/' and path[parent.len] != '\\') return path;
+    return std.fmt.bufPrint(out, "~{s}", .{path[parent.len..]}) catch path;
+}
+
 /// 相对时间文本（buf 由调用方提供）
 fn agoText(ts: i64, buf: []u8) []const u8 {
     if (ts <= 0) return "从未扫描";
@@ -92,7 +108,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 app.plugin_cfg_dirty = true;
                 break; // 列表已变：本帧停止画后续行（防悬垂）
             }
-            ui.labelClipped(f.path, path_x, ry + 3, @max(8, del_x - path_x - 6), if (f.enabled) ui.theme.text else ui.theme.text_dim);
+            var disp_buf: [1024]u8 = undefined;
+            ui.labelClipped(displayScanPath(app, f.path, &disp_buf), path_x, ry + 3, @max(8, del_x - path_x - 6), if (f.enabled) ui.theme.text else ui.theme.text_dim);
         }
         yy += @as(i32, @intCast(cfg.folders.items.len)) * row_h;
     }
@@ -125,7 +142,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
                 app.plugin_cfg_dirty = true;
                 break;
             }
-            ui.labelClipped(p, left, ry + 3, @max(8, del_x - left - 6), ui.theme.text);
+            var disp_buf2: [1024]u8 = undefined;
+            ui.labelClipped(displayScanPath(app, p, &disp_buf2), left, ry + 3, @max(8, del_x - left - 6), ui.theme.text);
         }
         yy += @as(i32, @intCast(cfg.files.items.len)) * row_h;
     }
@@ -340,4 +358,38 @@ fn drawResultRow(ui: *Ui, e: *const plugin_db.Entry, x: i32, ry: i32, w: i32, li
         ui.labelClipped(std.fs.path.basename(e.path), x + tag_w, y, 200, ui.theme.text_dim);
         ui.labelClipped(e.err, x + tag_w + 206, y, @max(20, w - tag_w - 214), ui.theme.danger);
     }
+}
+
+test "view_plugins: 扫描路径显示——应用目录（`<exe>/data`）缩写为 `~/data/...`" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.deinitAll();
+    const sep = std.fs.path.sep;
+    const exe_dir: []const u8 = if (@import("builtin").os.tag == .windows) "C:\\Apps\\Sawdust" else "/opt/sawdust";
+    var data_buf: [256]u8 = undefined;
+    const data_dir = try std.fmt.bufPrint(&data_buf, "{s}{c}data", .{ exe_dir, sep });
+    app.setDataRoot(data_dir);
+
+    var out: [512]u8 = undefined;
+    // ① 应用目录下的目录 → `~/data/...`
+    var in_buf: [256]u8 = undefined;
+    const inner = try std.fmt.bufPrint(&in_buf, "{s}{c}vst3", .{ data_dir, sep });
+    var want_buf: [256]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "~{c}data{c}vst3", .{ sep, sep });
+    try std.testing.expectEqualStrings(want, displayScanPath(&app, inner, &out));
+    // ② 普通目录 → 原样
+    try std.testing.expectEqualStrings("D:\\VST3", displayScanPath(&app, "D:\\VST3", &out));
+    // ③ **同级但不同目录**（`...\Sawdust2\vst3`，前缀字符相同）→ 原样（必须是整段分量相等）
+    var near_buf: [256]u8 = undefined;
+    const near = try std.fmt.bufPrint(&near_buf, "{s}2{c}vst3", .{ exe_dir, sep });
+    try std.testing.expectEqualStrings(near, displayScanPath(&app, near, &out));
+    // ③b 而 **exe 目录下的任意子目录**（不只是 data/）都属于“应用内” → 缩写
+    var sub_buf: [256]u8 = undefined;
+    const sub = try std.fmt.bufPrint(&sub_buf, "{s}{c}myplug", .{ exe_dir, sep });
+    var sub_want_buf: [256]u8 = undefined;
+    const sub_want = try std.fmt.bufPrint(&sub_want_buf, "~{c}myplug", .{sep});
+    try std.testing.expectEqualStrings(sub_want, displayScanPath(&app, sub, &out));
+    // ④ 便携模式（`data_root` 是相对 `data`）→ 不缩写（不能抄写）
+    app.setDataRoot("data");
+    try std.testing.expectEqualStrings(inner, displayScanPath(&app, inner, &out));
 }

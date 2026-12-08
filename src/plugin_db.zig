@@ -48,11 +48,23 @@ pub const Config = struct {
         self.arena.deinit();
     }
 
-    /// 默认配置：VST3 规范的两个标准位置（系统级 + 用户级；可增删）。
+    /// 默认配置：VST3 规范的两个标准位置（系统级 + 用户级；可增删）+ **内置应用目录**
+    /// （`<data>/vst3`、`<data>/soundfonts`：把插件/音色库丢进 exe 旁的 data 就能被扫到）。
+    /// 注：应用目录里的 **小写 `soundfonts`**——系统级的 `Common Files/SoundFonts` 是别人建的大写，好区分。
     /// 注：不含 `Program Files (x86)`——宿主是 64 位，32 位插件扫了也载不了
     /// （只会得到 BadImage 噪音），需要时用户手动加。
-    pub fn initDefaults(backing: std.mem.Allocator) Config {
+    ///
+    /// **只在没有 `plugins.json`（或它损坏）时用**：用户在管理器里删掉的目录
+    /// 不会被下次启动加回来（重启不复活）。
+    pub fn initDefaults(backing: std.mem.Allocator, data_root: []const u8) Config {
         var cfg = Config{ .arena = std.heap.ArenaAllocator.init(backing) };
+        // 内置应用目录（相对 `<exe>/data`，与路径锚点 `app_data` 同一目标）
+        if (data_root.len > 0) {
+            for ([_][]const u8{ "vst3", "soundfonts" }) |sub| {
+                const p = std.fmt.allocPrint(cfg.alloc(), "{s}/{s}", .{ data_root, sub }) catch continue;
+                _ = cfg.addFolder(p) catch false;
+            }
+        }
         if (builtin.os.tag == .linux) {
             // VST3 规范位置：系统级 + 用户级；再补一个常见的额外目录。
             _ = cfg.addFolder("/usr/lib/vst3") catch false;
@@ -149,13 +161,13 @@ pub const Config = struct {
     };
 
     /// 读配置；文件缺失/损坏 → 默认配置（不报错——管理器永远能开起来；
-    /// 损坏文件会在下次 save 时被覆盖）。
+    /// 损坏文件会在下次 save 时被覆盖）。读到了就**完全照它走**（不补默认目录）。
     pub fn load(io: std.Io, backing: std.mem.Allocator, data_root: []const u8) Config {
         var path_buf: [1024]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ data_root, config_file }) catch return initDefaults(backing);
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, backing, .unlimited) catch return initDefaults(backing);
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ data_root, config_file }) catch return initDefaults(backing, data_root);
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, backing, .unlimited) catch return initDefaults(backing, data_root);
         defer backing.free(data);
-        const parsed = std.json.parseFromSlice(DiskConfig, backing, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return initDefaults(backing);
+        const parsed = std.json.parseFromSlice(DiskConfig, backing, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return initDefaults(backing, data_root);
         defer parsed.deinit();
 
         var cfg = Config{ .arena = std.heap.ArenaAllocator.init(backing) };
@@ -608,6 +620,61 @@ test "plugin_db: 配置——默认值 / 往返 / 去重 / 删除" {
     try std.testing.expect(!cfg2.removeFolder("D:\\nope"));
     try std.testing.expect(cfg2.removeFile("D:\\x\\A.vst3"));
     try std.testing.expect(!cfg2.removeFile("D:\\x\\A.vst3"));
+}
+
+test "plugin_db: 内置应用目录——只在**默认配置**里有；用户删掉后不复活" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+
+    const has_app_folders = struct {
+        fn f(cfg: *const Config, data_root: []const u8) bool {
+            var vst3: [1024]u8 = undefined;
+            var sf2: [1024]u8 = undefined;
+            const w_v = std.fmt.bufPrint(&vst3, "{s}/vst3", .{data_root}) catch return false;
+            const w_s = std.fmt.bufPrint(&sf2, "{s}/soundfonts", .{data_root}) catch return false;
+            var a = false;
+            var b = false;
+            for (cfg.folders.items) |f2| {
+                if (std.ascii.eqlIgnoreCase(f2.path, w_v)) a = true;
+                if (std.ascii.eqlIgnoreCase(f2.path, w_s)) b = true;
+            }
+            return a and b;
+        }
+    }.f;
+
+    // ① 首次（无 plugins.json）→ 默认配置里带这两个目录
+    {
+        var cfg = Config.load(io, alloc, root);
+        defer cfg.deinit();
+        try std.testing.expect(has_app_folders(&cfg, root));
+    }
+    // ② 用户把它们删了（存盘）→ 重启**不得复活**（`load` 完全照 plugins.json 走）
+    {
+        var cfg = Config.load(io, alloc, root);
+        defer cfg.deinit();
+        var vst3: [1024]u8 = undefined;
+        var sf2: [1024]u8 = undefined;
+        const w_v = try std.fmt.bufPrint(&vst3, "{s}/vst3", .{root});
+        const w_s = try std.fmt.bufPrint(&sf2, "{s}/soundfonts", .{root});
+        try std.testing.expect(cfg.removeFolder(w_v));
+        try std.testing.expect(cfg.removeFolder(w_s));
+        _ = try cfg.addFolder("D:/OnlyThis"); // 留一条自己的，确认它也不丢
+        try cfg.save(io, root);
+    }
+    {
+        var cfg = Config.load(io, alloc, root);
+        defer cfg.deinit();
+        try std.testing.expect(!has_app_folders(&cfg, root)); // ← 不复活
+        var has_only = false;
+        for (cfg.folders.items) |f2| {
+            if (std.mem.eql(u8, f2.path, "D:/OnlyThis")) has_only = true;
+        }
+        try std.testing.expect(has_only);
+    }
 }
 
 const jsonl_sample =

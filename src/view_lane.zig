@@ -961,11 +961,10 @@ pub const Rect = struct { x: i32, y: i32, w: i32, h: i32 };
 pub const Unit = enum {
     percent, // 0–100
     midi, // 0–127
-    /// **已废弃**（不再出现在单位循环里；用户拍板：对 0..1 的深度曲线没意义）。
-    /// 但**必须保留在这里**：显示单位存的是枚举序号，删掉它会让后面
-    /// `bpm` / `pan` / `semitone` / `semitone_range` 的序号整体前移 → 旧档读错。
-    /// 将来随一次存档格式升级（抬版本 + 迁移函数）一起移除。
-    db, // **音量推子锥度**：40·log10(v)（= `audio.faderDb`），−60dB 及以下 = 静音
+    // 注：这里曾是 `db`（**v13 已删**）。它曾经占序号 2，删掉后后面成员序号整体前移
+    // → 旧档（v12 及以前）的 `SavedLane.display_unit` 必须**值迁移**：
+    // 旧 2 → percent，旧 3..6 → 各 −1（见 `persist.fromBinary` 的 `remapDisplayUnits`）。
+    // dB **仍可文本输入**（推子），但不在单位循环里，也不是存档单位：见 `formatDb`/`parseDb`。
     bpm, // 20–999
     pan, // 0..1（0.50 = 居中）
     /// **弯音**（半音，带符号；0 = 不弯）。换算 = (v−0.5)·2·`bend_range`（默认 ±2）。
@@ -978,7 +977,6 @@ pub const Unit = enum {
         return switch (u) {
             .percent => "百分比",
             .midi => "MIDI",
-            .db => "dB",
             .bpm => "BPM",
             .pan => "PAN",
             .semitone => "半音",
@@ -1011,18 +1009,6 @@ pub fn formatValue(u: Unit, v: f32, buf: []u8) []const u8 {
     return switch (u) {
         .percent => std.fmt.bufPrint(buf, "{d}", .{@as(i32, @intFromFloat(@round(vc * 100.0)))}) catch "",
         .midi => std.fmt.bufPrint(buf, "{d}", .{@as(i32, @intFromFloat(@round(vc * 127.0)))}) catch "",
-        // **废弃分支**：只为“旧档里已存成 dB 的曲线”还能正确显示（见 `Unit.db` 注释）。
-        // 将来随存档格式升级删掉 `Unit.db` 时，这里与 `parseValue(.db)` 一起删。
-        .db => blk: {
-            if (vc <= 0.0005) break :blk "静音";
-            // **与音量推子锥度同一映射**（gain = (v/0.75)² ⇒ dB = 40·log10(v/0.75)；
-            // v=0.75 → 0 dB，v=1 → +5 dB）：否则推子读数与曲线 dB 单位会打架。
-            const db = 40.0 * std.math.log10(vc / 0.75);
-            // ≤ −60 dB 就叫静音（与 `parseValue` “≤−60 = 0”对称，否则会显示“−120.0”却听着是静音）
-            if (db <= -59.95) break :blk "静音";
-            const dbc = std.math.clamp(db, -60.0, 6.0);
-            break :blk std.fmt.bufPrint(buf, "{d:.1}", .{dbc}) catch "";
-        },
         .bpm => std.fmt.bufPrint(buf, "{d}", .{@as(i32, @intFromFloat(@round(Target.bpmFromNorm(vc))))}) catch "",
         .pan => blk: {
             // **0..1，两位小数**（0.50 = 居中）——全项目一个声像域，不再用 L/R 百分比
@@ -1057,12 +1043,6 @@ pub fn parseValue(u: Unit, text_in: []const u8) ?f32 {
             const x = std.fmt.parseFloat(f32, text) catch return null;
             return std.math.clamp(x / 127.0, 0.0, 1.0);
         },
-        .db => {
-            const x = std.fmt.parseFloat(f32, text) catch return null;
-            if (x <= -60.0) return 0.0; // −60dB 及以下 = 静音（用户拍板）
-            // 与 `formatValue(.db)` 同式（推子锥度：位置 = 0.75 · 10^(dB/40)，+5 dB 封顶）
-            return std.math.clamp(0.75 * std.math.pow(f32, 10.0, x / 40.0), 0.0, 1.0);
-        },
         .bpm => {
             const x = std.fmt.parseFloat(f32, text) catch return null;
             return std.math.clamp((x - 20.0) / 979.0, 0.0, 1.0);
@@ -1082,6 +1062,27 @@ pub fn parseValue(u: Unit, text_in: []const u8) ?f32 {
             return std.math.clamp(x / @import("model.zig").bend_range_max, 0.0, 1.0);
         },
     }
+}
+
+/// **dB 文本 ↔ 推子位置**（不是显示单位！dB 已从单位循环/存档单位里删除，
+/// 但仍保留为**推子文本输入**的写法：用户可以直接输 `-7`）。
+/// 映射 = 音量推子锥度：位置 0.75 = 0 dB、顶部 1.0 = +5 dB（`audio.faderGain`）。
+pub fn formatDb(v: f32, buf: []u8) []const u8 {
+    const vc = std.math.clamp(v, 0.0, 1.0);
+    if (vc <= 0.0005) return "静音"; // 约 −∞ dB
+    const db = 40.0 * std.math.log10(vc / 0.75);
+    // ≤ −60 dB 就叫静音（与 `parseDb` 的“≤−60 = 0”对称，否则会显示−120.0 却听着是静音）
+    if (db <= -59.95) return "静音";
+    return std.fmt.bufPrint(buf, "{d:.1}", .{std.math.clamp(db, -60.0, 6.0)}) catch "";
+}
+
+pub fn parseDb(text_in: []const u8) ?f32 {
+    const text = std.mem.trim(u8, text_in, " ");
+    if (text.len == 0) return null;
+    const x = std.fmt.parseFloat(f32, text) catch return null;
+    if (x <= -60.0) return 0.0; // −60 dB 及以下 = 静音（用户拍板）
+    // 与 `formatDb` 同式（推子锥度：位置 = 0.75 · 10^(dB/40)，+5 dB 封顶）
+    return std.math.clamp(0.75 * std.math.pow(f32, 10.0, x / 40.0), 0.0, 1.0);
 }
 
 /// 该 lane 可作为显示单位循环切换的单位（按目标种类过滤：BPM 曲线不出现 PAN 等）
@@ -1380,13 +1381,23 @@ test "unit: 归一化 ↔ 显示 往返稳定（dB 有舍入，其余精确）" 
     try std.testing.expectApproxEqAbs(midi_v, parseValue(.midi, "64").?, 1e-6);
 
     // dB：**推子锥度**（位置 0.75 = 0 dB，顶部 1.0 = +5.0）；−60dB 及以下 = 静音（用户拍板）
-    try std.testing.expectEqualStrings("-7.0", formatValue(.db, 0.5, &buf));
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), parseValue(.db, "-7.0").?, 0.01);
-    try std.testing.expectEqualStrings("0.0", formatValue(.db, 0.75, &buf));
-    try std.testing.expectEqualStrings("5.0", formatValue(.db, 1.0, &buf));
-    try std.testing.expectEqualStrings("静音", formatValue(.db, 0.0, &buf));
-    try std.testing.expectEqual(@as(?f32, 0.0), parseValue(.db, "-60"));
-    try std.testing.expectEqual(@as(?f32, 0.0), parseValue(.db, "-80"));
+    // 注：dB 已从“显示单位”里删除（v13），文本换算走独立的 `formatDb`/`parseDb`
+    try std.testing.expectEqualStrings("-7.0", formatDb(0.5, &buf));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), parseDb("-7.0").?, 0.01);
+    try std.testing.expectEqualStrings("0.0", formatDb(0.75, &buf));
+    try std.testing.expectEqualStrings("5.0", formatDb(1.0, &buf));
+    try std.testing.expectEqualStrings("静音", formatDb(0.0, &buf));
+    try std.testing.expectEqual(@as(?f32, 0.0), parseDb("-60"));
+    try std.testing.expectEqual(@as(?f32, 0.0), parseDb("-80"));
+
+    // **单位枚举序号**（存档里存序号，v13 删了 `db` 后整体前移）—— 碎线测试：
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(Unit.percent));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(Unit.midi));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(Unit.bpm));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(Unit.pan));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(Unit.semitone));
+    try std.testing.expectEqual(@as(u8, 5), @backingInt(Unit.semitone_range));
+    // （旧档序号 → 新序号的迁移在 `persist.zig` 自己的测试里验）
 
     // BPM：`model.bpm_min`–`model.bpm_max`（归一化 ↔ 真实 BPM 用 `Target` 的那一套）
     const bpm_v: f32 = Target.normFromBpm(120.0);
@@ -1409,8 +1420,9 @@ test "unit: 归一化 ↔ 显示 往返稳定（dB 有舍入，其余精确）" 
     try std.testing.expectEqual(Unit.midi, lane.display_unit);
     cycleUnit(&lane);
     try std.testing.expectEqual(Unit.percent, lane.display_unit); // 回环
-    // 旧工程里存过 dB 的：不崩、显示为 dB，点一下回到百分比
-    lane.display_unit = .db;
+    // 旧工程里存过 dB 的：v13 读档时已迁成百分比（迁移表见 `persist.remapDisplayUnitLegacy`），
+    // 这里只能验“单位不在循环里也不崩”：手动设一个列表外的单位 → 回落第一项。
+    lane.display_unit = .semitone;
     cycleUnit(&lane);
     try std.testing.expectEqual(Unit.percent, lane.display_unit);
 }
