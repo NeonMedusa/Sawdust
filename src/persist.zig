@@ -124,6 +124,15 @@ const removed_fields = [_]RemovedField{
     // 6) SavedSynth.bend_range：v11 迁到乐器级（`SavedInstrument.bend_range`）；它在 SavedSynth 末尾。
     //    旧 v10 档里有它 → 读旧档时必须跳过，否则字节流错位（与 v5 事故同型）。
     .{ .owner = "SavedSynth", .name = "bend_range", .before = "", .T = u8, .removed_in = binary_version_v11, .added_in = binary_version_v10 },
+    // 7) **v12 → v13 删掉的 `*_rel`**（v12 = **V34 正式发布版的格式**）：
+    //    只有三个字段（`plugin_path_rel` 是 v13 开发期的中间产物，**从未进过 v12 档**，不得登记：
+    //    登记了反而会让 v12 多跳一个字符串 → 整档错位）。
+    //    不登记 → 读 v12 档会把这些字节当后面的字段 → `CorruptProject`（实测：V34 工程打不开）。
+    //    代价（已知）：v12 里的**值被丢弃**——升级后那批素材只剩绝对路径，
+    //    绝对路径也失效时进重定位面板（指纹/尺寸/时长仍在，能找回来）。
+    .{ .owner = "SavedDrumLayer", .name = "asset_path_rel", .before = "fp", .T = []const u8, .removed_in = binary_version_v13, .added_in = binary_version_v12 },
+    .{ .owner = "SavedAudioStyle", .name = "path_rel", .before = "name_custom", .T = []const u8, .removed_in = binary_version_v13, .added_in = binary_version_v12 },
+    .{ .owner = "SavedInstrument", .name = "sf2_path_rel", .before = "kit", .T = []const u8, .removed_in = binary_version_v13, .added_in = binary_version_v12 },
 };
 
 /// 默认文件名
@@ -816,7 +825,15 @@ fn binWriteRemoved(comptime T: type, w: *BinWriter, comptime before: []const u8)
 fn binReadRemoved(comptime T: type, r: *BinReader, a: std.mem.Allocator, comptime before: []const u8) !void {
     inline for (removed_fields) |rf| {
         if (comptime removedMatches(T, rf, before)) {
-            if (r.version < rf.removed_in and r.version >= rf.added_in) _ = try binReadValue(rf.T, r, a);
+            if (r.version < rf.removed_in and r.version >= rf.added_in) {
+                if (comptime rf.T == []const u8) {
+                    // 字符串：**只跳过、不分配**（varint 长度 + 字节）；读掉就丢弃
+                    const n = try r.varint();
+                    _ = try r.take(@intCast(n));
+                } else {
+                    _ = try binReadValue(rf.T, r, a);
+                }
+            }
         }
     }
 }
@@ -1851,9 +1868,10 @@ test "persist: removed_fields / changed_fields 表自检（填错会静默错位
         try std.testing.expect(!@hasField(T, rf.name));
         // 2) `before` 必须是当前存在的字段（空串 = 结尾）
         if (rf.before.len > 0) try std.testing.expect(@hasField(T, rf.before));
-        // 3) 类型不能是带堆内存的（“读掉丢弃”只用得上标量/可选标量）
+        // 3) 类型只能是标量/可选标量（“读掉丢弃”不分配）；字符串（`[]const u8`）另走到
+        //    `binReadRemoved` 的“只跳过”分支——它对 v12 → v13 删掉的 `*_rel` 必需。
         const Info = @typeInfo(rf.T);
-        try std.testing.expect(Info == .int or Info == .float or Info == .bool or Info == .optional);
+        try std.testing.expect(Info == .int or Info == .float or Info == .bool or Info == .optional or rf.T == []const u8);
     }
     inline for (changed_fields) |cf| {
         const T = structByOwner(cf.owner);
@@ -1881,6 +1899,37 @@ test "persist: probeVersion——二进制看版本字节 / 截断或垃圾 → 
     // 非二进制（旧 JSON / 干脆是垃圾）→ null
     try std.testing.expect(probeVersion(a, "definitely not a project") == null);
     try std.testing.expect(probeVersion(a, "{\"version\":3}") == null);
+}
+
+test "persist: v12（V34）媒体字段清单——removed_fields 必须**刚好**补上 v13 删掉的那几个" {
+    // v12 = **V34 正式发布版的格式**：里面有、v13 已删的字段清单（从归档版结构体抄下来）。
+    // 误登记一个“v12 根本没有”的字段 → 读 v12 时会多跳一个字符串 → 整档错位
+    // （实测：把 v13 开发期才有的 `plugin_path_rel` 当 v12 字段登记，V34 工程直接打不开）。
+    const Gone = struct { owner: []const u8, name: []const u8 };
+    const expect_gone = [_]Gone{
+        .{ .owner = "SavedDrumLayer", .name = "asset_path_rel" },
+        .{ .owner = "SavedAudioStyle", .name = "path_rel" },
+        .{ .owner = "SavedInstrument", .name = "sf2_path_rel" },
+    };
+    // ① 该登记的都在（且版本区间正确）
+    for (expect_gone) |g| {
+        var found = false;
+        inline for (removed_fields) |rf| {
+            if (std.mem.eql(u8, rf.owner, g.owner) and std.mem.eql(u8, rf.name, g.name) and
+                rf.added_in == binary_version_v12 and rf.removed_in == binary_version_v13) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    // ② v12→v13 区间的登记里**不能有别的**（多登一个就多跳字节）
+    inline for (removed_fields) |rf| {
+        if (rf.added_in == binary_version_v12 and rf.removed_in == binary_version_v13) {
+            var ok = false;
+            inline for (expect_gone) |g| {
+                if (std.mem.eql(u8, rf.owner, g.owner) and std.mem.eql(u8, rf.name, g.name)) ok = true;
+            }
+            try std.testing.expect(ok);
+        }
+    }
 }
 
 test "persist: v13 单位迁移——旧 `display_unit` 序号前移（dB 已删）、锚点表缺字段取默认" {
