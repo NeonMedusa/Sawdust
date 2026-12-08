@@ -708,7 +708,9 @@ pub fn draw(
                 res = .{ .changed = true, .atomic = true, .kind = .reset_curve };
             } else if (hit_anchor == null) {
                 const st = @max(0, stepOfX(ui.mouse_x, x, step_px, zoom, scroll_s));
-                _ = lane.insertPoint(alloc, st, valueOfY(ui.mouse_y, y, h));
+                const ni = lane.insertPoint(alloc, st, valueOfY(ui.mouse_y, y, h));
+                // 放完即**选中**（用户要求）：接着就能去行头列直接键入数值/看到读数
+                if (ni < lane.points.items.len) lane.sel_idx = ni;
                 res = .{ .changed = true, .atomic = true, .kind = .add_point };
             }
         } else if (hit_anchor) |i| {
@@ -959,6 +961,10 @@ pub const Rect = struct { x: i32, y: i32, w: i32, h: i32 };
 pub const Unit = enum {
     percent, // 0–100
     midi, // 0–127
+    /// **已废弃**（不再出现在单位循环里；用户拍板：对 0..1 的深度曲线没意义）。
+    /// 但**必须保留在这里**：显示单位存的是枚举序号，删掉它会让后面
+    /// `bpm` / `pan` / `semitone` / `semitone_range` 的序号整体前移 → 旧档读错。
+    /// 将来随一次存档格式升级（抬版本 + 迁移函数）一起移除。
     db, // **音量推子锥度**：40·log10(v)（= `audio.faderDb`），−60dB 及以下 = 静音
     bpm, // 20–999
     pan, // 0..1（0.50 = 居中）
@@ -1005,6 +1011,8 @@ pub fn formatValue(u: Unit, v: f32, buf: []u8) []const u8 {
     return switch (u) {
         .percent => std.fmt.bufPrint(buf, "{d}", .{@as(i32, @intFromFloat(@round(vc * 100.0)))}) catch "",
         .midi => std.fmt.bufPrint(buf, "{d}", .{@as(i32, @intFromFloat(@round(vc * 127.0)))}) catch "",
+        // **废弃分支**：只为“旧档里已存成 dB 的曲线”还能正确显示（见 `Unit.db` 注释）。
+        // 将来随存档格式升级删掉 `Unit.db` 时，这里与 `parseValue(.db)` 一起删。
         .db => blk: {
             if (vc <= 0.0005) break :blk "静音";
             // **与音量推子锥度同一映射**（gain = (v/0.75)² ⇒ dB = 40·log10(v/0.75)；
@@ -1090,9 +1098,9 @@ pub fn unitCycle(lane: *const Lane, out: *[4]Unit) []const Unit {
             n += 1;
         },
         else => {
+            // 只有百分比 ↔ MIDI（**dB 已从循环里去掉**，用户拍板：对 0..1 的深度曲线没意义）。
+            // 枚举/存档字段**不动**：旧工程里选过 dB 的曲线仍能正确显示，点一下单位按钮即可换走。
             out[n] = .midi;
-            n += 1;
-            out[n] = .db;
             n += 1;
         },
         .pitch_bend => {
@@ -1113,11 +1121,15 @@ pub fn unitCycle(lane: *const Lane, out: *[4]Unit) []const Unit {
 pub fn cycleUnit(lane: *Lane) void {
     var buf: [4]Unit = undefined;
     const list = unitCycle(lane, &buf);
-    var i: usize = 0;
-    while (i < list.len) : (i += 1) {
-        if (list[i] == lane.display_unit) break;
+    // 当前单位不在可选列表里（旧档存过 dB）→ 回到第一个（百分比）
+    var next: usize = 0;
+    for (list, 0..) |u, i| {
+        if (u == lane.display_unit) {
+            next = (i + 1) % list.len;
+            break;
+        }
     }
-    lane.display_unit = list[(i + 1) % list.len];
+    lane.display_unit = list[next];
 }
 
 /// **行头列顶部两行**（两个编辑区共用）：
@@ -1388,17 +1400,19 @@ test "unit: 归一化 ↔ 显示 往返稳定（dB 有舍入，其余精确）" 
     try std.testing.expectApproxEqAbs(@as(f32, 0.34), parseValue(.pan, "0.34").?, 1e-6);
     try std.testing.expectEqual(@as(?f32, 1.0), parseValue(.pan, "9")); // 钳制
     try std.testing.expectEqual(@as(?f32, null), parseValue(.pan, "C")); // 旧别名已废
-    // 单位循环：按目标种类过滤
+    // 单位循环：按目标种类过滤（普通参数 = 百分比 ↔ MIDI；dB 已从循环里去掉）
     var lane = Lane{ .target = .{ .kind = .mixer_vol, .uid = 1 } };
     var cyc: [4]Unit = undefined;
-    try std.testing.expectEqual(@as(usize, 3), unitCycle(&lane, &cyc).len);
+    try std.testing.expectEqual(@as(usize, 2), unitCycle(&lane, &cyc).len);
     lane.display_unit = .percent;
     cycleUnit(&lane);
     try std.testing.expectEqual(Unit.midi, lane.display_unit);
     cycleUnit(&lane);
-    try std.testing.expectEqual(Unit.db, lane.display_unit);
-    cycleUnit(&lane);
     try std.testing.expectEqual(Unit.percent, lane.display_unit); // 回环
+    // 旧工程里存过 dB 的：不崩、显示为 dB，点一下回到百分比
+    lane.display_unit = .db;
+    cycleUnit(&lane);
+    try std.testing.expectEqual(Unit.percent, lane.display_unit);
 }
 
 /// **横向值参考线**（两个编辑区共用）：把值域 0..1 **等分 8 份**，

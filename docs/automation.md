@@ -391,7 +391,7 @@ Target  { kind, idx }               // .cc(号) .mixer_vol(ch) .mixer_pan(ch) .m
 
 ```
 ┌──────────────┐
-│ 单位：dB      │ ← 行1：**单位按钮**（点击循环；亮白字；`view_lane.drawValueHeader`；label 用中文：`百分比/MIDI/dB/BPM/PAN`）
+│ 单位：百分比  │ ← 行1：**单位按钮**（点击循环；亮白字；`view_lane.drawValueHeader`；label 用中文：`百分比/MIDI`，声像类还有 `PAN`）
 │ 值：64        │ ← 行2：**当前点的值**（点击 → 键入；`formatValue` / `parseValue`）
 ├──────────────┤
 │ 主通道音量     │ ← **曲线列表**（来自曲线仓库 + 绑定表，行高 18，可滚动）
@@ -413,7 +413,12 @@ Target  { kind, idx }               // .cc(号) .mixer_vol(ch) .mixer_pan(ch) .m
 
 - `Curve.display_unit ∈ {percent, midi, db, bpm, pan}`，**存储永远是归一化 0..1**，单位只管显示与键入；
 - 行头列**第 1 行 = 单位按钮**（点击循环）、**第 2 行 = 数值**（点击 → 复用 `app.rename`/`text_edit.zig` 的输入框键入）；
-- 循环集合按**已绑定目标的种类过滤**（`unitCycle`）：声像类 → `%/MIDI/PAN`，其余 → `%/MIDI/dB`，BPM 曲线将来加 `BPM`；
+- 循环集合按**已绑定目标的种类过滤**（`unitCycle`）：声像类 → `%/MIDI/PAN`，其余 → `%/MIDI`；
+- ⚠ **`dB` 已废弃**（2026-12 用户拍板：对 0..1 的深度曲线没意义）：不再出现在单位循环里，
+  但**枚举成员与存档字段 `display_unit` 都保留**——显示单位存的是枚举序号，删它会改变
+  后面 `bpm`/`pan`/`semitone`/`semitone_range` 的序号 → 旧档单位读错；
+  旧档里已存成 dB 的曲线仍按 dB 显示，点一下单位按钮就回到百分比。
+  **将来随一次存档格式升级（抬版本 + 迁移函数）一起移除**（`Unit.db` 与 `formatValue`/`parseValue` 的 `.db` 分支）。
 - 映射（`formatValue` / `parseValue`，已有单测 `unit: 归一化 ↔ 显示 往返稳定`）：
   | 单位 | 显示 | 键入 |
   | --- | --- | --- |
