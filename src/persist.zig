@@ -163,6 +163,9 @@ pub const SavedClip = struct {
     trim_len: i32 = 0,
     /// 片段静音（v8；旧档缺失 → false）
     muted: bool = false,
+    /// **左右端点被用户拉过**（v13；旧档缺失 → false = 长度派生）：
+    /// false 时片段随音符自动加长（向上取整到小节）；true 不再自动加长
+    edges_trimmed: bool = false,
 };
 
 /// 存档中的音符（坐标单位：步）
@@ -689,11 +692,12 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedClip")) {
-        // 音频片段字段——v6；静音——v8
+        // 音频片段字段——v6；静音——v8；端点拉过标志——v13
         inline for (.{ "audio_style", "trim_start", "trim_len" }) |fn_name| {
             if (comptime std.mem.eql(u8, name, fn_name)) return binary_version_v6;
         }
         if (comptime std.mem.eql(u8, name, "muted")) return binary_version_v8;
+        if (comptime std.mem.eql(u8, name, "edges_trimmed")) return binary_version_v13;
         return null;
     }
     if (comptime std.mem.endsWith(u8, tn, "SavedNote")) {
@@ -1560,7 +1564,7 @@ test "persist: 全字段非默认往返（防手写序列化漏字段）" {
     const tnames = [_][]const u8{"主歌"};
     const trows = [_]i32{5};
     const tmuted = [_]i32{2};
-    const clips = [_]SavedClip{.{ .track = 1, .start = 10, .len = 20, .pattern = 1 }};
+    const clips = [_]SavedClip{.{ .track = 1, .start = 10, .len = 20, .pattern = 1, .edges_trimmed = true }};
     const notes2 = [_]SavedNote{.{ .step = 1, .len = 2, .pitch = 60 }};
     const insts = [_]SavedInstrument{.{ .name = "A" }};
     const mix = [_]SavedMixerChannel{.{ .volume = 0.9 }};
@@ -1624,7 +1628,7 @@ test "persist: v5 二进制往返（代表性子结构 + 全字段工程 + 空�
     // 空锚点表（旧形状）也不能错
     try expectBinRoundtrip(SavedAudioStyle, .{ .name = "E", .path = "C:/s/e.wav" });
     const pnames = [_][]const u8{"P1"};
-    const clips = [_]SavedClip{.{ .track = 1, .start = 10, .len = 20, .pattern = 1 }};
+    const clips = [_]SavedClip{.{ .track = 1, .start = 10, .len = 20, .pattern = 1, .edges_trimmed = true }};
     const notes2 = [_]SavedNote{.{ .step = 1, .len = 2, .pitch = 60 }};
     const insts = [_]SavedInstrument{.{ .name = "A" }};
     const mix = [_]SavedMixerChannel{.{ .volume = 0.9 }};
@@ -1952,7 +1956,8 @@ test "persist: 媒体记录只有「绝对 + 锚点表」（v13 删掉了 v12 �
 }
 
 test "persist: v12 档里 v13 字段必须全部跳过（漏登 = 整档错位）" {
-    // v13 新增的字段（所有媒体记录）：`anchors` / `sf2_anchors` / `plugin_anchors`。
+    // v13 新增的字段（所有媒体记录）：`anchors` / `sf2_anchors` / `plugin_anchors`；
+    // 以及 `SavedClip.edges_trimmed`。
     // （漏登一个 → 读 v12 档时会从下个字段开始错位，最后报 `TrailingBinaryData`/`CorruptProject`）
     // 注：v12 的 `*_rel` 已在 v13 **删除**（与锚点表的 project 项重复），故意不管旧开发档。
     const a = std.testing.allocator;
@@ -1970,10 +1975,12 @@ test "persist: v12 档里 v13 字段必须全部跳过（漏登 = 整档错位�
     var effs = [_]SavedEffectSlot{.{ .kind = 5, .plugin_path = "C:/v/B.vst3", .plugin_anchors = @constCast(&anch), .bands = &bands }};
     var mix = [_]SavedMixerChannel{.{ .volume = 0.9, .effects = &effs, .effect_count = 1 }};
     const styles = [_]SavedAudioStyle{.{ .name = "K", .path = "C:/s/k.wav", .anchors = @constCast(&anch) }};
+    const clips = [_]SavedClip{.{ .track = 0, .start = 0, .len = 96, .pattern = 0, .edges_trimmed = true }};
     const proj = Project{
         .instruments = &insts,
         .mixer = &mix,
         .audio_styles = @constCast(&styles),
+        .clips = @constCast(&clips),
     };
 
     // 写 v12 旧布局 → 读回来：v13 字段全部是默认值，且**没有多余字节**
@@ -1995,6 +2002,9 @@ test "persist: v12 档里 v13 字段必须全部跳过（漏登 = 整档错位�
         try std.testing.expectEqual(@as(usize, 0), p.mixer[0].effects[0].plugin_anchors.len);
         try std.testing.expectEqualStrings("C:/s/k.wav", p.audio_styles[0].path);
         try std.testing.expectEqual(@as(usize, 0), p.audio_styles[0].anchors.len);
+        // v13：片段“端点拉过”标志在 v12 档里不存在 → false
+        try std.testing.expectEqual(@as(usize, 1), p.clips.len);
+        try std.testing.expect(!p.clips[0].edges_trimmed);
     }
 }
 
@@ -2194,6 +2204,7 @@ test "persist: 版本门控——v9 新字段在 v8 档里必须全部跳过（�
     try std.testing.expect(legacySkip(12, SavedInstrument, "sf2_anchors"));
     try std.testing.expect(legacySkip(12, SavedInstrument, "plugin_anchors"));
     try std.testing.expect(legacySkip(12, SavedEffectSlot, "plugin_anchors"));
+    try std.testing.expect(legacySkip(12, SavedClip, "edges_trimmed"));
     try std.testing.expect(!legacySkip(12, SavedAudioStyle, "dur_ms"));
     try std.testing.expect(!legacySkip(12, SavedDrumLayer, "dur_ms"));
 }

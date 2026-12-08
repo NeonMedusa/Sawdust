@@ -151,6 +151,8 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     defer ui.mouse_y = prev_my;
                     if (ui.listItem(2000 + i, app.pattern_items.items[i], x + 1, iy, w - 2 - sb_w, item_h, selected, i % 2 == 1, null, null) and !in_add_row) {
                         app.sel.pattern = @intCast(i);
+                        // 显式选样式 → 下次“放置片段”用内容长度（而不是 last-clip 的长度）
+                        app.pickPatternForPlace();
                         // 钢琴卷帘开着时，点击样式 = 切换编辑对象（与“点片段→选样式”闭环）
                         // 换样式 = 规则 2 v2：锚 = 离游标最近（窗随游标）；点同一样式不动锚
                         if (app.piano.pattern) |pp| {
@@ -165,6 +167,7 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 // 双击样式 → 打开钢琴卷帘（按钮行内不响应）
                 if (!in_add_row and ui.mouse_double and ui.hitRect(x + 1, iy, w - 2 - sb_w, item_h)) {
                     app.sel.pattern = @intCast(i);
+                    app.pickPatternForPlace(); // 同上：显式选样式
                     // 锚：换样式 → 离游标最近；同一样式 → 保留（openPiano 内部）
                     app.openPiano(@intCast(i));
                 }
@@ -206,6 +209,9 @@ pub fn drawPatterns(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             if (ni >= 0) {
                 app.sel.pattern = ni;
                 if (app.piano.pattern != null) app.piano.pattern = ni;
+                // **新建并选中 = 显式选样式**：下次放置片段用“内容长度 + 未拉过”，
+                // 而不是 last-clip 记忆（用户拍板，与点样式栏行同一语义）
+                app.pickPatternForPlace();
                 app.commitHistory("添加样式"); // 原子操作：立即提交
             }
         }
