@@ -190,7 +190,10 @@ pub const SavedLane = struct {
     name: []const u8 = "",
     /// 0 = hold / 1 = linear / 2 = smooth
     interp: u8 = 2,
-    /// 行头列显示单位（只影响 UI）
+    /// 行头列显示单位（`view_lane.Unit` 的枚举序号；0 = 百分比；只影响 UI）
+    /// ⚠ 序号 `2` 对应的 **dB 已废弃**（不再能切到），但旧档里仍可能出现 →
+    /// 读取时照常当 dB 显示；若要删掉该枚举成员，**必须同时抬版本 + 写迁移**
+    /// （删它会改变后面枚举的序号 → 旧档单位读错，见 `view_lane.Unit` 的注释）。
     display_unit: u8 = 0,
     points: []SavedLanePoint = &.{},
 };

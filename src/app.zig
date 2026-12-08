@@ -1128,6 +1128,8 @@ pub const PlaylistState = struct {
     nav_my: i32 = 0,
     nav_scroll_x0: i32 = 0,
     nav_scroll_y0: i32 = 0,
+    /// 起手在**自动化曲线区**：只平移时间轴（纵向在那是曲线值轴，不能拿去滚轨道）
+    nav_h_only: bool = false,
 
     /// 片段拖动状态（下标）
     drag_clip: ?usize = null,
@@ -1224,12 +1226,14 @@ pub const PianoState = struct {
     /// 上一帧的 `scroll_x`（他处改值 → 直接采纳，不补间）
     scroll_x_anim_last: i32 = 0,
 
-    // ── 中键拖动平移视口（音符网格区；抓画布：内容跟手）──
+    // ── 中键拖动平移视口（音符网格区 + 底部力度/声像编辑轨；抓画布：内容跟手）──
     nav_active: bool = false,
     nav_mx: i32 = 0,
     nav_my: i32 = 0,
     nav_scroll_x0: i32 = 0,
     nav_scroll_y0: i32 = 0,
+    /// 起手在**力度/声像编辑轨**：只平移时间轴（纵向在那是力度/声像值轴）
+    nav_h_only: bool = false,
 
     /// 音符拖动状态（下标 + 抓取偏移：音高；步向走增量式，不需偏移）
     drag_note: ?usize = null,
@@ -1893,7 +1897,7 @@ const export_tail_sec: u64 = 2;
 /// **版本号**（发布时只改这一行；关于页会显示它）。
 /// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`34.0.0`），
 /// 与这里的展示用版本是两个东西——发版时两处一起改。
-pub const app_version = "V34";
+pub const app_version = "V35";
 
 /// 帮助窗口的**页面**（工具栏「帮助 ▾」下拉里选）
 pub const HelpPage = enum { shortcuts, about };

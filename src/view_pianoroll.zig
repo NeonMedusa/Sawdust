@@ -1449,17 +1449,20 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
         }
         p.scroll_anim_last = p.scroll;
     }
-    // ── 中键拖动：平移视口（仅音符网格区；抓画布：内容跟手）──
+    // ── 中键拖动：平移视口（音符网格区 + 底部力度/声像轨；抓画布：内容跟手）──
     {
         const p = &app.piano;
-        if (!p.nav_active and ui.mouse_middle_pressed and
-            util.hitUI(ui, lane_x, lane_y, view_w, lane_h))
-        {
+        const in_grid = util.hitUI(ui, lane_x, lane_y, view_w, lane_h);
+        // 底部编辑轨（`view_note_lane`）与音符区**共用 `scroll_x`/`zoom`**，所以也能在这里起手；
+        // 在那里起手只平移时间轴（纵向是力度/声像值轴，不能拿去滚音符）
+        const in_lane_edit = editor_h > 0 and util.hitUI(ui, x + 1, lane_y + lane_h + splitter_h, w - 2, editor_h);
+        if (!p.nav_active and ui.mouse_middle_pressed and (in_grid or in_lane_edit)) {
             p.nav_active = true;
             p.nav_mx = ui.mouse_x;
             p.nav_my = ui.mouse_y;
             p.nav_scroll_x0 = p.scroll_x;
             p.nav_scroll_y0 = p.scroll;
+            p.nav_h_only = in_lane_edit and !in_grid;
         }
         if (p.nav_active) {
             if (!ui.mouse_middle_down) {
@@ -1470,7 +1473,7 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 // 屏幕位移 → 内容像素（/zoom）——“鼠标移 1px、内容移 1px”的 1:1
                 const dx_c = util.screenToContentPx(ui.mouse_x - p.nav_mx, p.zoom);
                 p.scroll_x = std.math.clamp(p.nav_scroll_x0 - dx_c, 0, 1 << 30);
-                p.scroll = std.math.clamp(p.nav_scroll_y0 - (ui.mouse_y - p.nav_my), 0, @max(0, content_h - lane_h));
+                if (!p.nav_h_only) p.scroll = std.math.clamp(p.nav_scroll_y0 - (ui.mouse_y - p.nav_my), 0, @max(0, content_h - lane_h));
             }
         }
     }
