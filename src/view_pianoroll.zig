@@ -60,6 +60,8 @@ const util = @import("view_util.zig");
 const view_lane = @import("view_lane.zig");
 const view_note_lane = @import("view_note_lane.zig");
 const KeyMode = @import("app.zig").KeyMode;
+const MarqueeMode = @import("app.zig").MarqueeMode;
+const marqueeSelected = @import("app.zig").marqueeSelected;
 
 /// 命中容差（像素）。///
 /// **为什么需要**：窄音符（最细网格下仅 1 步）在低缩放下不足 1px，而“像素→步”的命中
@@ -850,13 +852,15 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             if (dx[1] >= lane_x and dx[1] <= lane_x + view_w) ui.renderer.vline(dx[1], lane_y, lane_h, ui.theme.text_dim);
         }
 
-        // 框选矩形（半透明填充 + 描边；画在音符之上）
+        // 框选矩形（半透明填充 + 描边；画在音符之上）。
+        // **剔除框选用偏红色**：一眼看出这次是“减”而不是“加”（与 Ctrl+Shift+左键拖区分）
         if (app.piano.marquee_active) {
             const mx0 = @min(app.piano.marquee_x0, ui.mouse_x);
             const mx1 = @max(app.piano.marquee_x0, ui.mouse_x);
             const my0 = @min(app.piano.marquee_y0, ui.mouse_y);
             const my1 = @max(app.piano.marquee_y0, ui.mouse_y);
-            const fill = (@as(u32, 40) << 24) | (ui.theme.accent & 0x00FFFFFF);
+            const band: r_mod.Color = if (app.piano.marquee_mode == .sub) r_mod.rgb(230, 96, 84) else ui.theme.accent;
+            const fill = (@as(u32, 40) << 24) | (band & 0x00FFFFFF);
             if (app.piano.row_marquee) {
                 // 按行框选：**横跨整个音符区**的行带（音高行范围；当前行 = 鼠标所在行）
                 const cur_pitch: i32 = 127 - @divFloor(ui.mouse_y - lane_y + app.piano.scroll, app.piano.key_h);
@@ -865,10 +869,10 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 const ry0 = lane_y + (127 - p1) * app.piano.key_h - app.piano.scroll;
                 const rh = (p1 - p0 + 1) * app.piano.key_h;
                 ui.renderer.fillRect(lane_x, ry0, view_w, rh, fill);
-                ui.renderer.strokeRect(lane_x, ry0, view_w, rh, ui.theme.accent);
+                ui.renderer.strokeRect(lane_x, ry0, view_w, rh, band);
             } else {
                 ui.renderer.fillRect(mx0, my0, mx1 - mx0, my1 - my0, fill);
-                ui.renderer.strokeRect(mx0, my0, mx1 - mx0, my1 - my0, ui.theme.accent);
+                ui.renderer.strokeRect(mx0, my0, mx1 - mx0, my1 - my0, band);
             }
         }
     }
@@ -1035,12 +1039,12 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     const snap_step: i32 = @max(0, model.snapRound(step_i, edit_snap));
     const pitch_i = 127 - @divFloor(ui.mouse_y - lane_y + app.piano.scroll, app.piano.key_h);
 
-    // ── 框选（Ctrl+左键拖；Ctrl+Shift = 追加）──
-    // 判定：本帧在音符区按下 + Ctrl（不要求命中音符——命中音符时也优先框选，
+    // ── 框选：Ctrl+左键拖 = 替换；Ctrl+Shift+左键拖 = 追加；**Ctrl+Shift+右键拖 = 剔除**──
+    // 判定：在音符区按下 + Ctrl（不要求命中音符——命中音符时也优先框选，
     // 否则“从音符上开始拖框”会变成拖动该音符）
     // **按行框选**：起点在**琴键列**时切换成“整行选择”（垂直拖选音高行、水平不限）
     // Ctrl+Shift+**单击音符** = 切换选中（未选中 → 加入；已选中 → 剔除）——
-    // 本次按下不再启动框选（否则“想剔除一个音符”会变成拉一个空框）。
+    // 本次左键按下不再启动框选（否则“想只剔除这一个音符”会变成拉一个空框）。
     var toggle_consumed = false;
     if (ui.mods_ctrl and ui.mods_shift and ui.mouse_pressed and ui.active_id == 0 and in_lane) {
         if (noteAtMousePx(app, ui.mouse_x, ui.mouse_y, lane_x, lane_y, step_ws, scroll_s, app.piano.key_h, app.piano.scroll, pattern)) |ni| {
@@ -1048,66 +1052,76 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             toggle_consumed = true;
         }
     }
-    if (ui.mods_ctrl and ui.mouse_pressed and ui.active_id == 0 and !toggle_consumed) {
-        const in_keys = ui.hitRect(keys_x, lane_y, util.piano_header_w, lane_h);
-        if (in_lane or in_keys) {
-            app.piano.marquee_active = true;
-            app.piano.marquee_add = ui.mods_shift;
-            app.piano.marquee_x0 = ui.mouse_x;
-            app.piano.marquee_y0 = ui.mouse_y;
-            app.piano.row_marquee = in_keys;
-            app.piano.row_marquee_pitch0 = pitch_i;
-            ui.active_id = 7300; // 框选手势（归本视图）
-            if (!app.piano.marquee_add) {
-                app.clearNoteSelection();
-            } else {
-                // 追加模式：拍快照（每帧用“快照 ∪ 框内”重建 → 框缩回时自动回退）
-                app.allocator.free(app.piano.marquee_snap);
-                app.piano.marquee_snap = app.allocator.alloc(bool, app.notes.items.len) catch &.{};
-                for (app.notes.items, 0..) |nn, kk| {
-                    if (kk < app.piano.marquee_snap.len) app.piano.marquee_snap[kk] = nn.selected;
-                }
+    const in_keys = ui.hitRect(keys_x, lane_y, util.piano_header_w, lane_h);
+    // 两个按钮、三种模式 → 共用下面一套启动代码
+    var mq_start: ?MarqueeMode = null;
+    var mq_right = false;
+    if (ui.mods_ctrl and ui.mods_shift and ui.mouse_right_pressed and ui.active_id == 0 and (in_lane or in_keys)) {
+        // **镜像操作**：Ctrl+Shift+右键拖 = 从选区里剔除（不动算术，每帧重算靠快照回退）
+        mq_start = .sub;
+        mq_right = true;
+    } else if (ui.mods_ctrl and ui.mouse_pressed and ui.active_id == 0 and !toggle_consumed) {
+        if (in_lane or in_keys) mq_start = if (ui.mods_shift) .add else .replace;
+    }
+    if (mq_start) |mode| {
+        app.piano.marquee_active = true;
+        app.piano.marquee_mode = mode;
+        app.piano.marquee_right = mq_right;
+        app.piano.marquee_x0 = ui.mouse_x;
+        app.piano.marquee_y0 = ui.mouse_y;
+        app.piano.row_marquee = in_keys;
+        app.piano.row_marquee_pitch0 = pitch_i;
+        ui.active_id = 7300; // 框选手势（归本视图）
+        if (mode == .replace) {
+            app.clearNoteSelection();
+        } else {
+            // 追加/剔除：拍快照（每帧用“快照 ∪/− 框内”重建 → 框缩回时自动回退）
+            app.allocator.free(app.piano.marquee_snap);
+            app.piano.marquee_snap = app.allocator.alloc(bool, app.notes.items.len) catch &.{};
+            for (app.notes.items, 0..) |nn, kk| {
+                if (kk < app.piano.marquee_snap.len) app.piano.marquee_snap[kk] = nn.selected;
             }
         }
     }
+    // 松手判定用**发起框选的那个键**（剔除框选跑在右键上）
+    const mq_btn_down = if (app.piano.marquee_right) ui.mouse_right_down else ui.mouse_down;
     var marquee_release = false;
-    if (ui.active_id == 7300 and !ui.mouse_down) {
+    if (ui.active_id == 7300 and !mq_btn_down) {
         ui.active_id = 0;
-        marquee_release = true; // 松手这一帧还要再应用一次（追加模式只在此刻生效）
+        marquee_release = true; // 松手这一帧还要再应用一次（追加/剔除模式只在此刻生效）
     }
     if (app.piano.marquee_active) {
-        // 实时更新选区（每帧重算：框内 = 选中）
+        // 实时更新选区（每帧重算：框内 = 选中；追加 = ∪；剔除 = −）
         const mx0 = @min(app.piano.marquee_x0, ui.mouse_x);
         const mx1 = @max(app.piano.marquee_x0, ui.mouse_x);
         const my0 = @min(app.piano.marquee_y0, ui.mouse_y);
         const my1 = @max(app.piano.marquee_y0, ui.mouse_y);
-        // 每帧重建选区：追加模式 = 快照 ∪ 框内（框缩回时自动回退）；否则 = 框内
+        const snap = app.piano.marquee_snap;
         for (app.notes.items, 0..) |*n, ni| {
-            if (app.piano.marquee_add) {
-                n.selected = if (ni < app.piano.marquee_snap.len) app.piano.marquee_snap[ni] else false;
-            } else {
-                n.selected = false; // 替换模式：每帧清空后按框内重新置位
+            const was = if (ni < snap.len) snap[ni] else false;
+            // 只有本样式 + 本乐器的音符参与框选（其它音符原样还原）
+            var in_box = false;
+            if (n.pattern == pattern and n.instrument == app.sel.instrument) {
+                if (app.piano.row_marquee) {
+                    // 按行：音高在起始/当前行之间 → 命中（**水平不限**）
+                    const p0 = @min(app.piano.row_marquee_pitch0, pitch_i);
+                    const p1 = @max(app.piano.row_marquee_pitch0, pitch_i);
+                    in_box = n.pitch >= p0 and n.pitch <= p1;
+                } else {
+                    const nx = lane_x + @as(i32, @intFromFloat(@as(f32, @floatFromInt(n.step)) * step_ws - scroll_s));
+                    const ny = lane_y + (127 - n.pitch) * app.piano.key_h - app.piano.scroll;
+                    const nw = @max(1, @as(i32, @intFromFloat(@as(f32, @floatFromInt(n.len)) * step_ws)));
+                    // 矩形相交（半开区间；含边界）
+                    in_box = nx + nw >= mx0 and nx <= mx1 and ny + app.piano.key_h >= my0 and ny <= my1;
+                }
             }
-            if (n.pattern != pattern or n.instrument != app.sel.instrument) continue;
-            if (app.piano.row_marquee) {
-                // 按行：音高在起始/当前行之间 → 选中（**水平不限**）
-                const p0 = @min(app.piano.row_marquee_pitch0, pitch_i);
-                const p1 = @max(app.piano.row_marquee_pitch0, pitch_i);
-                if (n.pitch >= p0 and n.pitch <= p1) n.selected = true;
-                continue;
-            }
-            const nx = lane_x + @as(i32, @intFromFloat(@as(f32, @floatFromInt(n.step)) * step_ws - scroll_s));
-            const ny = lane_y + (127 - n.pitch) * app.piano.key_h - app.piano.scroll;
-            const nw = @max(1, @as(i32, @intFromFloat(@as(f32, @floatFromInt(n.len)) * step_ws)));
-            // 矩形相交（半开区间；含边界）
-            if (nx + nw >= mx0 and nx <= mx1 and ny + app.piano.key_h >= my0 and ny <= my1) {
-                n.selected = true;
-            }
+            n.selected = marqueeSelected(app.piano.marquee_mode, was, in_box);
         }
     }
-    // 松手：应用完这一帧后再清手势状态（追加模式靠这一帧生效）
+    // 松手：应用完这一帧后再清手势状态（追加/剔除模式靠这一帧生效）
     if (marquee_release) {
         app.piano.marquee_active = false;
+        app.piano.marquee_right = false;
         app.piano.row_marquee = false;
         app.allocator.free(app.piano.marquee_snap);
         app.piano.marquee_snap = &.{};
@@ -1128,6 +1142,9 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
             note_hit = .{ .index = ni, .mode = noteHitMode(nx, nw, ui.mouse_x) };
         }
     }
+    // hover 音符 → 力度/声像轨的行头读数（本帧下面就会读到；
+    // 框选/按住 Ctrl 时不产生 hover，读数回落“—”）。
+    app.piano.hover_note = if (note_hit) |hit_hv| hit_hv.index else null;
 
     // 光标：
     // - 拖动中：边缘拉伸 → ↔（左右箭头）；移动/批量 → 十字箭头
@@ -1150,7 +1167,9 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     // 右键：**起点在音符上 → 只删这一个**（之后拖到哪都不再处理）；
     // **起点在空白鼓面 → 按住拖动 = 擦除划过的一切**（与旧行为相同）
     // **点在空白处**（没命中音符）→ 取消选区（与左键点空白的语义一致）
-    if (!menu_click and ui.mouse_right_pressed and ui.hitRect(main_x, lane_y, main_w, lane_h)) {
+    // **Ctrl+Shift+右键** 不是擦除：那是“框选剔除”（见上面框选段）→ 整段跳过
+    const mq_sub = ui.mods_ctrl and ui.mods_shift;
+    if (!menu_click and !mq_sub and ui.mouse_right_pressed and ui.hitRect(main_x, lane_y, main_w, lane_h)) {
         if (note_hit) |nht| {
             app.playlist.erase_drag = false; // 起点有内容：拖动不再擦
             // 用**命中音符自己的 (音高,步)** 去套叠放擦除——像素命中只负责“指向哪个格”，

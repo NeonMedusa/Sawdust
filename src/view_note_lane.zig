@@ -175,11 +175,12 @@ pub fn draw(
     // ── Alt+滚轮：调力度/声像 ──
     // 有选区 → 全部选中整体增减；否则 → **柱条末端**距鼠标最近的一个。
     // 必须**在绘制之前**处理（本帧柱条就用新值画，不滞后一帧）。
-    var wheel_changed = false;
+    // 历史：走 `touchGesture`（**起手提交 + 静置钉值** → 一次连续滚轮 = 一条历史）。
+    // 不许改为“返回给调用方置 `history_pending`”：那套是“松手提交一次”的拖动语义，
+    // 而滚轮时鼠标没按着 → 帧末立即提交，每个刻度一条 = 刷屏（实测 bug）。
     if (ui.wheel != 0 and ui.wheel_alt and in_track) {
         const near = nearestNoteInLane(app, ui.mouse_x, ui.mouse_y, track_x, step_ws, scroll_s, pattern, bar_w, top, avail, mode);
-        wheel_changed = altWheelAdjust(app, mode, ui.wheel, near);
-        if (wheel_changed) {
+        if (altWheelAdjust(app, mode, ui.wheel, near)) {
             app.touchGesture(if (mode == .velocity) "调整力度" else "调整声像");
         }
         ui.wheel = 0; // 消费（防下层钢琴窗再滚一次）
@@ -192,25 +193,30 @@ pub fn draw(
         if (mi) |idx| hover_idx = idx;
     }
 
-    // 轨道头第二行：读数（拖动中优先 → 悬停 → “—”）；声像模式显示方向标签
+    // 轨道头第二行：读数（拖动中优先 → 本轨悬停 → **钢琴窗悬停** → “—”）；声像模式显示方向标签
     // 悬停列（整列提亮用；与“改值按列”同一语义）
-    const hover_step: ?i32 = if (hover_idx) |idx| app.notes.items[idx].step else null;
+    const hover_step: ?i32 = blk: {
+        if (hover_idx) |idx| break :blk app.notes.items[idx].step;
+        // 鼠标在钢琴窗音符上（不在本轨）：也点亮它那根柱条
+        if (app.piano.hover_note) |idx| {
+            if (idx < app.notes.items.len) break :blk app.notes.items[idx].step;
+        }
+        break :blk null;
+    };
     {
         var buf: [32]u8 = undefined;
         const text: []const u8 = blk: {
             if (ui.active_id == 7001 and app.piano.lane_drag_dirty) {
-                const v = valueFromY(mode, ui.mouse_y, top, avail);
-                break :blk if (mode == .velocity)
-                    std.fmt.bufPrint(&buf, "力度 {d}", .{v}) catch ""
-                else
-                    panLabel(&buf, v);
+                break :blk readoutText(&buf, mode, valueFromY(mode, ui.mouse_y, top, avail));
             }
             if (hover_idx) |idx| {
-                const v = noteValue(app.notes.items[idx], mode);
-                break :blk if (mode == .velocity)
-                    std.fmt.bufPrint(&buf, "力度 {d}", .{v}) catch ""
-                else
-                    panLabel(&buf, v);
+                break :blk readoutText(&buf, mode, noteValue(app.notes.items[idx], mode));
+            }
+            // **钢琴窗 hover 的音符**：鼠标在音符区指着哪颗，行头就显示它此刻的力度/声像
+            if (app.piano.hover_note) |idx| {
+                if (idx < app.notes.items.len) {
+                    break :blk readoutText(&buf, mode, noteValue(app.notes.items[idx], mode));
+                }
             }
             break :blk "—";
         };
@@ -467,12 +473,24 @@ pub fn draw(
         app.piano.lane_last_x = -1;
         app.piano.lane_drag_dirty = false;
     }
-    return changed or wheel_changed;
+    // **只返回拖动/画笔改动**：滚轮改值已经走 `touchGesture`（起手提交 + 静置钉值），
+    // 不能再让调用方置 `history_pending`（那是“松手提交一次”的拖动语义；
+    // 鼠标没按着 → 帧末立刻提交 → 每个滚轮刻度一条历史 = 刷屏，实测 bug）。
+    return changed;
 }
 
 /// 声像读数（**0..1，两位小数**；0.50 = 居中）
 fn panLabel(buf: []u8, pan: f32) []const u8 {
     return std.fmt.bufPrint(buf, "声像 {d:.2}", .{std.math.clamp(pan, 0.0, 1.0)}) catch "";
+}
+
+/// 行头读数文本（**拖动中 / 本轨悬停 / 钢琴窗悬停共用一份格式**）：
+/// 力度整数无小数、声像两位小数带方向域（0..1）。
+pub fn readoutText(buf: []u8, mode: NoteLaneMode, v: f32) []const u8 {
+    return if (mode == .velocity)
+        std.fmt.bufPrint(buf, "力度 {d}", .{v}) catch ""
+    else
+        panLabel(buf, v);
 }
 
 /// 柱条左缘屏幕 x（与音符区同一映射）
@@ -935,6 +953,16 @@ test "note lane: Alt+滚轮吸附默认值——滚到底再滚回精确落回�
     }
     try std.testing.expectEqual(@as(i32, 100), app.notes.items[0].velocity);
     app.notes.items[0].selected = false;
+}
+
+test "note lane: 行头读数文本——力度整数 / 声像两位小数（拖动/本轨悬停/钢琴窗悬停共用）" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("力度 104", readoutText(&buf, .velocity, 104));
+    try std.testing.expectEqualStrings("力度 1", readoutText(&buf, .velocity, 1));
+    try std.testing.expectEqualStrings("声像 0.50", readoutText(&buf, .pan, 0.5));
+    // 声像钳到 0..1（拖动出界也不显示 1.20）
+    try std.testing.expectEqualStrings("声像 1.00", readoutText(&buf, .pan, 1.2));
+    try std.testing.expectEqualStrings("声像 0.00", readoutText(&buf, .pan, -0.5));
 }
 
 test "note lane: 最近音符判定——钢琴窗（矩形距离）/ 编辑轨（柱条末端距离）" {
