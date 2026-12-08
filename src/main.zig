@@ -3868,6 +3868,15 @@ fn syncInstrumentPlugins(app: *App) void {
                 app.setToastWith("乐器插件“{s}”加载失败：{s}（请在插件管理器扫描一次，或重新选择插件）", .{ std.fs.path.basename(inst.pluginPath()), @errorName(e) });
                 continue;
             };
+            // **CID 校验**（v13：路径可能来自锚点 → 必须确认是同一个插件）
+            if (!app.pluginIdentityOk("乐器插件", inst.pluginPath(), inst.pluginCid(), inst.plugin.?)) {
+                if (inst.plugin) |pl| {
+                    inst.plugin = null;
+                    app.retirePlugin(pl);
+                }
+                inst.load_failed = true; // 保持存档 CID：交给扫描/重定位
+                continue;
+            }
             // （路径变化/恢复由 `reboundFailedPluginSlots` 处理）
             // 回填类 CID（身份：重绑定自愈/存档）
             _ = inst.plugin.?.cidHex(&inst.plugin_cid);
@@ -4176,6 +4185,15 @@ fn syncPluginSlots(app: *App) void {
                     app.setToastWith("插件“{s}”加载失败：{s}（请在插件管理器扫描一次，或重新选择插件）", .{ std.fs.path.basename(es.pluginPath()), @errorName(e) });
                     continue;
                 };
+                // **CID 校验**（v13：路径可能来自锚点 → 必须确认是同一个插件）
+                if (!app.pluginIdentityOk("插件", es.pluginPath(), es.pluginCid(), es.plugin.?)) {
+                    if (es.plugin) |pl| {
+                        es.plugin = null;
+                        app.retirePlugin(pl);
+                    }
+                    es.load_failed = true; // 保持存档 CID
+                    continue;
+                }
                 // （路径变化/恢复由 `reboundFailedPluginSlots` 处理）
                 // 回填类 CID（身份：重绑定自愈/存档）
                 _ = es.plugin.?.cidHex(&es.plugin_cid);
@@ -6303,6 +6321,7 @@ test {
     _ = @import("view_missing.zig");
     _ = @import("view_wave.zig");
     _ = @import("note_preview.zig"); // 跨桶长音的遍历去重（重合提亮的前提）
+    _ = @import("view_plugins.zig"); // 扫描路径显示形态（`~/data` 缩写）
 }
 test "main: 编辑器遮挡矩形相交判定（插件子窗口隐藏用）" {
     try std.testing.expect(rectsOverlap(0, 0, 10, 10, 5, 5, 10, 10));

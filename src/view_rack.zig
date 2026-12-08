@@ -205,7 +205,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32, menu_was_open: bool) bool {
                     var vb: [16]u8 = undefined;
                     if (is_vol) {
                         // **dB**（与推子/混音台读数同一映射）；直输 0 = 满刻度，≤−60 = 静音
-                        const pre = view_lane.formatValue(.db, inst.volume, &vb);
+                        const pre = view_lane.formatDb(inst.volume, &vb);
                         app.beginEditInstVol(pi, pre, mx + 4, my + 4, mw2 - 8);
                     } else {
                         const pre = view_lane.formatValue(.pan, inst.pan, &vb);

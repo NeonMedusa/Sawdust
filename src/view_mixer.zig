@@ -376,7 +376,7 @@ fn drawStrip(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32) void
         // 数值（右对齐；自动化驱动 → 绿色）——**显示合成后的实际值**（= 推子位置；
         // 以前显示的是静态 `mc.volume`→ “推子在跑、数字不动”，实测反馈）
         var vb: [16]u8 = undefined;
-        const vt = view_lane.formatValue(.db, vol, &vb);
+        const vt = view_lane.formatDb(vol, &vb);
         const vtw: i32 = @intFromFloat(ui.font.measure(vt));
         ui.label(vt, x + w - vtw - 6, y + 4, if (vol_bound) ui.theme.auto_active else ui.theme.text_dim);
     }
@@ -655,7 +655,7 @@ fn drawPanVolCtxMenu(ui: *Ui, app: *App, ch: usize, is_vol: bool) void {
                 // 输入值…：音量按 **dB**（与推子读数同一映射，≤−60 = 静音）；声像按 L/R/C
                 var vb: [16]u8 = undefined;
                 if (is_vol) {
-                    app.beginEditChannelVol(ch, view_lane.formatValue(.db, mc.volume, &vb), mx + 4, my + 4, menu_w - 8);
+                    app.beginEditChannelVol(ch, view_lane.formatDb(mc.volume, &vb), mx + 4, my + 4, menu_w - 8);
                 } else {
                     app.beginEditChannelPan(ch, view_lane.formatValue(.pan, mc.pan, &vb), mx + 4, my + 4, menu_w - 8);
                 }

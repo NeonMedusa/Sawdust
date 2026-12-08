@@ -294,7 +294,42 @@ $env:SAWDUST_BENCH_CAP="4"             # 可选：改乐器数（折出“每乐
 工程里存的是**插件路径 + 类 CID**。把 Windows 上做的工程拿到 Linux 打开时，路径（`C:\Program Files\Common Files\VST3\X.vst3`）
 在 Linux 上必然不存在 → 槽位进入 `load_failed`（界面标红 + Toast「请在插件管理器扫描一次，或重新选择插件」）。
 
-`App.reboundFailedPluginSlots()` 负责把它们**重绑到本机同款插件**，**只在一个时机触发：插件扫描完成后**
+### v13：先用**路径锚点**，再用扫描缓存（与 SF2 / 采样对齐）
+
+存档里的插件路径与其它媒体一样带 **`plugin_anchors`**（`project` / `app_data`）：
+打开工程时先按锚点链解析（`App.resolveMedia`，`.any = true` 因为 **bundle 是目录**），
+命中就直接用——**不必先失败一次**，也不依赖用户扫过库（换机器首次打开同样生效）。
+
+```
+Sawdust/
+└─ data/
+   ├─ vst3/Foo.vst3      ← 单文件插件，或 bundle 目录（都行）
+   └─ soundfonts/piano.sf2   ← **小写**（系统级 `Common Files/SoundFonts` 才是大写）
+```
+
+`<data>/vst3` 与 `<data>/soundfonts` 只出现在**默认配置**（`Config.initDefaults`）里：
+没有 `plugins.json` 的首次启动就有这两条 → 用户“丢进 `data/`”既能被工程锚点找到、也会出现在插件浏览器里。
+用户在管理器里把它们删掉就是删了——**重启不复活**（`Config.load` 读到配置就完全照它走）。
+
+> **锚点命中不保证是同一个插件**（同名不同插件 / 不同版本）。所以三个加载点
+> （乐器 / 效果槽 / 鼓组层）都走 `App.pluginIdentityOk(...)`：不符 → 退役实例 +
+> `load_failed = true` + 一句 Toast，**保留存档 CID** 让后面的自愈继续按身份找。
+> 旧档没 CID（32 hex 空）→ 采信并回填实例 CID（同旧行为）。
+>
+> 为何不在探测阶段验 CID：验它必须把插件**加载起来**（几十 ms、可能带 GUI/崩溃风险），
+> 打开工程时为每个候选做一遍不可行；“先加载后比对”与既有自愈是同一个判据。
+> 同 CID 但不同版本仍可能状态不兼容——这风险用绝对路径时已存在，锚点不新增。
+
+### 扫描列表的显示：应用目录缩写为 `~/data/...`
+
+插件管理器里的扫描路径落在 **exe 目录**下时显示成 `~/…`（例：`<exe>/data/vst3` → `~/data/vst3`），
+其余路径原样。规则是**整段分量**比较（`.../Sawdust2` 不会被当成 `.../Sawdust` 的子目录）；
+便携模式下 `data_root` 是相对路径（`data`）→ 不缩写（不能抄写）。
+实现：`view_plugins.displayScanPath`（纯函数，有单测）。
+
+### 扫描缓存重绑（`reboundFailedPluginSlots`）
+
+`App.reboundFailedPluginSlots()` 负责把失败的槽**重绑到本机同款插件**，**只在一个时机触发：插件扫描完成后**
 （以前还有一条 “每 240 帧后台巡检” 与引擎侧的 `fail_wait` 定时重试，已**全部删除**（与 SF2 对齐）：
 定时器只会制造“它在背地里改什么”的不确定性，还会在文件被复制到一半时反复实例化插件→卡 UI）。
 
@@ -314,6 +349,7 @@ $env:SAWDUST_BENCH_CAP="4"             # 可选：改乐器数（折出“每乐
 
 | 情形 | 谁处理 |
 |---|---|
+| 整个文件夹/包搬到另一台机（`data/` 跟着走） | **加载期的锚点链**（`app_data`）+ 加载后 CID 校验 |
 | 文件**放回原路径** | 扫描后 `reboundFailedPluginSlots` 发现路径存在 → 清 `load_failed` → 逐帧加载器接手 |
 | 文件**改名/换目录** | 同上：路径不存在 → 按 CID 在缓存里找新路径 → 改写 |
 | 两者都不满足 | 保持红字，等用户重新选择插件或手动「重新定位…」 |

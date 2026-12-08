@@ -8,7 +8,7 @@
 
 | 格式 | 当前版本常量 | 含义 | 已发布？ |
 |---|---|---|---|
-| **`.saw`（唯一工程格式）** | `persist.binary_version = 12` | v12 = **媒体定位**（绝对路径 + `*_rel` 相对兜底 + `fp`/`file_bytes` 指纹 + `dur_ms` 时长；路径改存绝对）；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11 ✅ 已发布；v12 只新增字段 → 旧档靠字段门控，**无需迁移函数** |
+| **`.saw`（唯一工程格式）** | `persist.binary_version = 13` | v13 = **媒体定位**（绝对路径 + **锚点表** `anchors` + `fp`/`file_bytes` 指纹 + `dur_ms`；**删掉 v12 的 `*_rel`**）+ 删废弃 dB 显示单位；v12 = 媒体定位首版（含当时还存在的 `*_rel`）；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11 ✅ 已发布；v11 及以前靠字段门控读入；v13 **未发布** → 可直接改形 |
 
 > **工程存档只有二进制一种**。JSON 工程通道（`toJson`/`fromJson`、"导入 JSON"“导出 JSON”）
 > 已在 v9 这一轮**整条删掉**——理由与经过见「v9 清格式」节。预设、`settings.json` 仍是 JSON，
@@ -26,7 +26,8 @@
 | **v9** | **自动化整套**（`auto_lanes`/`auto_bindings`/`auto_sel`）+ `SavedBinding.smooth_ms·invert·param_id·target_slot` + `SavedInstrument/SavedMixerChannel/SavedEffectSlot/SavedDrumLayer.uid` + **单位 U 96→3840** + **清格式**（删 5 个死字段、`bpm` 改 f32、删 JSON 通道） | 不发迁移（已是新单位） |
 | **v10** | 纯新增：`SavedInstrument.pitch`（弯音位置） | v9 档：不读（取默认 0.5） |
 | **v11** | `SavedInstrument.bend_range` / `name_custom` + **SF2 字段**（`sf2_path`/`sf2_bank`/`sf2_program`/`sf2_sig`） | v10 档：不读（取默认）——**漏登就整档错位**（实测：真实 v10 工程打不开） |
-| **v12（当前）** | **媒体定位**：`SavedAudioStyle.path_rel/fp/file_bytes/dur_ms/name_custom`、`SavedDrumLayer.asset_path_rel/fp/file_bytes/dur_ms`、`SavedInstrument.sf2_path_rel`；**路径一律写绝对**（相对只做兜底） | v11 及以前：这些字段跳过 → `path_rel = ""`、`fp = 0`、`file_bytes = 0`、`dur_ms = 0`（不参与指纹/尺寸/时长匹配）、`name_custom = false`（会随换文件自动改名）；旧档 `path` 若是相对路径 → 读取时由 `App.resolveMediaPath` 的 legacy 分支拼接 base_dir。**无需迁移函数**（值域没变，只是多一种写法） |
+| **v12** | **媒体定位**：`SavedAudioStyle.fp/file_bytes/dur_ms/name_custom`、`SavedDrumLayer.fp/file_bytes/dur_ms`（+ 当时还有 `*_rel` 相对字段，**v13 已删**） | v11 及以前：这些字段跳过 → `fp = 0`、`file_bytes = 0`、`dur_ms = 0`（不参与指纹/尺寸/时长匹配）、`name_custom = false`（会随换文件自动改名）；旧档 `path` 若是相对路径 → 读取时当 project 相对项拼 base_dir。**无需迁移函数**（值域没变，只是多一种写法） |
+| **v13（当前）** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **删 `view_lane.Unit.db`**（后面成员序号前移） | ① v12 及以前：锚点字段跳过 → 空表；v12 的 `*_rel` 被删 → **开发期 v12 档会读失败**（v13 未发布，按纪律不管）；② v12 及以前：`display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1） |
 
 > **v9 已随正式版发布 → 格式冻结**。旧档已经在用户手上，所以：
 > - **只加字段**（旧档填默认）→ 仍旧登记 `introducedVersion = 9`，不必抬版；
@@ -587,4 +588,62 @@ old_T=i32, changed_in=9}`，读旧档时按 `i32` 读再转 `f32`（写旧布局
 **同批变化**：`model.Note.pan`、`synth.NoteEvent/SchedEvent.pan`、`sequencer`、`snapshot`、
 `view_note_lane` 全部改 0..1；`model.panFromMidi` / `model.panToMidi` 是**唯一**的
 MIDI 换算处（导入 CC10 与读旧存档共用，导出 CC10 同源）。
+
+## v13：媒体**路径锚点表** + 删废弃 dB 单位（2026-12）
+
+两件事共用一次版本号，改动本身互相独立。
+
+### 1. 路径锚点表 `anchors`（纯新增字段）
+
+**动机**（用户场景）：用户习惯“往 exe 目录里丢东西”（mod 风格）——把
+`presets/` + `drumkit/` + `samples/` 打包丢进 `data/`，或把 `.sf2` 丢进
+`data/soundfonts/`，然后告诉对方“解压到 exe 目录就能用我配好的鼓组”。
+
+旧口径只有「绝对路径 + 每个媒体一个 `*_rel` 字段（相对**工程**）」，而**预设是独立分发物**：
+对它来说“工程相对”是发送方的工程目录，没有意义 → 这种分享过去基本靠绝对路径碰运气。
+（v13 把相对路径**统一成锚点表**，`*_rel` 字段全部删掉。）
+
+```zig
+pub const SavedPathAnchor = struct { base: u8, rel: []const u8 };
+// base: 0 = project / 1 = app_data（`<exe>/data`）/ 2 = user_data（预留）
+```
+
+- 挂在 `SavedDrumLayer.anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`；
+  预设（套鼓/乐器）与工程存档共用同一套媒体记录 → **改一处两边都受益**。
+- **VST3 插件同样有锚点**（v13）：`SavedInstrument.plugin_anchors`、
+  `SavedEffectSlot.plugin_anchors`、`SavedDrumLayer.plugin_anchors`——
+  “工程和 `.vst3` 放一起打包”靠锚点表的 `project` 项；
+  用户把插件丢进 `data/vst3/` 也能跟着工程/预设走（**默认**扫描配置里就含 `<data>/vst3` 与
+  `<data>/soundfonts`——应用目录里用小写，与系统级 `Common Files/SoundFonts` 区分；
+  用户删了不会重启复活）。
+  与采样不同的是：**插件身份是 CID** → 命中后必须**加载并比对 CID**
+  （`App.pluginIdentityOk`；不符 → 退役实例 + 标失败，不会静默接错插件）。
+  探路径要接受**目录**（bundle 是目录不是文件；`MediaQuery.any`）。
+- 解析顺序**固定**：`绝对 → project → app_data → user_data`（与列表排列无关，见
+  `app.mediaCandidates`）；v12 以前的旧档 `path` 若是相对路径 → 当 `project` 项用。
+- **非绝对路径命中必须过指纹校验**（`fp`）；命中前先比 `file_bytes`（不相等连哈希都省）。
+  SF2 没有内容指纹 → 命中即采信（与旧口径一致）。VST3 没有内容指纹 → 命中后**加载比 CID**。
+- 基准目录为空/算不出相对路径（跨盘）→ 不写该项；`data_root` 是相对路径时
+  （便携/dev 模式）先用 CWD 归一成绝对（`absBaseFor`）。
+- 分发约定（写进 `docs/drumkit.md`）：**把 zip 里的 `samples/` 解到 `data/` 下**。
+
+### 2. 删掉 `view_lane.Unit.db`（**值迁移**，不是字段增删）
+
+- `Unit` 的序号就是存档里的 `SavedLane.display_unit` 值；`db` 原本在**中间**：
+  `percent=0 midi=1 db=2 bpm=3 pan=4 semitone=5 semitone_range=6`。
+- v13 删掉 `db` → 后面成员整体前移 → 旧档必须**值迁移**（`fromBinary` 唯一入口）：
+
+```zig
+if (ver < binary_version_v13) {
+    for (out.auto_lanes) |*l| l.display_unit = remapDisplayUnitLegacy(l.display_unit);
+}
+// 旧 2（dB）→ 0（百分比）；旧 3..6 → 各 −1；越界（损坏档）→ 0
+```
+
+- **行为变化**（接受）：旧工程里真存成 dB 的曲线从“显示 dB”变成“显示百分比”。
+  dB 当初就是因为“对 0..1 的深度曲线没意义”被移出单位循环的，这是修正而非退步。
+- dB **仍支持文本输入**（推子）：换算挪到 `view_lane.formatDb` / `parseDb`
+  （位置 0.75 = 0 dB，顶部 +5 dB，≤−60 = 静音），不再是一个“显示单位”。
+- 注意：这**不改变字节布局**（仍是一个 `u8`）→ 不需要 `removed_fields` 登记。
+
 

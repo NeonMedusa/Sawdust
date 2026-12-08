@@ -300,16 +300,13 @@ const RowVal = union(enum) {
 
     fn text(self: RowVal, buf: []u8, v: f64) []const u8 {
         return switch (self) {
-            .inst => |i| view_lane.formatValue(
-                switch (i.kind) {
-                    .inst_vol => .db,
-                    .inst_pan => .pan,
-                    .inst_bend_range => .semitone_range,
-                    else => .semitone,
-                },
-                @floatCast(v),
-                buf,
-            ),
+            .inst => |i| switch (i.kind) {
+                // 音量推子：dB 已经不是“显示单位”，走独立的 `formatDb`
+                .inst_vol => view_lane.formatDb(@floatCast(v), buf),
+                .inst_pan => view_lane.formatValue(.pan, @floatCast(v), buf),
+                .inst_bend_range => view_lane.formatValue(.semitone_range, @floatCast(v), buf),
+                else => view_lane.formatValue(.semitone, @floatCast(v), buf),
+            },
             .vst => |x| x.pl.paramTextValue(x.pi, v, buf),
         };
     }
@@ -544,7 +541,7 @@ fn drawMidiMenu(ui: *Ui, app: *App) void {
             } else if (k == 1) {
                 var vb: [16]u8 = undefined;
                 if (is_vol) {
-                    const pre = view_lane.formatValue(.db, inst.volume, &vb);
+                    const pre = view_lane.formatDb(inst.volume, &vb);
                     app.beginEditInstVol(ii, pre, mx + 4, my + 4, mw2 - 8);
                 } else if (is_pitch) {
                     const pre = view_lane.formatSemitone(inst.pitch, app.bendRangeOf(ii), &vb);

@@ -406,7 +406,7 @@ pub fn drawKnobs(ui: *Ui, app: *App, idx: usize, x: i32, y: i32, ww: i32) void {
         var vb: [24]u8 = undefined;
         // 读数用**显示值**（曲线驱动时跟着真实值走；拖手中就是拖到的值）
         const vt: []const u8 = switch (k) {
-            0 => view_lane.formatValue(.db, v, &vb),
+            0 => view_lane.formatDb(v, &vb),
             1 => view_lane.formatValue(.pan, v, &vb),
             2 => view_lane.formatSemitone(v, bend_range, &vb),
             else => view_lane.formatValue(.semitone_range, v, &vb),
@@ -457,7 +457,7 @@ pub fn drawKnobMenu(ui: *Ui, app: *App, idx: usize) void {
         } else if (k == 1) {
             var vb: [24]u8 = undefined;
             switch (which) {
-                1 => app.beginEditInstVol(idx, view_lane.formatValue(.db, inst.volume, &vb), mx + 4, my + 4, mw - 8),
+                1 => app.beginEditInstVol(idx, view_lane.formatDb(inst.volume, &vb), mx + 4, my + 4, mw - 8),
                 2 => app.beginEditInstPan(idx, view_lane.formatValue(.pan, inst.pan, &vb), mx + 4, my + 4, mw - 8),
                 3 => app.beginEditInstPitch(idx, view_lane.formatSemitone(inst.pitch, range, &vb), mx + 4, my + 4, mw - 8),
                 else => {

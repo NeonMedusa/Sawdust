@@ -367,12 +367,24 @@ pub const KitLayerSynth = SynthN(32);              // 鼓组层
   一层减法/VST3 + 一层缺采样 = 部分缺，不可能是完全缺（`App.padMissingState`）。
   存档同时存**绝对路径 + 相对兜底 + 指纹 + 字节数 + 时长**——详见 `docs/audio-files.md` §10。
 - **套鼓预设（`presets/drumkit/*.sawpreset`）自带采样身份**：JSON 里就是 `persist.SavedDrumKit`
-  （与工程存档同一套结构），所以 `asset_path_rel / fp / file_bytes / dur_ms` 都在；
-  载入时走和工程加载完全相同的解析顺序（绝对 → 相对且指纹一致 → 否则判缺失），
+  （与工程存档同一套结构），所以 `anchors / fp / file_bytes / dur_ms` 都在；
+  载入时走和工程加载完全相同的解析顺序（绝对 → **锚点** → 否则判缺失），
   找不到时重定位面板能用预设带过来的身份按「指纹/名称/尺寸/时长」匹配。
-  注：预设里的 `asset_path_rel` 是相对**存预设那一刻的工程目录**算的（同盘才成立），
-  所以整个文件夹（工程 + 采样 + exe + data）打包搬走时它才生效；
-  工程还没保存过时存的预设不带相对路径。
+- **路径锚点（v13）+ 包分享约定**：存档里除“相对工程”外还存 `SavedPathAnchor` 列表
+  （`project` / `app_data`），可以把采样、套鼓、乐器、`.sf2` 打成一个包分享：
+
+  ```
+  Sawdust/                        ← 对方解压到自己的 exe 目录旁
+  └─ data/
+     ├─ samples/kick.wav          ← 相对 data/ 存成 "samples/kick.wav"
+     ├─ soundfonts/piano.sf2    ← 同理（sf2_anchors；**小写**：系统级 `Common Files/SoundFonts` 才是大写）
+     └─ presets/drumkit/我的鼓组.sawpreset
+  ```
+
+  对方机器上“绝对路径”不存在、`project` 锚点也对不上，但 `app_data` 锚点会命中
+  （`<exe>/data/samples/kick.wav`），**非绝对命中一律过指纹校验**（同名不同内容 → 判缺失，
+  不会静默接错）。详见 `docs/save-format.md` v13。
+  注：预设存的是**发送方当时**的绝对路径 + 锚点表（`project` 项对接收方多半无意义，指发送方的工程目录；真正能救的是 `app_data`）。
 - 打开方式：机架**双击鼓组乐器** → 在共用乐器窗里开这个鼓组（同时同步选择，试听路由）；
   **单击任一份鼓组 → 窗内容直接跟过去**（与其它乐器完全一致）；
   选到非鼓组时窗口不关（只是不再显示鼓组正文）；乐器被删 → `kitEditTarget` 自然失效。

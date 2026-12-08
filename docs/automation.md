@@ -411,14 +411,13 @@ Target  { kind, idx }               // .cc(号) .mixer_vol(ch) .mixer_pan(ch) .m
 
 一条曲线可绑多个异构目标 → “用谁的单位”由**曲线自己**回答：
 
-- `Curve.display_unit ∈ {percent, midi, db, bpm, pan}`，**存储永远是归一化 0..1**，单位只管显示与键入；
+- `Curve.display_unit ∈ {percent, midi, bpm, pan, semitone, semitone_range}`，**存储永远是归一化 0..1**，单位只管显示与键入；
 - 行头列**第 1 行 = 单位按钮**（点击循环）、**第 2 行 = 数值**（点击 → 复用 `app.rename`/`text_edit.zig` 的输入框键入）；
 - 循环集合按**已绑定目标的种类过滤**（`unitCycle`）：声像类 → `%/MIDI/PAN`，其余 → `%/MIDI`；
-- ⚠ **`dB` 已废弃**（2026-12 用户拍板：对 0..1 的深度曲线没意义）：不再出现在单位循环里，
-  但**枚举成员与存档字段 `display_unit` 都保留**——显示单位存的是枚举序号，删它会改变
-  后面 `bpm`/`pan`/`semitone`/`semitone_range` 的序号 → 旧档单位读错；
-  旧档里已存成 dB 的曲线仍按 dB 显示，点一下单位按钮就回到百分比。
-  **将来随一次存档格式升级（抬版本 + 迁移函数）一起移除**（`Unit.db` 与 `formatValue`/`parseValue` 的 `.db` 分支）。
+- **`dB` 已在 v13 删除**（2026-12）：它不在单位循环里（对 0..1 的深度曲线没意义），
+  也不再有 `Unit.db` 成员。旧档（≤v12）的 `display_unit` 序号由 `persist.fromBinary`
+  统一值迁移：旧 2（dB）→ 0（百分比）、旧 3..6 各 −1。
+  dB **仍可文本输入**（推子）：换算移到 `view_lane.formatDb` / `parseDb`（不是显示单位）。
 - 映射（`formatValue` / `parseValue`，已有单测 `unit: 归一化 ↔ 显示 往返稳定`）：
   | 单位 | 显示 | 键入 |
   | --- | --- | --- |
@@ -449,7 +448,7 @@ Target  { kind, idx }               // .cc(号) .mixer_vol(ch) .mixer_pan(ch) .m
 | 预填 | 当前值**按当前显示单位**格式化后全选（直接输入即替换） |
 | 解析 | `view_lane.parseValue(lane.display_unit, text)`；失败 → **保持不变**；成功 → 钳制 0..1 写回 |
 | 历史 | **暂不提交**（曲线尚未进历史，S5）——否则会快照“不含曲线”的状态导致撤销不一致 |
-| 单测 | `automation_value: 键入数值按显示单位解析（% / dB 静音 / 非法输入）` |
+| 单测 | `automation_value: 键入数值按显示单位解析（% / MIDI / 非法输入）` |
 
 **为什么必须“先选中”**：输入需要一个稳定的目标点（鼠标移开不能丢）。所以第 2 行的可点区域只在 `sel_idx != null` 时生效，悬停会提亮作为提示。
 
@@ -1570,11 +1569,12 @@ dB   = faderDb(p)   = 40·log10(p / unity_pos)   // 反解；p→0 视为 −∞
   没有新字段、不需要迁移；只是解释变了——v9 默认值已改成 **0.75（0 dB）**；
 - 削波：顶部允许 +5 dB 后总线可能超过 0 dBFS——左下角已有的**削波提示**（`out_over`）会亮红。
 
-#### UI 统一用 dB
+#### UI 统一用 dB 文本
 
-- 混音台/机架读数、右键“输入值…”预填与解析：全部走 `view_lane.formatValue(.db)` /
-  `parseValue(.db)`（**0.75 = 0 dB**，1.0 → +5.0 dB，≤−60 dB = 静音）；
-- 曲线的 **dB 显示单位**也改成同一个映射（`40·log10(p/0.75)`）——否则推子与曲线 dB 单位会打架；
+- 混音台/机架读数、右键“输入值…”预填与解析：全部走 `view_lane.formatDb` /
+  `parseDb`（**0.75 = 0 dB**，1.0 → +5.0 dB，≤−60 dB = 静音）；
+  （历史上这两件事曾借用 `formatValue(.db)` / `parseValue(.db)`，v13 删掉 `Unit.db` 后改成独立函数）
+- 曲线的 dB **显示单位已在 v13 删除**（写档会迁移成百分比）；
 - 自动化窗口状态行对音量目标额外报“合成 dB”（`基准 0.62（单向 · 音量）→ 合成 0.71（−1.4 dB）`）。
 
 > 为什么不给 VST 参数也做 dB：插件参数是**插件自己定义的归一化值**（0..1 代表什么只有它知道），
