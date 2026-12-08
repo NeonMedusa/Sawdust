@@ -8,7 +8,7 @@
 
 | 格式 | 当前版本常量 | 含义 | 已发布？ |
 |---|---|---|---|
-| **`.saw`（唯一工程格式）** | `persist.binary_version = 13` | v13 = **媒体定位**（绝对路径 + **锚点表** `anchors` + `fp`/`file_bytes` 指纹 + `dur_ms`；**删掉 v12 的 `*_rel`**）+ 删废弃 dB 显示单位；v12 = 媒体定位首版（含当时还存在的 `*_rel`）；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11 ✅ 已发布；v11 及以前靠字段门控读入；v13 **未发布** → 可直接改形 |
+| **`.saw`（唯一工程格式）** | `persist.binary_version = 13` | v13 = **媒体定位**（绝对路径 + **锚点表** `anchors` + `fp`/`file_bytes` 指纹 + `dur_ms`；**删掉 v12 的 `*_rel`**）+ 片段长度语义 `SavedClip.edges_trimmed` + 删废弃 dB 显示单位；v12 = 媒体定位首版（含 `asset_path_rel`/`path_rel`/`sf2_path_rel`）= **V34 发布格式**；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11/**v12（V34）** ✅ 已发布：旧档靠字段门控 + `removed_fields` 读入；v13 未发布 → 可直接改形 |
 
 > **工程存档只有二进制一种**。JSON 工程通道（`toJson`/`fromJson`、"导入 JSON"“导出 JSON”）
 > 已在 v9 这一轮**整条删掉**——理由与经过见「v9 清格式」节。预设、`settings.json` 仍是 JSON，
@@ -27,7 +27,7 @@
 | **v10** | 纯新增：`SavedInstrument.pitch`（弯音位置） | v9 档：不读（取默认 0.5） |
 | **v11** | `SavedInstrument.bend_range` / `name_custom` + **SF2 字段**（`sf2_path`/`sf2_bank`/`sf2_program`/`sf2_sig`） | v10 档：不读（取默认）——**漏登就整档错位**（实测：真实 v10 工程打不开） |
 | **v12** | **媒体定位**：`SavedAudioStyle.fp/file_bytes/dur_ms/name_custom`、`SavedDrumLayer.fp/file_bytes/dur_ms`（+ 当时还有 `*_rel` 相对字段，**v13 已删**） | v11 及以前：这些字段跳过 → `fp = 0`、`file_bytes = 0`、`dur_ms = 0`（不参与指纹/尺寸/时长匹配）、`name_custom = false`（会随换文件自动改名）；旧档 `path` 若是相对路径 → 读取时当 project 相对项拼 base_dir。**无需迁移函数**（值域没变，只是多一种写法） |
-| **v13（当前）** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **`SavedClip.edges_trimmed`**（片段左右端点是否被用户拉过 → 端点未拉过的随音符自动加长）；③ **删 `view_lane.Unit.db`**（后面成员序号前移） | ① v12 及以前：锚点字段跳过 → 空表；v12 的 `*_rel` 被删 → **开发期 v12 档会读失败**（v13 未发布，按纪律不管）；② `edges_trimmed` 缺失 → false（= 长度派生，与旧行为一致）；③ `display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1） |
+| **v13（当前）** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **`SavedClip.edges_trimmed`**（片段左右端点是否被用户拉过 → 端点未拉过的随音符自动加长）；③ **删 `view_lane.Unit.db`**（后面成员序号前移） | ① v12 及以前：锚点字段跳过 → 空表；**v12 的 `*_rel` 已在 `removed_fields` 里登记**（`added_in=12 / removed_in=13`）→ 读 V34 档不会错位，**但值丢弃**（只剩绝对路径；失效则进重定位面板）；② `edges_trimmed` 缺失 → false（= 长度派生，与旧行为一致）；③ `display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1） |
 
 > **v9 已随正式版发布 → 格式冻结**。旧档已经在用户手上，所以：
 > - **只加字段**（旧档填默认）→ 仍旧登记 `introducedVersion = 9`，不必抬版；
