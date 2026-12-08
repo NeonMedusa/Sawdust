@@ -1162,14 +1162,16 @@ pub const PlaylistState = struct {
     erase_drag: bool = false,
 
     // ── 框选 / 批量操作（片段）──
-    /// 框选拖动中（Ctrl+左键拖）
+    /// 框选拖动中（Ctrl+左键拖 / Ctrl+Shift+右键拖）
     marquee_active: bool = false,
     /// 框选起点（屏幕坐标）
     marquee_x0: i32 = 0,
     marquee_y0: i32 = 0,
-    /// 框选追加（Ctrl+Shift）：按下时不取消旧选区
-    marquee_add: bool = false,
-    /// 追加框选的选中快照（每帧重建选区 = 快照 ∪ 框内 → 框缩回时能正确回退）
+    /// 框选模式：替换（Ctrl+左键）/ 追加（Ctrl+Shift+左键）/ **剔除（Ctrl+Shift+右键）**
+    marquee_mode: MarqueeMode = .replace,
+    /// 本次框选是**右键**发起（松手判定靠右键；剔除框选专用）
+    marquee_right: bool = false,
+    /// 追加/剔除框选的选中快照（每帧重建选区 = 快照 ∪/− 框内 → 框缩回时能正确回退）
     marquee_snap: []bool = &.{},
     /// 批量拖动选中片段（拖动中）
     drag_batch: bool = false,
@@ -1270,14 +1272,16 @@ pub const PianoState = struct {
     drag_down_y: i32 = 0,
 
     // ── 框选 / 批量操作 ──
-    /// 框选拖动中（Ctrl+左键拖）
+    /// 框选拖动中（Ctrl+左键拖 / Ctrl+Shift+右键拖）
     marquee_active: bool = false,
     /// 框选起点（屏幕坐标）
     marquee_x0: i32 = 0,
     marquee_y0: i32 = 0,
-    /// 框选追加（Ctrl+Shift）：按下时不取消旧选区
-    marquee_add: bool = false,
-    /// 追加框选的选中快照（每帧重建选区 = 快照 ∪ 框内 → 框缩回时能正确回退）
+    /// 框选模式：替换（Ctrl+左键）/ 追加（Ctrl+Shift+左键）/ **剔除（Ctrl+Shift+右键）**
+    marquee_mode: MarqueeMode = .replace,
+    /// 本次框选是**右键**发起（松手判定靠右键；剔除框选专用）
+    marquee_right: bool = false,
+    /// 追加/剔除框选的选中快照（每帧重建选区 = 快照 ∪/− 框内 → 框缩回时能正确回退）
     marquee_snap: []bool = &.{},
     /// 批量拖动选中音符（拖动中；`drag_note` 为 null 时看这个）
     drag_batch: bool = false,
@@ -1315,6 +1319,10 @@ pub const PianoState = struct {
     lane_last_val: f32 = -1,
     /// 本次拖动是否已改动
     lane_drag_dirty: bool = false,
+    /// **钢琴窗 hover 命中的音符**（音符区，含左右边缘热区）——
+    /// 力度/声像轨的行头读数用它显示“鼠标指着的那颗音符当前值”（用户要求）。
+    /// 每帧由 `view_pianoroll` 重写（不指向则 null）；索引使用前仍需限界。
+    hover_note: ?usize = null,
 
     /// 可见音符矩形（`view_pianoroll` 每帧重建；**只为重合提亮服务**）。
     /// `base` = 力度明度系数（上下两个取更亮的那个当基点）；`pitch` 直接存一份，
@@ -1330,9 +1338,24 @@ pub const PianoState = struct {
     }
 };
 
+/// 框选模式（按下时的按键决定；钢琴卷帘与播放列表共用一套语义）：
+/// - `replace`：**Ctrl + 左键拖** —— 选区 = 框内
+/// - `add`：**Ctrl + Shift + 左键拖** —— 选区 = 旧选区 ∪ 框内
+/// - `sub`：**Ctrl + Shift + 右键拖** —— 选区 = 旧选区 − 框内（`add` 的镜像）
+pub const MarqueeMode = enum { replace, add, sub };
+
+/// 框选对**单个**元素（音符/片段）的最结果：`was` = 按下前的选中态，`in_box` = 本帧是否在框内。
+/// 纯函数：两个视图（音符 / 片段）与测试共用，避免两边各写一套三行分支而走偏。
+pub fn marqueeSelected(mode: MarqueeMode, was: bool, in_box: bool) bool {
+    return switch (mode) {
+        .replace => in_box,
+        .add => was or in_box,
+        .sub => was and !in_box,
+    };
+}
+
 /// 编辑轨模式（力度 / 声像）
 pub const NoteLaneMode = enum { velocity, pan };
-
 /// 通道机架（浮动窗口）状态
 pub const RackState = struct {
     /// 乐器**音量**旋钮右键菜单的目标（`null` = 未开）
@@ -3078,6 +3101,14 @@ pub const App = struct {
     }
 
     // ── 选区 / 批量操作（框选、批量删除/克隆/复制/粘贴）──
+
+    /// 释放两个视图的框选快照（撤销/重做、读档、退出时调；避免手指停在框选上时丢失引用）
+    pub fn freeMarqueeSnap(self: *App) void {
+        if (self.piano.marquee_snap.len > 0) self.allocator.free(self.piano.marquee_snap);
+        self.piano.marquee_snap = &.{};
+        if (self.playlist.marquee_snap.len > 0) self.allocator.free(self.playlist.marquee_snap);
+        self.playlist.marquee_snap = &.{};
+    }
 
     /// 选中音符数
     pub fn selectedNoteCount(self: *const App) usize {
@@ -6474,6 +6505,7 @@ pub const App = struct {
         self.clearNotice();
         self.clipboard_notes.deinit(self.allocator);
         self.clipboard_clips.deinit(self.allocator);
+        self.freeMarqueeSnap(); // 框选快照（手指停在框选上就退出时为非空）
         self.playlist.draw_order.deinit(self.allocator);
         self.piano.draw_order.deinit(self.allocator);
         self.piano.visible_notes.deinit(self.allocator);
@@ -11902,6 +11934,7 @@ pub const App = struct {
         self.piano.drag_batch = false;
         self.piano.batch_trim = false;
         self.piano.marquee_active = false;
+        self.freeMarqueeSnap();
         self.playlist.drag_clip = null;
         self.playlist.resize_clip = null;
         self.playlist.drag_batch = false;
@@ -15568,6 +15601,51 @@ test "app: 手势历史顺序（新操作起手先钉 → 撤销按因果顺序�
     try std.testing.expectEqual(@as(i32, 120), app.bpm); // 回到基线
 }
 
+test "app: 连续滚轮改力度/声像只产生**一条**历史（Alt+滚轮；别再叠 history_pending）" {
+    // 用户实测 bug：Alt+滚轮调力度 → 操作历史刷屏。
+    // 根因：滚轮改动既走了 `touchGesture`（起手提交 + 静置钉值），又被调用方
+    // 置了 `history_pending`（那是“松手提交一次”的拖动语义）——鼠标没按着 →
+    // 帧末立即提交 + 把手势钉死 → 下一个刻度又开一个新手势 = 每刻度一条。
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(model.default_pattern_count);
+    app.resetMixerChannels(default_mixer_channels);
+    app.resetHistory("初始状态");
+    app.addNote(.{ .step = 0, .len = 4, .pitch = 60, .pattern = 0, .instrument = 0, .velocity = 60, .pan = 0.5 });
+    app.commitHistory("放置音符");
+    const base = app.history.items.len;
+
+    // 连滚 8 格（每格 +4 力度）：每格都走手势入口（视图里的真实调用顺序）
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        app.notes.items[0].velocity += 4;
+        app.touchNotes();
+        app.touchGesture("调整力度");
+    }
+    try std.testing.expectEqual(@as(i32, 92), app.notes.items[0].velocity);
+    try std.testing.expectEqual(base + 1, app.history.items.len); // ← 曾经是 base + 8
+
+    // 静置 ≥1 秒（时间源 = 音频帧计数）→ 钉值：条目内容 = 最终值
+    app.params.frames_played.store(app.params.sample_rate + 4, .monotonic);
+    app.pollGestureHistory();
+    try std.testing.expectEqual(base + 1, app.history.items.len);
+    try std.testing.expect(app.gesture == null); // 已钉住
+
+    // 跑完之后再滚一格 → 才开新条目（两次调整 = 两条，可分别撤销）
+    app.notes.items[0].velocity += 4;
+    app.touchNotes();
+    app.touchGesture("调整力度");
+    try std.testing.expectEqual(base + 2, app.history.items.len);
+
+    // 撤销：先回上一段末（92），再回滚轮之前（60）
+    try std.testing.expect(app.undo());
+    try std.testing.expectEqual(@as(i32, 92), app.notes.items[0].velocity);
+    try std.testing.expect(app.undo());
+    try std.testing.expectEqual(@as(i32, 60), app.notes.items[0].velocity);
+}
+
 test "app: 右键擦除——单击只删命中的一个，拖动擦除则全删" {
     // 语义（用户拍板）：右键**起点在片段/音符上** → 只删那一个（后续拖动不处理）；
     // **起点在空白** → 拖动时鼠标碰到的全部删（走 `.all`）。
@@ -17039,6 +17117,26 @@ test "app: 循环标尺选区——相交判定（音尾伸进区域也算；PAT
     try std.testing.expect(app.notes.items[3].selected); // 全局 [4,12)：尾伸进
     try std.testing.expect(!app.notes.items[2].selected); // 全局 [32,36)：出片段窗口 + 不相交
     try std.testing.expect(!app.notes.items[2].selected); // 全局 32：出片段窗口 + 不在区域
+}
+
+test "app: 框选模式——替换 / 追加 / **剔除**（Ctrl+Shift+右键拖是左键拖的镜像）" {
+    // 替换：只看框内（旧选区无关）
+    try std.testing.expect(marqueeSelected(.replace, false, true));
+    try std.testing.expect(!marqueeSelected(.replace, true, false));
+    // 追加：旧选区 ∪ 框内
+    try std.testing.expect(marqueeSelected(.add, true, false));
+    try std.testing.expect(marqueeSelected(.add, false, true));
+    try std.testing.expect(!marqueeSelected(.add, false, false));
+    // 剔除：旧选区 − 框内
+    try std.testing.expect(marqueeSelected(.sub, true, false));
+    try std.testing.expect(!marqueeSelected(.sub, true, true));
+    try std.testing.expect(!marqueeSelected(.sub, false, true));
+    // 镜像不变式：**框内**两模式结果相反；**框外**一律保持原状（框缩回时不丢选区）
+    for ([_]bool{ false, true }) |was| {
+        try std.testing.expect(marqueeSelected(.add, was, true) != marqueeSelected(.sub, was, true));
+        try std.testing.expectEqual(was, marqueeSelected(.add, was, false));
+        try std.testing.expectEqual(was, marqueeSelected(.sub, was, false));
+    }
 }
 
 test "app: Del 优先删框选；框选为空时删循环区域内音符" {
