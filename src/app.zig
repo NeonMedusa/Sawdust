@@ -591,6 +591,111 @@ fn splitPathParts(p: []const u8) ?PathParts {
     return out;
 }
 
+/// **媒体定位的基准目录**（空 = 该锚点当前不可用，直接跳过）
+pub const MediaBases = struct {
+    /// 工程文件所在目录（`base_dir`）
+    project: []const u8 = "",
+    /// 应用数据目录（`<exe>/data`，见 `preset.resolveDataRoot`）
+    app_data: []const u8 = "",
+    /// 用户数据目录（预留给录音临时落盘；目前恒空 → 自动跳过）
+    user_data: []const u8 = "",
+};
+
+/// 一次媒体定位查询（结构化参数，避开 7–8 个位置参数）
+pub const MediaQuery = struct {
+    /// 存档里的**绝对路径**（v12 以前的旧档可能存的是相对路径 → 此时当 project 相对看）
+    abs: []const u8 = "",
+    /// v13 锚点表（`persist.SavedPathAnchor`）——**工程相对/应用相对全在这里**
+    /// （v12 的 `*_rel` 字段已在 v13 删除：它和锚点表的 `project` 项一模一样）
+    anchors: []const persist.SavedPathAnchor = &.{},
+    /// 内容指纹（xxh3-64；0 = 旧档/插件 → 无法校验，采信）
+    fp: u64 = 0,
+    /// 文件字节数（非 0 → 先比大小再哈希）
+    file_bytes: u64 = 0,
+    /// **接受目录**作为命中（VST3 bundle 是目录，不是文件）；默认只认文件
+    any: bool = false,
+};
+
+/// 媒体命中来自哪个锚点
+pub const MediaAnchor = enum { absolute, project, app_data, user_data };
+
+pub const MediaCandidate = struct { anchor: MediaAnchor, path: []const u8 };
+
+/// 候选上限（绝对 + 3 个锚点，留余量）与拼接缓冲大小
+pub const media_max_candidates = 6;
+pub const media_scratch_len = 4096;
+
+/// 媒体候选路径序列（**纯函数，无 IO**：真实探测在 `App.resolveMedia`）。
+/// 顺序：绝对 → project → app_data → user_data（**固定顺序**，与锚点表排列无关）。
+/// 旧档兼容：`q.abs` 本身是相对路径（v12 以前）时当 project 相对用。
+pub fn mediaCandidates(q: MediaQuery, bases: MediaBases, scratch: []u8, out: *[media_max_candidates]MediaCandidate) usize {
+    var n: usize = 0;
+    var used: usize = 0;
+    if (q.abs.len > 0 and isAbsPath(q.abs)) {
+        out[n] = .{ .anchor = .absolute, .path = q.abs };
+        n += 1;
+    }
+    const order = [_]MediaAnchor{ .project, .app_data, .user_data };
+    for (order) |anc| {
+        if (n >= media_max_candidates) break;
+        const base = switch (anc) {
+            .project => bases.project,
+            .app_data => bases.app_data,
+            .user_data => bases.user_data,
+            .absolute => "",
+        };
+        if (base.len == 0) continue;
+        const rel = anchorRel(q, anc) orelse continue;
+        if (rel.len == 0 or isAbsPath(rel)) continue;
+        if (used >= scratch.len) break;
+        const jp = joinAbs(base, rel, scratch[used..]) orelse continue;
+        used += jp.len;
+        out[n] = .{ .anchor = anc, .path = jp };
+        n += 1;
+    }
+    return n;
+}
+
+/// 取某锚点的相对路径（v13：**只有锚点表一个来源**；v12 以前的相对 `abs` 仍作为 project 项）
+fn anchorRel(q: MediaQuery, anc: MediaAnchor) ?[]const u8 {
+    const want: u8 = switch (anc) {
+        .project => @backingInt(persist.SavedAnchorBase.project),
+        .app_data => @backingInt(persist.SavedAnchorBase.app_data),
+        .user_data => @backingInt(persist.SavedAnchorBase.user_data),
+        .absolute => return null,
+    };
+    for (q.anchors) |a| {
+        if (a.base == want and a.rel.len > 0) return a.rel;
+    }
+    if (anc == .project) {
+        // v12 以前的旧档：`path` 本身可能就是相对路径
+        if (q.abs.len > 0 and !isAbsPath(q.abs)) return q.abs;
+    }
+    return null;
+}
+
+/// 路径**是否目录**（VST3 bundle 用）。打不开当“不是目录”。
+fn isDirPath(io: std.Io, path: []const u8) bool {
+    var d = if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false
+    else
+        std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    d.close(io);
+    return true;
+}
+
+/// 媒体路径存在性：默认只认**文件**；`any = true` 时**目录也算**（VST3 bundle）。
+/// 为什么不能直接用 `fileExists`：Windows 上 `openFile` 能打开目录句柄 → 目录会被误当成文件。
+pub fn mediaPathExists(io: std.Io, path: []const u8, any: bool) bool {
+    if (path.len == 0) return false;
+    if (any) {
+        std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+        return true;
+    }
+    if (!audio_import.fileExists(io, path)) return false;
+    return !isDirPath(io, path);
+}
+
 /// 拼“绝对目录 + 相对路径”并**规范化**（消掉 `..`/`.`)；装不下 → null。
 /// 为什么要规范化：`base\..\aud\a.wav` 虽然能打开，但它会在
 /// `findAssetByPath` 的去重、存档回写、面板展示里变成一个“长得不一样”的路径。
@@ -652,7 +757,8 @@ pub fn joinAbs(base: []const u8, rel: []const u8, buf: []u8) ?[]const u8 {
 /// 算 `abs` 相对 `base` 的路径（**统一 `/`**）；算不出 → 空字符串。
 ///
 /// 只在“同一个根”（同盘 / 同 POSIX 根）时成立；`..` 层数不设上限（= base 目录深度）。
-/// 用途：存档里额外存一份，作为“整个文件夹被挪走/换盘”时的兜底（见 `resolveMediaPath`）。
+/// 用途：存一份**相对路径**，作为“整个文件夹被挪走/换盘”时的兜底
+/// （v13 起统一装在 `SavedPathAnchor` 锚点表里，见 `buildPathAnchors` / `resolveMedia`）。
 pub fn relPathForSave(base_in: []const u8, abs_in: []const u8, buf: []u8) []const u8 {
     if (base_in.len == 0 or abs_in.len == 0) return "";
     if (!isAbsPath(abs_in) or !isAbsPath(base_in)) return "";
@@ -3901,12 +4007,15 @@ pub const App = struct {
         errdefer self.allocator.free(si.name);
         si.preset_name = try self.allocator.dupe(u8, inst.preset_name);
         errdefer self.allocator.free(si.preset_name);
-        if (inst.kind == .vst3 and inst.pluginPath().len > 0) {
-            si.plugin_path = try self.allocator.dupe(u8, inst.pluginPath());
-            errdefer self.allocator.free(si.plugin_path);
-        }
-        // 类 CID：活实例优先（顺带回填槽位），否则用槽位记录（失败槽靠它重绑定）
         if (inst.kind == .vst3) {
+            if (inst.pluginPath().len > 0) {
+                si.plugin_path = try self.allocator.dupe(u8, inst.pluginPath());
+                errdefer self.allocator.free(si.plugin_path);
+                // v13：插件路径锚点（工程相对 + 应用 `data/` 相对）——预设/工程同目录打包靠 project 项
+                si.plugin_anchors = try self.buildPathAnchors(inst.pluginPath());
+                errdefer self.freePathAnchors(si.plugin_anchors);
+            }
+            // 类 CID：活实例优先（顺带回填槽位），否则用槽位记录（失败槽靠它重绑定）
             if (inst.plugin) |pl| {
                 var cb: [32]u8 = undefined;
                 si.plugin_cid = try self.allocator.dupe(u8, pl.cidHex(&cb));
@@ -3916,9 +4025,7 @@ pub const App = struct {
             if (si.plugin_cid.len > 0) {
                 errdefer self.allocator.free(si.plugin_cid);
             }
-        }
-        // VST3 乐器**音色状态**（优先活实例；无实例用 pending；历史走去重池）
-        if (inst.kind == .vst3) {
+            // VST3 乐器**音色状态**（优先活实例；无实例用 pending；历史走去重池）
             var comp_b64: []const u8 = "";
             var ctrl_b64: []const u8 = "";
             if (inst.plugin) |pl| {
@@ -3957,9 +4064,9 @@ pub const App = struct {
             if (inst.sf2Path().len > 0) {
                 si.sf2_path = try self.allocator.dupe(u8, inst.sf2Path());
                 errdefer self.allocator.free(si.sf2_path);
-                var rel_buf: [1024]u8 = undefined;
-                const rel = relPathForSave(self.base_dir[0..self.base_dir_len], inst.sf2Path(), &rel_buf);
-                if (rel.len > 0) si.sf2_path_rel = try self.allocator.dupe(u8, rel);
+                // v13：锚点表（工程相对 + 应用 `data/` 相对）——预设/工程搬迁靠它
+                si.sf2_anchors = try self.buildPathAnchors(inst.sf2Path());
+                errdefer self.freePathAnchors(si.sf2_anchors);
             }
             si.sf2_bank = inst.sf2_bank;
             si.sf2_program = inst.sf2_program;
@@ -4007,6 +4114,7 @@ pub const App = struct {
                     // 条目同位置同路径 → 沿用其状态文本（intern 同块）；否则现取
                     if (layer.pluginPath().len > 0) {
                         layers[li].plugin_path = try self.allocator.dupe(u8, layer.pluginPath());
+                        layers[li].plugin_anchors = try self.buildPathAnchors(layer.pluginPath());
                     }
                     if (layer.plugin) |pl| {
                         var cb: [32]u8 = undefined;
@@ -4037,9 +4145,8 @@ pub const App = struct {
                     const sp2 = layer.assetPath();
                     if (sp2.len > 0) {
                         layers[li].asset_path = try self.allocator.dupe(u8, sp2);
-                        var rel_buf: [1024]u8 = undefined;
-                        const rel = relPathForSave(self.base_dir[0..self.base_dir_len], sp2, &rel_buf);
-                        if (rel.len > 0) layers[li].asset_path_rel = try self.allocator.dupe(u8, rel);
+                        // v13：锚点表（见 `buildPathAnchors`）
+                        layers[li].anchors = try self.buildPathAnchors(sp2);
                     }
                     layers[li].trim_start = layer.trim_start;
                     layers[li].trim_len = layer.trim_len;
@@ -4062,12 +4169,61 @@ pub const App = struct {
     }
 
     /// 释放一份存档层（`exportDrumKit`/`freeSavedKit` 共用；池化态经 state_pool 归还）
+    /// 基准目录 → **绝对**形式（`relPathForSave` 只接受绝对路径；dev/便携模式下
+    /// `data_root` 可能是相对的 `"data"`）。拿不到绝对形式就返回空——
+    /// **宁可不存锚点，也不存错的**。
+    fn absBaseFor(self: *App, dir: []const u8, buf: []u8) []const u8 {
+        if (dir.len == 0) return "";
+        if (isAbsPath(dir)) return dir;
+        const io = self.io orelse return "";
+        var cwdbuf: [1024]u8 = undefined;
+        const cl = std.Io.Dir.cwd().realPath(io, &cwdbuf) catch return "";
+        return joinAbs(cwdbuf[0..cl], dir, buf) orelse "";
+    }
+
+    /// 为一份**绝对**媒体路径算锚点表（v13）：`project`（工程目录）+ `app_data`（`<exe>/data`）。
+    /// 顺序固定为 project → app_data（解析器也按这个序试，与列表排列无关）。
+    /// 算不出相对形式（跨盘/基准为空）就不写该项；无任何项 → 返回空切片（**不分配**）。
+    fn buildPathAnchors(self: *App, abs_path: []const u8) ![]persist.SavedPathAnchor {
+        if (abs_path.len == 0 or !isAbsPath(abs_path)) return &.{};
+        var app_base_buf: [1024]u8 = undefined;
+        var list: [2]persist.SavedPathAnchor = undefined;
+        var n: usize = 0;
+        const jobs = [_]struct { base: u8, dir: []const u8 }{
+            .{ .base = @backingInt(persist.SavedAnchorBase.project), .dir = self.base_dir[0..self.base_dir_len] },
+            // mod 式分发：把“采样 + 预设”解到 `<exe>/data/` 下就能直接加载
+            .{ .base = @backingInt(persist.SavedAnchorBase.app_data), .dir = self.absBaseFor(self.dataRoot(), &app_base_buf) },
+        };
+        for (jobs) |jb| {
+            var rel_buf: [1024]u8 = undefined;
+            const rel = relPathForSave(jb.dir, abs_path, &rel_buf);
+            if (rel.len == 0) continue;
+            // 分配两份（锚点数组 + 路径串）——释放见 `freePathAnchors`
+            const dup = try self.allocator.dupe(u8, rel);
+            list[n] = .{ .base = jb.base, .rel = dup };
+            n += 1;
+        }
+        if (n == 0) return &.{};
+        const out = try self.allocator.alloc(persist.SavedPathAnchor, n);
+        @memcpy(out, list[0..n]);
+        return out;
+    }
+
+    /// 释放 `buildPathAnchors` / 锚点表（幂等：空表直接返回）
+    fn freePathAnchors(self: *App, anchors: []const persist.SavedPathAnchor) void {
+        for (anchors) |a| {
+            if (a.rel.len > 0) self.allocator.free(a.rel);
+        }
+        if (anchors.len > 0) self.allocator.free(anchors);
+    }
+
     fn freeSavedLayer(self: *App, ly: *const persist.SavedDrumLayer, pooled: bool) void {
         self.allocator.free(ly.source_preset);
         if (ly.plugin_path.len > 0) self.allocator.free(ly.plugin_path);
         if (ly.plugin_cid.len > 0) self.allocator.free(ly.plugin_cid);
+        self.freePathAnchors(ly.plugin_anchors);
         if (ly.asset_path.len > 0) self.allocator.free(ly.asset_path);
-        if (ly.asset_path_rel.len > 0) self.allocator.free(ly.asset_path_rel);
+        self.freePathAnchors(ly.anchors);
         if (ly.plugin_state.len > 0) {
             if (pooled) self.state_pool.release(self.allocator, ly.plugin_state) else self.allocator.free(ly.plugin_state);
         }
@@ -4082,10 +4238,11 @@ pub const App = struct {
         self.allocator.free(si.preset_name);
         if (si.plugin_path.len > 0) self.allocator.free(si.plugin_path);
         if (si.plugin_cid.len > 0) self.allocator.free(si.plugin_cid);
+        self.freePathAnchors(si.plugin_anchors);
         // SF2 路径（`exportInstrument` dupe 的）——漏了这行 = **每次 commitHistory 泄一份**
         // （实测：拖一次滑杆就泄 84 字节 × 快照数；SafeAllocator 报的就是这里）
         if (si.sf2_path.len > 0) self.allocator.free(si.sf2_path);
-        if (si.sf2_path_rel.len > 0) self.allocator.free(si.sf2_path_rel);
+        self.freePathAnchors(si.sf2_anchors);
         // SF2 元数据指纹（`exportInstrument` dupe 的 hex 串）——同样必须释放
         if (si.sf2_sig.len > 0) self.allocator.free(si.sf2_sig);
         if (si.plugin_state.len > 0) {
@@ -4229,8 +4386,13 @@ pub const App = struct {
                 const kind = std.enums.fromInt(model.LayerKind, sl.kind) orelse model.LayerKind.subtractive;
                 var layer = model.DrumLayer{ .kind = kind, .params = lp, .gain = sl.gain, .source_preset = src, .uid = sl.uid };
                 if (kind == .sampler) {
-                    var path_buf2: [1024]u8 = undefined;
-                    const resolved = self.resolveMediaPath(sl.asset_path, sl.asset_path_rel, sl.fp, &path_buf2) orelse sl.asset_path;
+                    var path_buf2: [media_scratch_len]u8 = undefined;
+                    const resolved = self.resolveMedia(.{
+                        .abs = sl.asset_path,
+                        .anchors = sl.anchors,
+                        .fp = sl.fp,
+                        .file_bytes = sl.file_bytes,
+                    }, null, &path_buf2) orelse sl.asset_path;
                     layer.setAssetPath(resolved);
                     // **异步解码**（与拖入同一套 worker）：层先以“导入中”出现，
                     // 完成后再挂资产 —— 打开含大量采样层的工程不再“未响应”。
@@ -4245,13 +4407,21 @@ pub const App = struct {
                     layer.dur_ms = sl.dur_ms;
                 }
                 if (kind == .vst3) {
-                    layer.setPluginPath(sl.plugin_path);
+                    // **路径锚点（v13）**：与其它媒体同一套（绝对 → project → app_data）；
+                    // 插件可能是 bundle 目录 → `.any = true`；CID 由加载成功后比对。
+                    var vpb: [media_scratch_len]u8 = undefined;
+                    const vpath = self.resolveMedia(.{
+                        .abs = sl.plugin_path,
+                        .anchors = sl.plugin_anchors,
+                        .any = true,
+                    }, null, &vpb) orelse sl.plugin_path;
+                    layer.setPluginPath(vpath);
                     layer.setPluginCid(sl.plugin_cid);
                     // 救援查找：(音高, 层序) + 同 kind + 同路径
                     var ri: ?usize = null;
                     for (rescues[0..n_rescues], 0..) |r, k| {
                         if (!r.used and r.pitch == pitch and r.li == li and r.kind == kind and
-                            std.mem.eql(u8, r.path[0..r.path_len], sl.plugin_path))
+                            std.mem.eql(u8, r.path[0..r.path_len], vpath))
                         {
                             ri = k;
                             break;
@@ -4384,7 +4554,15 @@ pub const App = struct {
         persist.importSynth(&si.synth, target.synth);
         // VST3 乐器：路径变化 → 旧实例退役（帧末按新路径惰性加载）；kind 跟随存档
         if (si.kind == 2) {
-            const new_path: []const u8 = si.plugin_path;
+            // **路径锚点（v13）**：绝对路径失效时按 project → app_data 试（与 SF2/采样同一套）。
+            // 插件路径可能是**目录**（bundle）→ 存在性探测要接受目录（`.any = true`）。
+            // 命中不保证是同一个插件：**加载成功后会比对 CID**（见 `syncInstrumentPlugins`）。
+            var plug_buf: [media_scratch_len]u8 = undefined;
+            const new_path: []const u8 = self.resolveMedia(.{
+                .abs = si.plugin_path,
+                .anchors = si.plugin_anchors,
+                .any = true,
+            }, null, &plug_buf) orelse si.plugin_path;
             if (!std.mem.eql(u8, target.pluginPath(), new_path)) {
                 if (target.plugin) |pl| {
                     target.plugin = null;
@@ -4448,8 +4626,14 @@ pub const App = struct {
         }
         if (si.kind == 4) {
             // SF2 乐器：路径/bank/program/tweak 从存档恢复；实际加载由帧末（main）惰性做。
-            var rbuf: [640]u8 = undefined;
-            const resolved = self.resolveAudioPath(si.sf2_path, &rbuf) orelse si.sf2_path;
+            // 路径解析与音频用**同一套锚点**（project → app_data）；
+            // SF2 没有内容指纹，命中即采信（与旧 `resolveAudioPath` 同口径，但多了锚点）。
+            var rbuf: [media_scratch_len]u8 = undefined;
+            var sf2_hit: MediaAnchor = .absolute;
+            const resolved = self.resolveMedia(.{
+                .abs = si.sf2_path,
+                .anchors = si.sf2_anchors,
+            }, &sf2_hit, &rbuf) orelse si.sf2_path;
             const changed = !std.mem.eql(u8, target.sf2Path(), resolved);
             if (changed) {
                 if (self.instrumentIndexOf(target)) |ii| self.sf2Detach(ii);
@@ -5154,6 +5338,29 @@ pub const App = struct {
         ly.setPluginPath("");
     }
 
+    /// **加载后的 CID 校验**（v13 锚点命中后必须验）：
+    /// 存档里有 CID 且与实例不符 → 不是同一个插件（同名不同插件 / 锚点命中了错的东西）
+    /// → 返 false；存档没 CID（旧档/未加载过）→ 采信。用 `pluginIdentityOk`（连提示一起）。
+    fn pluginCidOk(stored_cid: []const u8, loaded_hex: []const u8) bool {
+        if (stored_cid.len != 32) return true;
+        return std.ascii.eqlIgnoreCase(stored_cid, loaded_hex);
+    }
+
+    /// 槽位上的插件加载结果不符合身份 → 报一句（调用方负责退役实例 + 标 `load_failed`）。
+    fn rejectMismatchedPlugin(self: *App, label: []const u8, name: []const u8) void {
+        self.setToastWith("{s}“{s}”的插件身份不符（CID 不一致），已跳过——请重新指定插件", .{ label, name });
+    }
+
+    /// **加载后校验插件身份**（v13：路径可能来自锚点，必须确认是同一个插件）：
+    /// 不符 → 报一句 + 返回 false（调用方退役实例 + 标 `load_failed`，**保留存档 CID**）；
+    /// 存档没 CID（旧档/从未加载过）→ 采信（调用方回填实例 CID）。
+    pub fn pluginIdentityOk(self: *App, label: []const u8, path: []const u8, stored_cid: []const u8, pl: *vst_host.Plugin) bool {
+        var hb: [32]u8 = undefined;
+        if (pluginCidOk(stored_cid, pl.cidHex(&hb))) return true;
+        self.rejectMismatchedPlugin(label, std.fs.path.basename(path));
+        return false;
+    }
+
     /// 鼓组层的展平槽位号（与 `syncParams` 展平序一致：垫按音高升序、层按序；
     /// 找不到/越界 → null）。VST3 层 panic 旗标等按槽位寻址。
     pub fn kitLayerSlot(self: *const App, inst_idx: usize, pitch: u8, layer_idx: usize) ?usize {
@@ -5201,6 +5408,15 @@ pub const App = struct {
                             self.setToastWith("鼓组层插件“{s}”加载失败：{s}（请在插件管理器扫描一次，或重新选择插件）", .{ std.fs.path.basename(ly.pluginPath()), @errorName(e) });
                             continue;
                         };
+                        // **CID 校验**（v13：路径可能来自锚点 → 必须确认是同一个插件）
+                        if (!self.pluginIdentityOk("鼓组层插件", ly.pluginPath(), ly.pluginCid(), ly.plugin.?)) {
+                            if (ly.plugin) |pl| {
+                                ly.plugin = null;
+                                self.retirePlugin(pl);
+                            }
+                            ly.load_failed = true; // 保持存档 CID：等扫描/重定位自己找回来
+                            continue;
+                        }
                         // 回填类 CID（身份：重绑定自愈/存档）
                         _ = ly.plugin.?.cidHex(&ly.plugin_cid);
                         ly.plugin_cid_len = 32;
@@ -5259,7 +5475,7 @@ pub const App = struct {
     }
 
     /// 存档内的音频路径 → 实际路径（**legacy：旧档里的相对路径**拼基准目录；
-    /// 新档存绝对 + 相对兜底，见 `resolveMediaPath`）。
+    /// 新档存绝对 + 锚点表，见 `resolveMedia`）。
     /// 返回 null = 无法解析（空路径）。
     pub fn resolveAudioPath(self: *const App, stored: []const u8, buf: []u8) ?[]const u8 {
         if (stored.len == 0) return null;
@@ -5273,34 +5489,54 @@ pub const App = struct {
     ///
     /// 规则（用户拍板）：
     /// 1. **绝对路径优先**——“只挑 `.saw` 到处挪、采样不动”的日常场景永远走它；
-    /// 2. 绝对路径不存在 → 试**相对兜底**（旧档的相对 `path` 也走这条 legacy 分支）；
-    ///    相对兜底要过**指纹校验**（`fp` 对不上 = 不是同一个文件 → 不采信，当缺失）；
+    /// 2. 绝对路径不存在 → 按**固定锚点顺序**试：`project`（工程目录）→ `app_data`
+    ///    （`<exe>/data`）；旧档的 `*_rel` / 相对 `path` 也走 project 这一档；
+    ///    非绝对命中必须过**指纹校验**（`fp` 对不上 = 不是同一个文件 → 不采信，当缺失）；
     /// 3. 都不行 → 返回绝对路径本身（调用方 probe 会失败 → 标缺失，交重定位面板）。
-    pub fn resolveMediaPath(self: *const App, abs_stored: []const u8, rel_stored: []const u8, fp: u64, buf: []u8) ?[]const u8 {
-        if (abs_stored.len == 0 and rel_stored.len == 0) return null;
+    ///
+    /// `q.file_bytes` 非 0 时先比大小（便宜）再哈希——锚点变多后这一步很重要。
+    /// `hit` 非 null 时回报命中的锚点（重定位/状态文案可说明“已通过 data/ 定位”）。
+    /// `buf` = **输出缓冲**（所有候选路径都拼在里面；建议 ≥ `media_scratch_len`，
+    /// 返回值是它的切片——不得传临时栈上的临时切片）。
+    pub fn resolveMedia(self: *const App, q: MediaQuery, hit: ?*MediaAnchor, buf: []u8) ?[]const u8 {
+        var cands: [media_max_candidates]MediaCandidate = undefined;
+        const n = mediaCandidates(q, .{
+            .project = self.base_dir[0..self.base_dir_len],
+            .app_data = self.dataRoot(),
+        }, buf, &cands);
         const io = self.io;
-        const has_abs = abs_stored.len > 0 and isAbsPath(abs_stored);
-        // ① 绝对路径
-        if (has_abs) {
-            if (io == null) return abs_stored; // 无 io（单测）：不做存在性检查
-            if (audio_import.fileExists(io.?, abs_stored)) return abs_stored;
-        }
-        // ② 相对兜底（新档用 `*_rel`；旧档的 `path` 本身可能就是相对）
-        const rel = if (has_abs) rel_stored else abs_stored;
-        if (rel.len > 0 and !isAbsPath(rel)) {
-            const base = self.base_dir[0..self.base_dir_len];
-            if (base.len > 0) {
-                if (joinAbs(base, rel, buf)) |jp| {
-                    if (io == null) return jp;
-                    if (audio_import.fileExists(io.?, jp)) {
-                        if (fp == 0) return jp; // 旧档没指纹 → 无从校验，采信
-                        if (audio_import.hashFile(io.?, jp).fp == fp) return jp;
-                    }
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const c = cands[i];
+            if (c.anchor == .absolute) {
+                // 绝对路径：存在即用（不校验指纹——那是用户上次实际用的文件）
+                if (io == null) return c.path; // 无 io（单测）：不做存在性检查
+                if (audio_import.fileExists(io.?, c.path)) {
+                    if (hit) |h| h.* = c.anchor;
+                    return c.path;
                 }
+                continue;
+            }
+            if (io == null) {
+                if (hit) |h| h.* = c.anchor;
+                return c.path;
+            }
+            if (!mediaPathExists(io.?, c.path, q.any)) continue;
+            if (q.file_bytes != 0) {
+                const sz = audio_import.fileSize(io.?, c.path) orelse continue;
+                if (sz != q.file_bytes) continue; // 大小不对 → 连哈希都省了
+            }
+            if (q.fp == 0) { // 旧档/插件：无内容指纹可校 → 采信（插件身份由 CID 在加载后验）
+                if (hit) |h| h.* = c.anchor;
+                return c.path;
+            }
+            if (audio_import.hashFile(io.?, c.path).fp == q.fp) {
+                if (hit) |h| h.* = c.anchor;
+                return c.path;
             }
         }
         // ③ 都不行：把存的绝对路径回给调用方（它会 probe 失败 → 标缺失）
-        return if (abs_stored.len > 0) abs_stored else null;
+        return if (q.abs.len > 0) q.abs else null;
     }
 
     pub fn findAssetByPath(self: *const App, path: []const u8) ?usize {
@@ -6117,9 +6353,8 @@ pub const App = struct {
             alloc.free(out);
         }
         for (self.audio_styles.items) |*st| {
-            var rel_buf: [1024]u8 = undefined;
-            const base = self.base_dir[0..self.base_dir_len];
-            const rel = relPathForSave(base, st.path, &rel_buf);
+            const anchors = try self.buildPathAnchors(st.path);
+            errdefer self.freePathAnchors(anchors);
             out[n] = .{
                 .name = try alloc.dupe(u8, st.name),
                 .path = try alloc.dupe(u8, st.path),
@@ -6130,7 +6365,7 @@ pub const App = struct {
                 .file_bytes = st.file_bytes,
                 .dur_ms = st.dur_ms,
                 .name_custom = st.name_custom,
-                .path_rel = if (rel.len > 0) try alloc.dupe(u8, rel) else "",
+                .anchors = anchors,
             };
             n += 1;
         }
@@ -6140,7 +6375,7 @@ pub const App = struct {
     fn freeSavedAudioStyle(self: *App, s: *const persist.SavedAudioStyle) void {
         self.allocator.free(s.name);
         self.allocator.free(s.path);
-        if (s.path_rel.len > 0) self.allocator.free(s.path_rel);
+        self.freePathAnchors(s.anchors);
     }
 
     fn freeSavedAudioStyles(self: *App, styles: []persist.SavedAudioStyle) void {
@@ -9929,6 +10164,16 @@ pub const App = struct {
         self.engine.kit_chunks[i].store(kp, .release);
     }
 
+    /// 原子指针数组：`idx` 之后左移一格、尾巴置 null（鼓组三张表共用；设备暂停窗口内调）
+    fn shiftPtrsLeft(comptime T: type, arr: []std.atomic.Value(?*T), idx: usize) void {
+        if (idx >= arr.len) return;
+        var i: usize = idx;
+        while (i + 1 < arr.len) : (i += 1) {
+            arr[i].store(arr[i + 1].load(.monotonic), .monotonic);
+        }
+        arr[arr.len - 1].store(null, .monotonic);
+    }
+
     /// 释放/对齐鼓组池（**契约：设备已暂停**）：
     /// - `kit_reset`（装载/历史重建）：全量释放（乐器已被重建，池不再对应）；
     /// - 否则重放删除位移（逐个 idx 左移一格，按删除发生顺序重放）；
@@ -9951,13 +10196,22 @@ pub const App = struct {
             self.kit_shift_log.clearRetainingCapacity();
         } else {
             for (self.kit_shift_log.items) |idx| {
-                var i: usize = idx;
-                while (i + 1 < self.engine.kit_chunks.len) : (i += 1) {
-                    self.engine.kit_chunks[i].store(self.engine.kit_chunks[i + 1].load(.monotonic), .monotonic);
+                // ① **先销毁被删乐器那一格的三个对象**（以前只左移 → 指针直接丢掉，
+                //    `KitPool` 就泄漏了；`kit_vsti`/`kit_sampler` 更是一直没随位移）。
+                if (idx < self.engine.kit_chunks.len) {
+                    if (self.engine.kit_chunks[idx].load(.monotonic)) |kp| self.allocator.destroy(kp);
                 }
-                if (self.engine.kit_chunks.len > 0) {
-                    self.engine.kit_chunks[self.engine.kit_chunks.len - 1].store(null, .monotonic);
+                if (idx < self.engine.kit_vsti.len) {
+                    if (self.engine.kit_vsti[idx].load(.monotonic)) |kv| self.allocator.destroy(kv);
                 }
+                if (idx < self.engine.kit_sampler.len) {
+                    if (self.engine.kit_sampler[idx].load(.monotonic)) |ks| self.allocator.destroy(ks);
+                }
+                // ② 三张表**一起**左移一格（池/状态随乐器下标走）：只移 `kit_chunks`
+                //    会让剩下仪器的 VST3/采样器层状态错位到别人身上。
+                shiftPtrsLeft(audio.KitPool, self.engine.kit_chunks, idx);
+                shiftPtrsLeft(audio.KitVstiState, self.engine.kit_vsti, idx);
+                shiftPtrsLeft(audio.KitSamplerState, self.engine.kit_sampler, idx);
             }
             self.kit_shift_log.clearRetainingCapacity();
         }
@@ -11279,6 +11533,8 @@ pub const App = struct {
                     path_dup = try allocator.dupe(u8, es.pluginPath());
                     errdefer allocator.free(path_dup);
                 }
+                const plug_anchors = try self.buildPathAnchors(es.pluginPath());
+                errdefer self.freePathAnchors(plug_anchors);
                 // 类 CID（活实例优先，否则槽位记录；重绑定身份）
                 var cid_dup: []const u8 = "";
                 if (es.kind == .plugin) {
@@ -11300,6 +11556,7 @@ pub const App = struct {
                     .bands = bands,
                     .p = es.p,
                     .plugin_path = path_dup,
+                    .plugin_anchors = plug_anchors,
                     .plugin_state = comp_b64,
                     .plugin_state_ctrl = ctrl_b64,
                     .plugin_cid = cid_dup,
@@ -11376,7 +11633,15 @@ pub const App = struct {
                     // 通用参数（混响/延迟/压缩器；旧存档缺失 → 全 0）
                     if (slot.kind != .eq) {
                         slot.p = se.p;
-                        slot.setPluginPath(se.plugin_path); // VST3 插件路径（旧档为空）
+                        // VST3 插件路径：**同样走锚点兜底**（绝对 → project → app_data）；
+                        // 插件可能是 bundle 目录 → `.any = true`；CID 由加载成功后比对。
+                        var se_pb: [media_scratch_len]u8 = undefined;
+                        const se_pp = self.resolveMedia(.{
+                            .abs = se.plugin_path,
+                            .anchors = se.plugin_anchors,
+                            .any = true,
+                        }, null, &se_pb) orelse se.plugin_path;
+                        slot.setPluginPath(se_pp); // VST3 插件路径（旧档为空）
                         if (se.plugin_cid.len > 0) slot.setPluginCid(se.plugin_cid); // 身份（旧档为空 → 加载后回填）
                         // 旧存档/手改档全 0（未写入参数）→ 用该类型默认值，避免“零值怪音色”
                         var all_zero = true;
@@ -13043,6 +13308,7 @@ pub const App = struct {
                 if (se.bands.len > 0) self.allocator.free(se.bands);
                 if (se.plugin_path.len > 0) self.allocator.free(se.plugin_path);
                 if (se.plugin_cid.len > 0) self.allocator.free(se.plugin_cid);
+                self.freePathAnchors(se.plugin_anchors);
                 // 插件状态：历史快照走池引用计数；工程导出为独占块（直接 free）
                 if (se.plugin_state.len > 0) {
                     if (pooled) self.state_pool.release(self.allocator, se.plugin_state) else self.allocator.free(se.plugin_state);
@@ -13127,9 +13393,14 @@ pub const App = struct {
     /// - 否则探测**一次**文件头：既给 `frames_hint`（解码完成前片段长度就对），也给入队用；
     /// - 无 io（单测/异常）→ 同步兜底（保持确定性）。
     fn importAudioStyleOne(self: *App, s: persist.SavedAudioStyle) void {
-        var path_buf: [1024]u8 = undefined;
-        // 绝对优先 → 相对兜底（指纹校验）→ 都不行就保留绝对路径（probe 会失败 → 缺失）
-        const resolved = self.resolveMediaPath(s.path, s.path_rel, s.fp, &path_buf) orelse return;
+        var path_buf: [media_scratch_len]u8 = undefined;
+        // 绝对优先 → 锚点（project → app_data，指纹校验）→ 都不行就保留绝对路径（probe 会失败 → 缺失）
+        const resolved = self.resolveMedia(.{
+            .abs = s.path,
+            .anchors = s.anchors,
+            .fp = s.fp,
+            .file_bytes = s.file_bytes,
+        }, null, &path_buf) orelse return;
         const a = self.allocator;
         const eng_sr = self.engSampleRate();
         const existing: i32 = if (self.findAssetByPath(resolved)) |ai| @intCast(ai) else -1;
@@ -15007,8 +15278,8 @@ pub const App = struct {
             },
             .channel_vol => {
                 if (ti.index < self.mixer_channels_state.items.len) {
-                    // **dB 输入**（与推子读数/`formatValue(.db)` 同一映射；≤−60 = 静音）
-                    const nv = view_lane.parseValue(.db, val) orelse return;
+                    // **dB 输入**（推子锥度；≤−60 = 静音）——dB 已不是“显示单位”，单独走 `parseDb`
+                    const nv = view_lane.parseDb(val) orelse return;
                     const mc = &self.mixer_channels_state.items[ti.index];
                     if (@abs(nv - mc.volume) > 0.0005) {
                         mc.volume = nv;
@@ -15028,8 +15299,8 @@ pub const App = struct {
             },
             .inst_vol => {
                 if (ti.index < self.instruments.items.len) {
-                    // **dB 输入**（与推子读数/`formatValue(.db)` 同一映射；≤−60 = 静音）
-                    const nv = view_lane.parseValue(.db, val) orelse return;
+                    // **dB 输入**（推子锥度；≤−60 = 静音）
+                    const nv = view_lane.parseDb(val) orelse return;
                     const inst = &self.instruments.items[ti.index];
                     if (@abs(nv - inst.volume) > 0.0005) {
                         inst.volume = nv;
@@ -16386,6 +16657,41 @@ test "app: 换样式锚 = 离游标最近——切走再切回 = 双击的片段
     // 无片段样式（样式3）→ null（映射退化 0，规则 3 不变）
     app.resetPatterns(3);
     try std.testing.expect(app.nearestAnchorForPattern(2) == null);
+}
+
+test "app: 鼓组池生命周期——删鼓组乐器要释放它的池（SafeAllocator 泄漏回归）" {
+    // 用户实测：退出时报 `leaked ... allocated at ensureKitPool`。
+    // 根因：`gcKitPools` 的“删除位移”分支只把 `kit_chunks` 左移、尾巴置 null，
+    // **被删乐器那格里的池指针就丢掉、没 destroy**（`kit_vsti`/`kit_sampler` 则根本没移）；
+    // 退出时 `freeStorage` 只能释放还在表里的 → 漏。
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll(); // 泄漏会被 testing allocator 抓到
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.ensureAudioCapacity(4, default_mixer_channels, 0); // 建出 kit_chunks[0..4]
+
+    _ = app.addInstrument("Kit A");
+    _ = app.addInstrument("Kit B");
+    for (app.instruments.items) |*it| {
+        it.kind = .drumkit;
+        const kit = try alloc.create(model.DrumKit);
+        kit.* = .{};
+        it.kit = kit;
+    }
+    app.ensureKitPool(0);
+    app.ensureKitPool(1);
+    const pool_a = app.engine.kit_chunks[0].load(.monotonic) orelse return error.NoPool;
+    const pool_b = app.engine.kit_chunks[1].load(.monotonic) orelse return error.NoPool;
+    try std.testing.expect(pool_a != pool_b);
+
+    // 删 A → 帧末回收：B 的池应左移到 0，A 的池必须被**销毁**（否则测试 allocator 报 leak）
+    app.removeInstrument(0);
+    app.pollCapacityReclaim();
+    try std.testing.expectEqual(pool_b, app.engine.kit_chunks[0].load(.monotonic).?);
+    try std.testing.expect(app.engine.kit_chunks[1].load(.monotonic) == null);
 }
 
 test "app: 鼓组 VST3 层——添加/展平槽位/导出导入往返/相等比较/换回减法" {
@@ -22240,17 +22546,205 @@ test "app: 媒体重定位——相对兜底必须指纹校验（不偷换同名
     app.base_dir_len = @min(proj_dir.len, app.base_dir.len);
     @memcpy(app.base_dir[0..app.base_dir_len], proj_dir[0..app.base_dir_len]);
 
-    var buf: [1024]u8 = undefined;
-    // ① 绝对路径存在 → 直接用（不碰相对）
-    try std.testing.expectEqualStrings(wav_a, app.resolveMediaPath(wav_a, "../aud/b.wav", fp_a.fp, &buf).?);
-    // ② 绝对路径不存在，相对路径指向**同内容**文件 → 采信
+    var buf: [media_scratch_len]u8 = undefined;
+    // ① 绝对路径存在 → 直接用（不碰锚点）
+    try std.testing.expectEqualStrings(wav_a, app.resolveMedia(.{ .abs = wav_a, .fp = fp_a.fp }, null, &buf).?);
+    // ② 绝对路径不存在，**工程锚点**指向同内容文件 → 采信
     const gone = try std.fs.path.join(alloc, &.{ aud_dir, "gone.wav" });
     defer alloc.free(gone);
-    try std.testing.expectEqualStrings(wav_a, app.resolveMediaPath(gone, "../aud/a.wav", fp_a.fp, &buf).?);
-    // ③ 相对路径指向**不同内容**的同名文件 → 不采信（回落到绝对路径 → 缺失）
-    try std.testing.expectEqualStrings(gone, app.resolveMediaPath(gone, "../aud/b.wav", fp_a.fp, &buf).?);
+    const anc_a = [_]persist.SavedPathAnchor{.{ .base = @backingInt(persist.SavedAnchorBase.project), .rel = "../aud/a.wav" }};
+    const anc_b = [_]persist.SavedPathAnchor{.{ .base = @backingInt(persist.SavedAnchorBase.project), .rel = "../aud/b.wav" }};
+    try std.testing.expectEqualStrings(wav_a, app.resolveMedia(.{ .abs = gone, .anchors = &anc_a, .fp = fp_a.fp }, null, &buf).?);
+    // ③ 锚点指向**不同内容**的同名文件 → 不采信（回落到绝对路径 → 缺失）
+    try std.testing.expectEqualStrings(gone, app.resolveMedia(.{ .abs = gone, .anchors = &anc_b, .fp = fp_a.fp }, null, &buf).?);
     // ④ 旧档（fp = 0）→ 无从校验，采信
-    try std.testing.expectEqualStrings(wav_b, app.resolveMediaPath(gone, "../aud/b.wav", 0, &buf).?);
+    try std.testing.expectEqualStrings(wav_b, app.resolveMedia(.{ .abs = gone, .anchors = &anc_b }, null, &buf).?);
+}
+
+test "app: 媒体候选顺序——绝对 → project → app_data；空基准自动跳过、相对 `abs` 当 project 项" {
+    const alloc = std.testing.allocator;
+    var scratch: [media_scratch_len]u8 = undefined;
+    var out: [media_max_candidates]MediaCandidate = undefined;
+    // 平台相关的绝对基准（`joinAbs` 输出用平台分隔符）
+    const proj_base: []const u8 = if (builtin.os.tag == .windows) "C:\\proj" else "/proj";
+    const app_base = try std.fs.path.join(alloc, &.{ proj_base, "data" });
+    defer alloc.free(app_base);
+
+    // ① 绝对 + 两个锚点（列表里**故意反序**）→ 候选顺序仍然是 project 在前
+    const anchors = [_]persist.SavedPathAnchor{
+        .{ .base = @backingInt(persist.SavedAnchorBase.app_data), .rel = "samples/k.wav" },
+        .{ .base = @backingInt(persist.SavedAnchorBase.project), .rel = "samples/k.wav" },
+    };
+    const n = mediaCandidates(.{ .abs = "C:/old/k.wav", .anchors = &anchors }, .{ .project = proj_base, .app_data = app_base }, &scratch, &out);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(MediaAnchor.absolute, out[0].anchor);
+    try std.testing.expectEqual(MediaAnchor.project, out[1].anchor);
+    const want_p = try std.fs.path.join(alloc, &.{ proj_base, "samples", "k.wav" });
+    defer alloc.free(want_p);
+    try std.testing.expectEqualStrings(want_p, out[1].path);
+    try std.testing.expectEqual(MediaAnchor.app_data, out[2].anchor);
+    const want_a = try std.fs.path.join(alloc, &.{ app_base, "samples", "k.wav" });
+    defer alloc.free(want_a);
+    try std.testing.expectEqualStrings(want_a, out[2].path);
+
+    // ② 极旧档：`path` 本身就是相对路径（没有锚点表）→ 当 project 项用（两个候选）
+    const n2 = mediaCandidates(.{ .abs = "../s/k.wav" }, .{ .project = proj_base }, &scratch, &out);
+    try std.testing.expectEqual(@as(usize, 1), n2);
+    try std.testing.expectEqual(MediaAnchor.project, out[0].anchor);
+
+    // ③ 相对 `abs` + 无基准 → 无候选，但不应崩
+    const n3 = mediaCandidates(.{ .abs = "samples/k.wav" }, .{}, &scratch, &out);
+    try std.testing.expectEqual(@as(usize, 0), n3);
+}
+
+test "app: 媒体路径锚点——写侧算对、读侧绝对失效后按 data/ 命中（mod 式分发）" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    const dirp = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dirp);
+    // 真实存档里是**绝对路径**（`relPathForSave` 只算绝对对绝对的相对）
+    var cwdbuf: [1024]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwdbuf);
+    const cwd = cwdbuf[0..cwd_len];
+    const app_dir = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "app" });
+    defer alloc.free(app_dir);
+    const data_dir = try std.fs.path.join(alloc, &.{ app_dir, "data" });
+    defer alloc.free(data_dir);
+    const samples_dir = try std.fs.path.join(alloc, &.{ data_dir, "samples" });
+    defer alloc.free(samples_dir);
+    const proj_dir = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "proj" });
+    defer alloc.free(proj_dir);
+    try std.Io.Dir.cwd().createDirPath(io, samples_dir);
+    try std.Io.Dir.cwd().createDirPath(io, proj_dir);
+    const kick_path = try std.fs.path.join(alloc, &.{ samples_dir, "kick.wav" });
+    defer alloc.free(kick_path);
+    try writeSineWavForTest(io, alloc, kick_path, 4800, 48000);
+    const fh = audio_import.hashFile(io, kick_path);
+    try std.testing.expect(fh.fp != 0);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.setDataRoot(data_dir);
+    app.base_dir_len = @min(proj_dir.len, app.base_dir.len);
+    @memcpy(app.base_dir[0..app.base_dir_len], proj_dir[0..proj_dir.len]);
+
+    // ① 写侧：采样在 `data/samples/` 下 → 锚点表 = project + app_data（两条都算得出来）
+    const anchors = try app.buildPathAnchors(kick_path);
+    defer app.freePathAnchors(anchors);
+    try std.testing.expectEqual(@as(usize, 2), anchors.len);
+    try std.testing.expectEqual(@as(u8, @backingInt(persist.SavedAnchorBase.project)), anchors[0].base);
+    try std.testing.expectEqual(@as(u8, @backingInt(persist.SavedAnchorBase.app_data)), anchors[1].base);
+    try std.testing.expectEqualStrings("samples/kick.wav", anchors[1].rel); // ← mod 分发的关键：相对 `data/`
+
+    // ② 模拟“换机器”：工程目录换成**完全不同的树**（project 锚点因此失效），`data/` 还在
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.dir.close(io);
+    const proj_dir2 = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp2.sub_path[0..] });
+    defer alloc.free(proj_dir2);
+    app.base_dir_len = @min(proj_dir2.len, app.base_dir.len);
+    @memcpy(app.base_dir[0..app.base_dir_len], proj_dir2[0..proj_dir2.len]);
+
+    // ③ 发送方的绝对路径在本机不存在 → 靠 app_data 锚点命中
+    const sender_abs = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "sender", "data", "samples", "kick.wav" });
+    defer alloc.free(sender_abs);
+    var buf: [media_scratch_len]u8 = undefined;
+    var hit: MediaAnchor = .absolute;
+    const got = app.resolveMedia(.{
+        .abs = sender_abs,
+        .anchors = anchors,
+        .fp = fh.fp,
+        .file_bytes = fh.bytes,
+    }, &hit, &buf) orelse return error.ResolveFailed;
+    try std.testing.expectEqualStrings(kick_path, got);
+    try std.testing.expectEqual(MediaAnchor.app_data, hit);
+
+    // ③ 大小不符（同名不同长度）→ 连哈希都不做，不采信 → 回落到存的绝对路径（缺失）
+    var hit2: MediaAnchor = .absolute;
+    const miss = app.resolveMedia(.{
+        .abs = sender_abs,
+        .anchors = anchors,
+        .fp = fh.fp,
+        .file_bytes = fh.bytes + 1,
+    }, &hit2, &buf) orelse return error.ResolveFailed;
+    try std.testing.expectEqualStrings(sender_abs, miss);
+
+    // ④ 大小对但指纹不对（同名同长不同内容）→ 不采信（宁可不加载也不静默接错）
+    var hit3: MediaAnchor = .absolute;
+    const miss2 = app.resolveMedia(.{
+        .abs = sender_abs,
+        .anchors = anchors,
+        .fp = fh.fp ^ 0xFFFF_FFFF,
+        .file_bytes = fh.bytes,
+    }, &hit3, &buf) orelse return error.ResolveFailed;
+    try std.testing.expectEqualStrings(sender_abs, miss2);
+}
+
+test "app: VST3 插件锚点——bundle **目录**也算命中；CID 不一致则不采信" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.dir.close(io);
+    var cwdbuf: [1024]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwdbuf);
+    const cwd = cwdbuf[0..cwd_len];
+    // 模拟 `<exe>/data/vst3/Foo.vst3`（bundle = 目录）
+    const bundle = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "data", "vst3", "Foo.vst3" });
+    defer alloc.free(bundle);
+    try std.Io.Dir.cwd().createDirPath(io, bundle);
+
+    var app = App{ .allocator = alloc };
+    app.attachIo(io);
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    var data_buf: [1024]u8 = undefined;
+    const data_dir = try std.fmt.bufPrint(&data_buf, "{s}{c}.zig-cache{c}tmp{c}{s}{c}data", .{
+        cwd, std.fs.path.sep, std.fs.path.sep, std.fs.path.sep, tmp.sub_path, std.fs.path.sep,
+    });
+    app.setDataRoot(data_dir);
+
+    const anchors = [_]persist.SavedPathAnchor{
+        .{ .base = @backingInt(persist.SavedAnchorBase.app_data), .rel = "vst3/Foo.vst3" },
+    };
+    var buf: [media_scratch_len]u8 = undefined;
+    var hit: MediaAnchor = .absolute;
+    const gone = "C:/Users/sender/data/vst3/Foo.vst3";
+    // `.any = true` → 目录也算命中（bundle 是目录，不是文件）
+    const got = app.resolveMedia(.{ .abs = gone, .anchors = &anchors, .any = true }, &hit, &buf) orelse return error.ResolveFailed;
+    try std.testing.expectEqualStrings(bundle, got);
+    try std.testing.expectEqual(MediaAnchor.app_data, hit);
+    // `.any = false`（默认，只认文件）→ 目录不算命中 → 回落到存的绝对路径 = 缺失
+    var hit2: MediaAnchor = .absolute;
+    const miss = app.resolveMedia(.{ .abs = gone, .anchors = &anchors }, &hit2, &buf) orelse return error.ResolveFailed;
+    try std.testing.expectEqualStrings(gone, miss);
+
+    // **工程相对**（由锚点表的 `project` 项承担）：工程与 `.vst3` 放一起打包的场景。
+    // 把 base_dir 设成 bundle 的上级目录（`.../data/vst3`），project 锚点 `Foo.vst3` → 命中。
+    const bundle_parent = try std.fs.path.join(alloc, &.{ cwd, ".zig-cache", "tmp", tmp.sub_path[0..], "data", "vst3" });
+    defer alloc.free(bundle_parent);
+    app.base_dir_len = @min(bundle_parent.len, app.base_dir.len);
+    @memcpy(app.base_dir[0..app.base_dir_len], bundle_parent[0..bundle_parent.len]);
+    const proj_anc = [_]persist.SavedPathAnchor{
+        .{ .base = @backingInt(persist.SavedAnchorBase.project), .rel = "Foo.vst3" },
+    };
+    var hit3: MediaAnchor = .absolute;
+    const got_proj = app.resolveMedia(.{ .abs = gone, .anchors = &proj_anc, .any = true }, &hit3, &buf) orelse return error.ResolveFailed;
+    try std.testing.expectEqualStrings(bundle, got_proj);
+    try std.testing.expectEqual(MediaAnchor.project, hit3);
+
+    // **CID 校验**（插件身份）：旧档没 CID → 采信；有 CID → 必须一致
+    try std.testing.expect(App.pluginCidOk("", "0102030405060708090a0b0c0d0e0f10"));
+    try std.testing.expect(App.pluginCidOk("0102030405060708090a0b0c0d0e0f10", "0102030405060708090A0B0C0D0E0F10")); // 大小写不敏感
+    try std.testing.expect(!App.pluginCidOk("0102030405060708090a0b0c0d0e0f10", "ffffffffffffffffffffffffffffffff"));
 }
 
 test "app: 媒体重定位——扫描按指纹找到改名文件；应用后路径/资产/历史全部到位" {
@@ -23326,18 +23820,20 @@ test "automation_value: 键入数值按显示单位解析（% / dB 静音 / 非�
     try std.testing.expectApproxEqAbs(@as(f32, 0.8), app.autoCurve().?.points.items[0].value, 1e-6);
 
     // dB ：键入 −60 = 静音（0）
-    app.autoCurve().?.display_unit = .db;
+    // 注：dB 已从“显示单位”里删除（v13），不再能设为曲线的显示单位；
+    // 推子的 dB 输入由 `view_lane.parseDb` 承担（见下方单独测试）
+    app.autoCurve().?.display_unit = .midi;
     app.beginEditAutomationValue(-1, 0, "", 0, 0, 60);
-    for ("-60") |c| app.textInputAppend(c);
+    for ("127") |c| app.textInputAppend(c);
     app.textInputCommit();
-    try std.testing.expectEqual(@as(f32, 0.0), app.autoCurve().?.points.items[0].value);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), app.autoCurve().?.points.items[0].value, 1e-6);
 
     // 非法输入 → 值不变
     app.autoCurve().?.display_unit = .percent;
     app.beginEditAutomationValue(-1, 0, "", 0, 0, 60);
     for ("abc") |c| app.textInputAppend(c);
     app.textInputCommit();
-    try std.testing.expectEqual(@as(f32, 0.0), app.autoCurve().?.points.items[0].value);
+    try std.testing.expectEqual(@as(f32, 1.0), app.autoCurve().?.points.items[0].value);
 
     // 越界钳制：% 里键入 999 → 1.0
     app.beginEditAutomationValue(-1, 0, "", 0, 0, 60);
@@ -23932,7 +24428,7 @@ test "automation: 主通道绑曲线 → 增益不再是 0（基准 = 插种的 
     try std.testing.expectEqual(@as(f32, 0.0), app.autoValueFor(tgt, 0, stat)); // 钳到 0 = 静音
     try std.testing.expectEqual(@as(f32, 0.0), audio.volumeGain(0.0, -0.5));
     var blk_buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("静音", view_lane.formatValue(.db, 0.0, &blk_buf));
+    try std.testing.expectEqualStrings("静音", view_lane.formatDb(0.0, &blk_buf));
     try std.testing.expectApproxEqAbs(audio.fader_max_gain, audio.volumeGain(0.0, 1.0), 1e-6); // 顶上 = +5 dB
 }
 
