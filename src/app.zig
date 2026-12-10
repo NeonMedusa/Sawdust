@@ -2051,9 +2051,9 @@ pub const ExportOptionsWindow = struct {
 const export_tail_sec: u64 = 2;
 
 /// **版本号**（发布时只改这一行；关于页会显示它）。
-/// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`34.0.0`），
+/// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`36.0.0`），
 /// 与这里的展示用版本是两个东西——发版时两处一起改。
-pub const app_version = "V35";
+pub const app_version = "V36";
 
 /// 帮助窗口的**页面**（工具栏「帮助 ▾」下拉里选）
 pub const HelpPage = enum { shortcuts, about };
@@ -9261,15 +9261,16 @@ pub const App = struct {
     pub fn deinitMixerChannels(self: *App) void {
         // 链上插件实例：退役（延迟销毁——音频线程可能仍在读旧指针；
         // 覆盖“新建空工程/导入重建”等路径，帧末 syncPluginSlots 回收）
-        for (self.mixer_channels_state.items) |*mc| {
-            for (mc.effects.items) |*es| {
+        for (self.mixer_channels_state.items, 0..) |*mc, ci| {
+            for (mc.effects.items, 0..) |*es, si| {
                 if (es.plugin) |pl| {
                     es.plugin = null;
                     self.retirePlugin(pl);
                 }
                 if (es.fx_state) |box| {
                     es.fx_state = null;
-                    self.retireFxState(box);
+                    // 必须连音频侧指针一起摘：否则旧 `effect_kind` + 已销毁的盒 = 段错误
+                    self.retireFxStateAt(box, ci, si);
                 }
                 es.clearPendingState(self.allocator);
             }
@@ -10713,8 +10714,9 @@ pub const App = struct {
         if (slot >= chain.items.len) return;
         const es = chain.items[slot];
         if (es.plugin) |pl| self.retirePlugin(pl);
-        if (es.fx_state) |box| self.retireFxState(box); // DSP 状态盒退役（音频侧限界保护）
-        self.params.fx_ptrs[ch][slot].store(null, .monotonic); // 指针即时清零（不依赖下一帧同步）
+        // DSP 状态盒退役 + **音频侧指针/kind 即时摘干净**（不依赖下一帧同步）
+        if (es.fx_state) |box| self.retireFxStateAt(box, ch, slot) else self.params.fx_ptrs[ch][slot].store(null, .monotonic);
+        self.params.effect_kind[ch][slot].store(0, .monotonic);
         chain.items[slot].clearPendingState(self.allocator);
         _ = chain.orderedRemove(slot);
         self.shrink_pending = true; // 帧末尝试回收容量
@@ -10762,6 +10764,25 @@ pub const App = struct {
         };
     }
 
+    /// 退役位于 (`ch`,`slot`) 的状态盒：**先把音频侧指针/kind 摘干净，再退役**。
+    ///
+    /// 为什么必须是这套顺序（实测崩溃）：`params.fx_ptrs` 里残留一个指向**已退役**盒的
+    /// 指针时，下一个音频块会拿旧 `effect_kind`（3 = 延迟）去解引用它；盒 30 帧后
+    /// 真销毁（延迟盒 768KB，Debug 分配器会直接 unmap）→ `switch (box.kind)` 段错误。
+    /// 切工程时最容易踩：`effect_count` 先变大、新槽指针还没发布，旧槽指针却在退役后留着。
+    ///
+    /// 顺序：kind → 0（音频跳过分派）→ 指针 → null（`orelse continue`）→ 退役。
+    /// 只在“当前发布的就是这个盒”时才清——同一位置可能已经换成新盒（同类型搬运）。
+    pub fn retireFxStateAt(self: *App, box: *audio.FxBox, ch: usize, slot: usize) void {
+        if (ch < self.params.channels_cap and slot < self.params.slots_cap) {
+            if (self.params.fx_ptrs[ch][slot].load(.monotonic) == box) {
+                self.params.effect_kind[ch][slot].store(0, .monotonic);
+                self.params.fx_ptrs[ch][slot].store(null, .monotonic);
+            }
+        }
+        self.retireFxState(box);
+    }
+
     /// 每帧调用：退役状态盒倒计时 → 销毁
     pub fn reapRetiredFx(self: *App) void {
         var i: usize = 0;
@@ -10774,6 +10795,83 @@ pub const App = struct {
                 r.countdown -= 1;
                 i += 1;
             }
+        }
+    }
+
+    /// 每帧同步**一个调音台通道**到音频线程（增益/声像/静音 + 效果链）。
+    ///
+    /// 发布顺序是硬约束（详细原因见 `retireFxStateAt` / `docs/pitfalls.md`）：
+    /// 1. 链变长 → **先把 `effect_count` 压到 0**；
+    /// 2. 逐槽：`fx_ptrs`（指针）→ `effect_kind`/`enabled`/`mix`；
+    /// 3. **链长最后发布**。
+    ///
+    /// 以前这段写在 `main.zig` 的帧循环里，回归测试只能照抄一份；
+    /// 现在两边共用这一个函数，顺序规则只存在一处。
+    pub fn publishChannelParams(self: *App, ci: usize) void {
+        if (ci >= self.mixer_channels_state.items.len) return;
+        const mc = self.mixer_channels_state.items[ci];
+        self.params.channel_gain[ci].store(mc.volume, .monotonic);
+        self.params.channel_pan[ci].store(mc.pan, .monotonic);
+        self.params.channel_muted[ci].store(mc.muted, .monotonic);
+
+        // 效果链长度 + 元数据（kind/enabled/mix）：逐槽对比才写
+        const eff_n: usize = @min(mc.effects.items.len, self.params.slots_cap);
+        // **链变长时先把长度调到 0**：否则音频线程可能读到“新长度 + 尚未刷新的旧槽”
+        //（旧槽的盒可能已退役/销毁 → `box.kind` 段错误；已发布的指针由
+        // `retireFxStateAt` 保证要么 null 要么活盒，这里再垫一层时序保险）。
+        // 只在变长时垫（平凡帧不写，不会每帧闪一下干声）。
+        if (eff_n > self.params.effect_count[ci].load(.monotonic)) {
+            self.params.effect_count[ci].store(0, .monotonic);
+        }
+        var chain_changed = false;
+        for (0..eff_n) |slot| {
+            const es = &mc.effects.items[slot];
+            // 先备好/发布 DSP 状态盒（**指针先到、kind 后到**）
+            self.syncFxStateForSlot(ci, slot, es);
+            const k: u32 = @backingInt(es.kind);
+            if (self.params.effect_kind[ci][slot].load(.monotonic) != k) {
+                self.params.effect_kind[ci][slot].store(k, .monotonic);
+                chain_changed = true;
+            }
+            if (self.params.effect_enabled[ci][slot].load(.monotonic) != es.enabled) {
+                self.params.effect_enabled[ci][slot].store(es.enabled, .monotonic);
+                chain_changed = true;
+            }
+            if (self.params.effect_mix[ci][slot].load(.monotonic) != es.mix) {
+                self.params.effect_mix[ci][slot].store(es.mix, .monotonic);
+                chain_changed = true;
+            }
+        }
+        if (chain_changed) {
+            const v = self.params.effect_chain_version[ci].load(.monotonic);
+            self.params.effect_chain_version[ci].store(v +% 1, .monotonic);
+        }
+        // **长度最后发布**：指针/kind 已就位，音频线程不会看到“中间态”
+        self.params.effect_count[ci].store(@intCast(eff_n), .monotonic);
+
+        // 新效果器参数（混响/延迟/压缩器）+ VST3 实例指针：逐槽直接同步（store 廉价）
+        for (0..eff_n) |slot| {
+            const es = &mc.effects.items[slot];
+            for (0..fx.max_params) |pi| self.params.fxParam(ci, slot, pi).store(es.p[pi], .monotonic);
+            self.params.plugin_ptrs[ci][slot].store(es.plugin, .monotonic);
+        }
+        // EQ 参数（取**首个 EQ** 的参数——当前 EQ 参数由链上 EQ 共享）
+        for (mc.effects.items) |es| {
+            if (es.kind != .eq) continue;
+            var eq_changed = false;
+            for (0..eq.band_count) |b| {
+                const old = self.params.channel_eq[ci][b];
+                const band = es.bands[b];
+                if (old.freq != band.freq or old.gain_db != band.gain_db or old.q != band.q) {
+                    self.params.channel_eq[ci][b] = band;
+                    eq_changed = true;
+                }
+            }
+            if (eq_changed) {
+                const v = self.params.channel_eq_version[ci].load(.monotonic);
+                self.params.channel_eq_version[ci].store(v +% 1, .monotonic);
+            }
+            break;
         }
     }
 
@@ -10792,7 +10890,7 @@ pub const App = struct {
                     }
                     return; // 已就绪
                 }
-                self.retireFxState(box);
+                self.retireFxStateAt(box, ci, slot);
                 es.fx_state = null;
             }
             const box = self.allocator.create(audio.FxBox) catch return;
@@ -10804,7 +10902,7 @@ pub const App = struct {
             es.fx_state = box;
             self.params.fx_ptrs[ci][slot].store(box, .monotonic);
         } else if (es.fx_state) |box| {
-            self.retireFxState(box);
+            self.retireFxStateAt(box, ci, slot);
             es.fx_state = null;
             self.params.fx_ptrs[ci][slot].store(null, .monotonic);
         }
@@ -11822,15 +11920,17 @@ pub const App = struct {
             }
         }
         // ── 3) 旧链：剩余实例退役 + 释放（含 pending 状态/状态盒）──
-        for (self.mixer_channels_state.items) |*mc| {
-            for (mc.effects.items) |*es| {
+        for (self.mixer_channels_state.items, 0..) |*mc, ci| {
+            for (mc.effects.items, 0..) |*es, si| {
                 if (es.plugin) |pl| {
                     es.plugin = null;
                     self.retirePlugin(pl);
                 }
                 if (es.fx_state) |box| {
                     es.fx_state = null;
-                    self.retireFxState(box);
+                    // 旧链的盒**必须连音频侧发布指针一起摘**：切工程后新链可能更短，
+                    // 那个槽的 `fx_ptrs` 若不置 null，就会变成一个指向已销毁盒的悬垂指针
+                    self.retireFxStateAt(box, ci, si);
                 }
                 es.clearPendingState(alloc);
             }
@@ -12191,6 +12291,26 @@ pub const App = struct {
         var buf: [256]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
         self.sched_log_pending.appendSlice(self.allocator, s) catch {};
+    }
+
+    /// MIDI 导出的 FF 04「乐器名」：只说**音源是什么**（不带预设名——名字在 FF 03）。
+    /// 形状：`减法合成器` / `鼓组` / `Vital`（VST3 插件名）/ `FluidR3_GM 0:35`（SF2 库 + 银行:音色）。
+    /// 为什么不用 `autoInstrumentNameFor`：那条会把预设名拼进来，与 FF 03（乐器名）重复。
+    fn midiSourceLabel(inst: *const model.Instrument, buf: []u8) []const u8 {
+        switch (inst.kind) {
+            .synth => return "减法合成器",
+            .drumkit => return "鼓组",
+            .vst3 => {
+                var label: []const u8 = "";
+                if (inst.plugin) |pl| label = pl.name();
+                if (label.len == 0) label = std.fs.path.stem(std.fs.path.basename(inst.pluginPath()));
+                return if (label.len > 0) label else "VST3 乐器";
+            },
+            .sf2 => {
+                const stem = std.fs.path.stem(std.fs.path.basename(inst.sf2Path()));
+                return std.fmt.bufPrint(buf, "{s} {d}:{d}", .{ stem, inst.sf2_bank, inst.sf2_program }) catch "SF2 乐器";
+            },
+        }
     }
 
     /// 音符在该片段里**实际被调度**的歌曲区间（已按片段的 trim 窗口 `[offset, offset+len)` 裁剪）。
@@ -13880,6 +14000,35 @@ pub const App = struct {
             out[k] = model.panToMidi(inst.pan); // 0..1 → MIDI CC10
         }
         return out;
+    }
+
+    /// MIDI 导出用的**轨道元信息**（一组的 16 通道）：
+    /// - `names` = 轨名（FF 03）= 乐器名（导入正是拿 FF 03 当乐器名，往返才不丢名字）；
+    /// - `instruments` = 乐器名（FF 04）= 音源标识（“Vital” / “Timbres of Heaven 128:0”…）；
+    /// - `programs` = 音色号（只有 SF2 乐器有；鼓组 bank 128 照样写）。
+    /// ⚠ `instruments[]` **指向 `scratch`**：这个结构体必须活得比 `midi.write` 久。
+    pub const MidiTrackMeta = struct {
+        names: [16]?[]const u8 = @splat(null),
+        instruments: [16]?[]const u8 = @splat(null),
+        programs: [16]?midi.Program = @splat(null),
+        scratch: [16][192]u8 = undefined,
+    };
+
+    /// 填 `MidiTrackMeta`：通道 k = 该组第 k 个用到的乐器（与 `exportMidiNotesForGroup` 一致）。
+    pub fn exportMidiMetaForGroup(self: *App, rows: []const usize, group: usize, meta: *MidiTrackMeta) void {
+        for (0..16) |k| {
+            const i = group * 16 + k;
+            if (i >= rows.len) break;
+            const inst = &self.instruments.items[rows[i]];
+            if (inst.name.len > 0) meta.names[k] = inst.name;
+            meta.instruments[k] = midiSourceLabel(inst, &meta.scratch[k]);
+            if (inst.kind == .sf2) {
+                meta.programs[k] = .{
+                    .bank = inst.sf2_bank,
+                    .program = @intCast(@min(inst.sf2_program, 127)),
+                };
+            }
+        }
     }
 
     /// 导出第 `group` 组的音符：通道 = **该组内序号**（0..15）；`rows` = 用到的槽位（显示顺序）。
@@ -24022,6 +24171,42 @@ test "app: MIDI 样式导出——无片段也能导出该样式的音符" {
     try std.testing.expectEqual(@as(usize, 0), rows0.len);
 }
 
+test "app: MIDI 导出的轨道元信息——轨名=乐器名 / 音源 / SF2 音色号" {
+    var app = App{ .allocator = std.testing.allocator };
+    defer app.clips.deinit(app.allocator);
+    defer app.notes.deinit(app.allocator);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    // 乐器 0：减法合成器；乐器 1：SF2（bank 128 = 打击乐，program 27）
+    try std.testing.expect(app.addInstrument("Lead") >= 0);
+    try std.testing.expect(app.addInstrument("Drums") >= 0);
+    app.instruments.items[1].kind = .sf2;
+    app.instruments.items[1].sf2_bank = 128;
+    app.instruments.items[1].sf2_program = 27;
+    app.instruments.items[1].setSf2Path("C:/sf2/Timbres of Heaven.sf2");
+
+    app.addNote(.{ .step = 0, .len = 4, .pitch = 60, .pattern = 0, .instrument = 0 });
+    app.addNote(.{ .step = 0, .len = 4, .pitch = 38, .pattern = 0, .instrument = 1 });
+    const rows = try app.exportMidiUsedSlots(app.allocator, 0); // 单样式导出（无片段也能导）
+    defer app.allocator.free(rows);
+
+    var meta: App.MidiTrackMeta = .{};
+    app.exportMidiMetaForGroup(rows, 0, &meta);
+
+    // FF03 = 乐器名（用户起的名字）
+    try std.testing.expectEqualStrings("Lead", meta.names[0].?);
+    try std.testing.expectEqualStrings("Drums", meta.names[1].?);
+    // FF04 = 音源（内置合成器 / SF2 库名 + bank:program）
+    try std.testing.expectEqualStrings("减法合成器", meta.instruments[0].?);
+    try std.testing.expectEqualStrings("Timbres of Heaven 128:27", meta.instruments[1].?);
+    // 音色号：只有 SF2 有
+    try std.testing.expect(meta.programs[0] == null);
+    try std.testing.expectEqual(@as(u16, 128), meta.programs[1].?.bank);
+    try std.testing.expectEqual(@as(u8, 27), meta.programs[1].?.program);
+}
+
 test "automation_value: 键入数值按显示单位解析（% / dB 静音 / 非法输入）" {
     const alloc = std.testing.allocator;
     var app = App{ .allocator = alloc };
@@ -25558,4 +25743,129 @@ test "app: 自动命名口径——预设名（插件名）/ 无预设名只用�
 
     // SF2 的自动名仍然带库名（音色（库）），与其它引擎同一“预设+来源”形状
     try std.testing.expect(app.autoInstrumentNameFor(vi, &nb).len > 0);
+}
+
+// ── 效果器状态盒的音频侧发布指针（崩溃回归）──────────────────────────────
+//
+// 历史 bug：切工程 3–4 次后崩在 `audio.zig` 的 `switch (box.kind)`（音频线程）。
+// 根因：`Params.fx_ptrs[ch][slot]` 里残留了**指向已退役盒**的指针——
+//   1) 换工程时旧链的盒进了退役列表（30 帧后销毁），但音频侧指针没摘；
+//   2) 新工程的链更短/不同 → 该槽不再被同步，指针就一直悬着；
+//   3) 再切回去时 `effect_count` 先变大、旧槽的指针还没刷新 →
+//      音频线程用旧 `effect_kind`（3 = 延迟，盒 768KB，Debug 分配器直接 unmap）
+//      解引用 → `box.kind` 段错误。
+// 下面两个测试锁住“已发布指针要么 null、要么就是当前活盒”这条不变量。
+
+/// 模拟主循环的“调音台 → 音频参数”同步（生产走的是同一个 `publishChannelParams`）
+fn testSyncMixerParams(app: *App) void {
+    const n = @min(app.mixer_channels_state.items.len, app.params.channels_cap);
+    app.params.channel_count.store(@intCast(n), .monotonic);
+    for (0..n) |ci| app.publishChannelParams(ci);
+}
+
+/// 不变量：每个 (通道, 槽) 已发布的盒指针 === 该位置当前活盒（没有盒 → null）
+fn testCheckFxPointers(app: *App) !void {
+    for (0..app.params.channels_cap) |ci| {
+        for (0..app.params.slots_cap) |slot| {
+            const pub_ = app.params.fx_ptrs[ci][slot].load(.monotonic);
+            var live: ?*audio.FxBox = null;
+            if (ci < app.mixer_channels_state.items.len) {
+                const mc = app.mixer_channels_state.items[ci];
+                if (slot < mc.effects.items.len) live = mc.effects.items[slot].fx_state;
+            }
+            try std.testing.expectEqual(live, pub_);
+        }
+    }
+}
+
+test "app: 打开工程重建效果链——已发布的盒指针不得指向已退役的盒（切工程崩溃回归）" {
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    app.resetPatterns(1);
+    app.resetMixerChannels(3); // 0 = 主通道；1 / 2 = 普通通道
+    // 不开真设备（engine.init 会起 WASAPI 回调线程；测试里要的是确定性）：
+    // 容量由 resetMixerChannels → initAudioCapacity 备好，直接 renderSegment 即可
+    app.initQueues(); // 事件环缓冲清零（生产里 main 启动时做；不清则是 undefined 索引→垃圾事件）
+    app.engine.params = &app.params;
+    app.params.events = &app.events; // 渲染要读事件环（生产里由 main 挂上）
+    defer app.deinitAll();
+    defer app.clips.deinit(a);
+    defer app.notes.deinit(a);
+
+    // 工程 A：通道 1 = [压缩, 延迟, 混响]（延迟盒 768KB，正是崩溃现场那个）
+    _ = app.addEffect(1, .compressor) orelse return error.TestUnexpectedResult;
+    _ = app.addEffect(1, .delay) orelse return error.TestUnexpectedResult;
+    _ = app.addEffect(1, .reverb) orelse return error.TestUnexpectedResult;
+    testSyncMixerParams(&app);
+    try testCheckFxPointers(&app);
+    try std.testing.expect(app.params.fx_ptrs[1][1].load(.monotonic) != null); // 确实建了盒
+
+    // 工程 B：通道 1 只剩 [混响]（旧存档结构）→ 走 `importMixerChannels`（打开工程的真实路径）
+    const b_effects = [_]persist.SavedEffectSlot{
+        .{ .kind = 2, .enabled = true, .mix = 0.5 },
+    };
+    const saved = [_]persist.SavedMixerChannel{
+        .{ .uid = 1 },
+        .{ .uid = 2, .effect_count = 1, .effects = &b_effects },
+    };
+    app.importMixerChannels(&saved, null, 0, 0);
+    testSyncMixerParams(&app);
+    // 旧压缩/延迟盒已退役 → 那两个槽的发布指针必须已被摘成 null（以前会留着悬垂指针；
+    // 严格等式已由 `testCheckFxPointers` 覆盖，这里点名 assert 一下意图）
+    try testCheckFxPointers(&app);
+    try std.testing.expect(app.params.fx_ptrs[1][1].load(.monotonic) == null);
+
+    // 退役盒真销毁（以前这里之后就变成 use-after-free）
+    for (0..40) |_| app.reapRetiredFx();
+    try testCheckFxPointers(&app);
+
+    // 再切回“工程 A”（链变长）：音频线程在“新长度 + 旧槽”之间不得读到悬垂指针
+    app.importMixerChannels(&.{
+        .{ .uid = 1 },
+        .{ .uid = 2, .effect_count = 3, .effects = &.{
+            .{ .kind = 4 },
+            .{ .kind = 3 },
+            .{ .kind = 2 },
+        } },
+    }, null, 0, 0);
+    testSyncMixerParams(&app);
+    try testCheckFxPointers(&app);
+    try std.testing.expect(app.params.fx_ptrs[1][1].load(.monotonic) != null);
+    // 真跑几块音频（音频线程走的是 `processChannelChain`：悬垂指针在这里就段错误）
+    var buf: [256 * 2]f32 = undefined;
+    app.params.volume.store(0.75, .monotonic);
+    var k: usize = 0;
+    while (k < 4) : (k += 1) audio.renderSegment(&app.engine, &app.params, &buf, 256, 48000, 1.0);
+}
+
+test "app: 新建工程（deinitMixerChannels）同样要摘掉已发布的盒指针" {
+    const a = std.testing.allocator;
+    var app = App{ .allocator = a };
+    app.resetPatterns(1);
+    app.resetMixerChannels(2);
+    // 不开真设备（engine.init 会起 WASAPI 回调线程；测试里要的是确定性）：
+    // 容量由 resetMixerChannels → initAudioCapacity 备好，直接 renderSegment 即可
+    app.initQueues(); // 事件环缓冲清零（生产里 main 启动时做；不清则是 undefined 索引→垃圾事件）
+    app.engine.params = &app.params;
+    app.params.events = &app.events; // 渲染要读事件环（生产里由 main 挂上）
+    defer app.deinitAll();
+    defer app.clips.deinit(a);
+    defer app.notes.deinit(a);
+
+    _ = app.addEffect(0, .delay) orelse return error.TestUnexpectedResult;
+    _ = app.addEffect(0, .reverb) orelse return error.TestUnexpectedResult;
+    testSyncMixerParams(&app);
+    try testCheckFxPointers(&app);
+
+    // 新建空工程：通道重建（`resetMixerChannels` → `deinitMixerChannels`）
+    app.resetMixerChannels(2);
+    for (0..40) |_| app.reapRetiredFx(); // 旧盒销毁
+    try testCheckFxPointers(&app); // 发布指针全部为 null（以前会是悬垂指针）
+
+    // 重建后重新配音效果器 → 指针重新对齐，音频照常跑
+    _ = app.addEffect(0, .reverb) orelse return error.TestUnexpectedResult;
+    testSyncMixerParams(&app);
+    try testCheckFxPointers(&app);
+    var buf: [128 * 2]f32 = undefined;
+    audio.renderSegment(&app.engine, &app.params, &buf, 128, 48000, 1.0);
 }
