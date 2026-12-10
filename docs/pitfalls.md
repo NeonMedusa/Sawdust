@@ -2600,3 +2600,33 @@ X11 侧没有这个消息，靠 `RESOURCE_MANAGER` / `_XSETTINGS_SETTINGS` 的 `
   宽度 ≤2px 不调亮度（太细只会显得脏）。
 - **测试**：`view_pianoroll.test.pianoroll: 音符亮度……`（力度单调/重合更亮/封顶）、
   `……水平区间求交……`（部分重叠/包含/相等/贴边不相交）、`renderer.test.renderer: scaleRgb……`。
+
+## 效果器状态盒（`FxBox`）：退役时必须**连音频侧发布指针一起摘**
+
+- **现象**（V36 开发期用户实测）：单个实例里反复"打开工程 A → B → A → …"，
+  切 3～4 次后**崩在音频线程**：`audio.zig` 的 `switch (box.kind)`，地址是个野指针
+  （`0x2830adcb820` 这种）。
+- **根因**：`Params.fx_ptrs[ch][slot]` 是 UI 每帧发布给音频线程的裸指针，指向堆上的
+  `FxBox`（延迟盒 768KB）。换工程时旧链的盒进了**退役列表**（`retired_fx`，30 帧后销毁），
+  但**只退了役、没把发布指针摘掉**：
+  1. 新工程的链更短（`effect_count` 变小）→ 那几个槽不再被同步，指针就一直悬着；
+  2. 30 帧后盒真销毁（Debug 分配器对大块直接 unmap）；
+  3. 再切回去时链又变长——`App.publishChannelParams` 里 `effect_count` 是**先于**逐槽指针/kind 发布的，
+     音频线程这一瞬间读到"新长度 + 旧槽"：旧 `effect_kind`（3 = 延迟）配一个**已销毁**的盒 →
+     `switch (box.kind)` 段错误。
+- **修法（两条一起上）**：
+  1. **`App.retireFxStateAt(box, ch, slot)`**：退役前先把 `effect_kind` 置 0、`fx_ptrs` 置 null
+     （仅当"当前发布的确实是这个盒"——同类型搬运时同位置可能已经换成新盒）。
+     所有退役点都走它：`deinitMixerChannels`（新建/读档重建）、`importMixerChannels` 的旧链清理
+     （**打开工程的真实路径**）、`removeEffect`、`syncFxStateForSlot` 的改类型。
+  2. `App.publishChannelParams`（每帧由 `main.zig` 对每个通道调一次）的同步顺序：
+     **链长最后发布**（变长时先把 `effect_count` 压到 0，
+     指针/kind 全部就位后再写回真长度）。平凡帧不写 0，所以不会每帧闪一下干声。
+- **不变量（回归测试锁住）**：每个 `(通道, 槽)` 的已发布指针 **要么 null、要么等于该位置当前
+  活盒**。测试：`app: 打开工程重建效果链——已发布的盒指针不得指向已退役的盒（切工程崩溃回归）`、
+  `app: 新建工程（deinitMixerChannels）同样要摘掉已发布的盒指针`。
+  先把不变量写成"会失败的版本"确认能复现（当时的报错：`ch=1 slot=1 pub=(.kind=3) live=null`）。
+- **踩坑副产物**：在单测里用 `engine.init` 会真的起 WASAPI 回调线程；测试里再
+  `for (0..40) |_| app.reapRetiredFx()` 等于"0 帧内把 30 帧倒计时走完"，会把
+  仍在回调里的盒销毁 → 单测自己崩（栈里能看到 `dataCallback`/`ma_worker_thread`）。
+  单测走 `Engine{}` + `setCapacity` + `renderSegment`，**不要开设备**。

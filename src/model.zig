@@ -122,8 +122,10 @@ pub const Instrument = struct {
     muted: bool = false,
     /// 混音通道（**0 起**，对应调音台通道序号 0..n-1）
     mixer: i32 = 0,
-    /// MIDI 通道（0-15；-1 = 无）——MIDI 导入时记住来源通道，
-    /// 导出时优先按它写通道号（保证往返稳定）；手动建的乐器 = -1（导出用序号 mod 16）
+    /// MIDI 通道（0-15；-1 = 无）：**实时 MIDI 输入的寻址通道**（外来按键/CC 按它分发到乐器；
+    /// 见 `audio.zig` 的 `instrument_midi_channel`）。MIDI 导入时记住来源通道。
+    /// ⚠ **导出不用它**：MIDI 导出的通道 = 该文件组内“用到的乐器”序号（0..15），
+    /// 否则多个乐器同通道会撞车（旧注释说“导出优先按它”已废弃）。
     midi_channel: i32 = -1,
     /// 乐器类型（synth = 普通合成器；drumkit = 鼓组——按音高分发到各垫）
     kind: InstrumentKind = .synth,

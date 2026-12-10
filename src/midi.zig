@@ -1,10 +1,14 @@
 //! MIDI 文件（SMF，Standard MIDI File）导入 / 导出。
 //!
-//! **范围**：只还原/写出音符的**音高与时值**（力度、声像、变速等以后再做）。
+//! **范围**：
 //! - 解析：合并全部轨道；按 (通道, 音高) **FIFO** 配对 note-on/off；
 //!   支持 running status、vel=0 的 note-on（= off）；meta/sysex 正确跳过；
-//! - 写出：format 1（指挥轨 + 每用到的通道一条音符轨），tpq = 480（每步 20 tick）；
-//! - 通道 ↔ 乐器：导入时每个用到的通道建一个乐器；导出时乐器号 mod 16 作通道。
+//!   顺带收集**轨道名 FF 03**、每通道**首个 CC10（声像）**、**bank select（CC0/CC32）**、
+//!   **音色号（0xC0 program change）**——导入时映射到乐器（名字/声像/音色）。
+//! - 写出：format 1（指挥轨 + 每用到的通道一条音符轨），tpq = 960（1 step = 1 tick）；
+//!   每轨头部写**轨名（FF 03）**、**乐器名（FF 04）**、**音色号（仅 SF2 乐器）**、CC10 声像，
+//!   音符保留力度。
+//! - 通道 ↔ 乐器：导入时每个 (轨道, 通道) 建一个乐器；导出时“用到的乐器”序号作通道。
 //!
 //! 纯逻辑、不依赖 UI/音频（可单测）。
 
@@ -94,6 +98,13 @@ pub const Parsed = struct {
     /// 每条 MTrk 的**轨道名**（meta FF 03；没有 → 空串）。长度 = 文件声明的轨数。
     /// 导入时用作乐器名（非法 UTF-8 / 空 → 退回“MIDI 轨 N”）。
     track_names: [][]u8 = &.{},
+    /// 每通道的 **bank select**（CC0 = MSB、CC32 = LSB，14 位）。
+    /// `channel_bank_set[ch] == false` → 文件里没写（导入时别覆盖乐器现有银行）。
+    channel_bank: [16]u16 = @splat(0),
+    channel_bank_set: [16]bool = @splat(false),
+    /// 每通道**首个**音色号（0xC0 program change）；`channel_program_set` 同上。
+    channel_program: [16]u8 = @splat(0),
+    channel_program_set: [16]bool = @splat(false),
 
     pub fn deinit(self: *Parsed, allocator: std.mem.Allocator) void {
         allocator.free(self.notes);
@@ -107,6 +118,18 @@ pub const Parsed = struct {
 };
 
 const Pending = struct { channel: u8, pitch: u8, start: i64, velocity: u8 };
+
+/// 跨轨累积的**通道级**状态（format 1 的多条轨共享同一通道状态）。
+/// 语义：只认**首个**值（静态基准；动态曲线以后再做）。
+const ChanState = struct {
+    pan: [16]u8 = @splat(64),
+    pan_set: [16]bool = @splat(false),
+    /// bank select 拼成 14 位：MSB（CC0）<< 7 | LSB（CC32）
+    bank: [16]u16 = @splat(0),
+    bank_set: [16]bool = @splat(false),
+    program: [16]u8 = @splat(0),
+    program_set: [16]bool = @splat(false),
+};
 
 /// 关闭最早的 (channel, pitch) 配对（FIFO——同 MIDI 接收端语义）
 fn closeNote(
@@ -141,8 +164,7 @@ fn parseTrack(
     data: []const u8,
     track_idx: u16,
     notes: *std.ArrayListUnmanaged(ParsedNote),
-    chan_pan: *[16]u8,
-    chan_pan_set: *[16]bool,
+    chan: *ChanState,
     name_out: *?[]u8,
 ) !void {
     var pending: std.ArrayListUnmanaged(Pending) = .empty;
@@ -183,19 +205,42 @@ fn parseTrack(
                 }
             },
             0xB0 => {
-                // 控制器：CC10 = 声像（其余跳过）
+                // 控制器：只认 CC10（声像）/ CC0+CC32（bank select），其余跳过
                 if (i + 2 > data.len) return;
                 const cc = data[i];
                 const val = data[i + 1];
                 i += 2;
-                // 只记**首个** CC10（该通道的静态声像基准；动态曲线以后再做）
-                if (cc == 10 and !chan_pan_set[ch & 0x0F]) {
-                    chan_pan[ch & 0x0F] = val;
-                    chan_pan_set[ch & 0x0F] = true;
+                const c: usize = ch & 0x0F;
+                // 只记**首个**值（该通道的静态基准；动态曲线以后再做）
+                switch (cc) {
+                    10 => if (!chan.pan_set[c]) {
+                        chan.pan[c] = val;
+                        chan.pan_set[c] = true;
+                    },
+                    // bank select：MSB = CC0、LSB = CC32，拼成 14 位（bank 128 = 打击乐）
+                    0 => {
+                        chan.bank[c] = (chan.bank[c] & 0x007F) | (@as(u16, val & 0x7F) << 7);
+                        chan.bank_set[c] = true;
+                    },
+                    32 => {
+                        chan.bank[c] = (chan.bank[c] & 0x3F80) | @as(u16, val & 0x7F);
+                        chan.bank_set[c] = true;
+                    },
+                    else => {},
                 }
             },
             0xA0, 0xE0 => i += 2, // 触后 / 弯音：跳过
-            0xC0, 0xD0 => i += 1, // 音色 / 通道触后：跳过
+            0xC0 => { // 音色号（program change）：记首个
+                if (i + 1 > data.len) return;
+                const val = data[i];
+                i += 1;
+                const c: usize = ch & 0x0F;
+                if (!chan.program_set[c]) {
+                    chan.program[c] = val & 0x7F;
+                    chan.program_set[c] = true;
+                }
+            },
+            0xD0 => i += 1, // 通道触后：跳过
             0xF0 => switch (status) {
                 0xF0, 0xF7 => {
                     const len = readVlq(data, &i) orelse return;
@@ -263,24 +308,28 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) !Parsed {
 
     var pos: usize = 8 + header_len;
     var track_i: usize = 0;
-    // CC10 跨轨全局（format 1 多轨共享同一声像状态）
-    var chan_pan: [16]u8 = @splat(64);
-    var chan_pan_set: [16]bool = @splat(false);
+    // 通道级状态跨轨全局（format 1 多轨共享同一通道状态）
+    var chan = ChanState{};
     while (track_i < ntrks and pos + 8 <= data.len) : (track_i += 1) {
         if (!std.mem.eql(u8, data[pos .. pos + 4], "MTrk")) break; // 结构异常：宽容停止
         const tlen = std.mem.readInt(u32, data[pos + 4 .. pos + 8][0..4], .big);
         pos += 8;
         const end = @min(data.len, pos + tlen);
         var nm: ?[]u8 = null;
-        try parseTrack(allocator, data[pos..end], @intCast(track_i), &notes, &chan_pan, &chan_pan_set, &nm);
+        try parseTrack(allocator, data[pos..end], @intCast(track_i), &notes, &chan, &nm);
         if (nm) |s| names[track_i] = s;
         pos = end;
     }
 
+    // bank = (MSB << 7) | LSB（文件里没写 bank select 的通道保持 0，用 `channel_bank_set` 区分）
     return .{
         .ticks_per_quarter = tpq,
         .notes = try notes.toOwnedSlice(allocator),
-        .channel_pan = chan_pan,
+        .channel_pan = chan.pan,
+        .channel_bank = chan.bank,
+        .channel_bank_set = chan.bank_set,
+        .channel_program = chan.program,
+        .channel_program_set = chan.program_set,
         .track_names = names,
     };
 }
@@ -305,6 +354,21 @@ pub const ExportSong = struct {
     /// 每通道声像（0-127）= 该通道乐器的声像——**轨首一次性 CC10**。
     /// 音符级声像（Sawdust 特色）不导出：MIDI 只有通道级声像。
     channel_pan: [16]u8 = @splat(64),
+    /// 每通道**轨名**（meta FF 03，`null`/空 = 不写）= 该通道乐器的名字。
+    /// 不写的话导出→导入会只剩“MIDI 轨 N”（实测痛点）——导入正是拿 FF 03 当乐器名。
+    track_names: [16]?[]const u8 = @splat(null),
+    /// 每通道**乐器名**（meta FF 04）= 音源标识（“减法合成器”/“Vital”/“FluidR3_GM 0:35”）。
+    /// 多数 DAW 拿它显示乐器块；留空不写。
+    instrument_names: [16]?[]const u8 = @splat(null),
+    /// 每通道**音色号**（`null` = 不写）：先 CC0/CC32 bank select，再 0xC0 program change。
+    /// 只有 SF2 乐器有确定的 bank/program；VST3 / 内置合成器无标准音色号。
+    programs: [16]?Program = @splat(null),
+};
+
+/// 音色号：SoundFont 的 bank（14 位，128 = 打击乐 bank）+ program
+pub const Program = struct {
+    bank: u16 = 0,
+    program: u8 = 0,
 };
 
 const Event = struct { tick: i64, pitch: u8, is_on: bool, velocity: u8 = 100 };
@@ -352,14 +416,49 @@ fn writeConductorTrack(
     try out.appendSlice(allocator, &.{ 0xFF, 0x2F, 0x00 });
 }
 
-/// 写一条音符轨（固定通道；力度用音符自身的；CC10 在轨首一次性写入）
+/// 一条轨的头部信息（轨名 / 乐器名 / 音色号；都可缺）
+const TrackMeta = struct {
+    name: ?[]const u8 = null,
+    instrument: ?[]const u8 = null,
+    program: ?Program = null,
+};
+
+/// 写一条文本 meta（轨首 delta 0；FF 03 = 轨名、FF 04 = 乐器名）
+fn writeTextMeta(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), meta_type: u8, text: []const u8) !void {
+    try writeVlq(out, allocator, 0); // delta 0（轨首）
+    try out.appendSlice(allocator, &.{ 0xFF, meta_type });
+    try writeVlq(out, allocator, text.len);
+    try out.appendSlice(allocator, text);
+}
+
+/// 写一条音符轨（固定通道；力度用音符自身的；轨首写 meta + 声像/音色号）
 fn writeNoteTrack(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     evs: []const Event,
     ccs: []const CcEvent,
     channel: u4,
+    meta: TrackMeta,
 ) !void {
+    // ── 轨首（全 delta 0）：FF03 轨名 → 可选 FF04 乐器名 → bank select →
+    //    音色号（0xC0）——必须 bank 在前、program 在后（否则合成器按旧 bank 找音色）──
+    if (meta.name) |nm| {
+        if (nm.len > 0) try writeTextMeta(allocator, out, 0x03, nm);
+    }
+    if (meta.instrument) |nm| {
+        if (nm.len > 0) try writeTextMeta(allocator, out, 0x04, nm);
+    }
+    if (meta.program) |pr| {
+        const bank14: u14 = @intCast(@min(pr.bank, 16383)); // bank 是 14 位
+        const msb: u8 = @intCast((bank14 >> 7) & 0x7F);
+        const lsb: u8 = @intCast(bank14 & 0x7F);
+        try writeVlq(out, allocator, 0);
+        try out.appendSlice(allocator, &.{ 0xB0 | @as(u8, channel), 0, msb }); // CC0 = bank MSB
+        try writeVlq(out, allocator, 0);
+        try out.appendSlice(allocator, &.{ 0xB0 | @as(u8, channel), 32, lsb }); // CC32 = bank LSB
+        try writeVlq(out, allocator, 0);
+        try out.appendSlice(allocator, &.{ 0xC0 | @as(u8, channel), pr.program & 0x7F });
+    }
     // 合并两个有序序列（音符事件 + CC10），按 tick 先后写出
     var last: i64 = 0;
     var ei: usize = 0;
@@ -445,7 +544,11 @@ pub fn write(allocator: std.mem.Allocator, song: ExportSong) ![]u8 {
         if (!used[ch]) continue;
         var track: std.ArrayListUnmanaged(u8) = .empty;
         defer track.deinit(allocator);
-        try writeNoteTrack(allocator, &track, e.items, ccs[ch].items, @intCast(ch));
+        try writeNoteTrack(allocator, &track, e.items, ccs[ch].items, @intCast(ch), .{
+            .name = song.track_names[ch],
+            .instrument = song.instrument_names[ch],
+            .program = song.programs[ch],
+        });
         try appendChunk(allocator, &out, track.items);
     }
 
@@ -647,6 +750,48 @@ test "midi: 力度/通道声像（CC10）导出 → 解析往返" {
             else => unreachable,
         }
     }
+}
+
+test "midi: 轨名（FF03）/ 乐器名（FF04）/ 音色号（CC0+CC32+0xC0）导出 → 解析往返" {
+    const allocator = std.testing.allocator;
+    const notes = [_]ExportNote{
+        .{ .start_step = 0, .len_steps = 96, .pitch = 60, .channel = 0 },
+        .{ .start_step = 0, .len_steps = 96, .pitch = 38, .channel = 1 },
+    };
+    var names: [16]?[]const u8 = @splat(null);
+    var insts: [16]?[]const u8 = @splat(null);
+    var progs: [16]?Program = @splat(null);
+    names[0] = "Lead";
+    names[1] = "Drums";
+    insts[0] = "Vital";
+    insts[1] = "FluidR3_GM 128:0";
+    progs[1] = .{ .bank = 128, .program = 0 }; // 打击乐 bank：MSB=1、LSB=0
+    const bytes = try write(allocator, .{
+        .notes = &notes,
+        .track_names = names,
+        .instrument_names = insts,
+        .programs = progs,
+    });
+    defer allocator.free(bytes);
+
+    var parsed = try parse(allocator, bytes);
+    defer parsed.deinit(allocator);
+
+    // 轨 0 = 指挥轨（无名）；之后每条音符轨一个名字（通道 0、1）
+    try std.testing.expectEqual(@as(usize, 3), parsed.track_names.len);
+    try std.testing.expectEqualStrings("Lead", parsed.track_names[1]);
+    try std.testing.expectEqualStrings("Drums", parsed.track_names[2]);
+
+    // 音色号：只有通道 1 写了 bank/program
+    try std.testing.expect(!parsed.channel_program_set[0]);
+    try std.testing.expect(parsed.channel_program_set[1]);
+    try std.testing.expectEqual(@as(u8, 0), parsed.channel_program[1]);
+    try std.testing.expect(parsed.channel_bank_set[1]);
+    try std.testing.expectEqual(@as(u16, 128), parsed.channel_bank[1]);
+
+    // FF 04 是乐器名，不参与导入（导入只认 FF 03）；但字节里得真有它
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "FluidR3_GM 128:0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "Vital") != null);
 }
 
 test "midi: 解析容错（坏头 / 截断轨道 / SMPTE）" {

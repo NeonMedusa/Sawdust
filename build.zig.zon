@@ -3,7 +3,7 @@
     // 包管理器的**语义化版本**（zig 解析严格：必须 `x.y.z`，不能写 `v34`）。
     // 它只在“别人把本仓库当依赖”时起作用；程序内显示的版本号是 `src/app.zig` 的
     // `app_version`（发版时两处一起改）。
-    .version = "35.0.0",
+    .version = "36.0.0",
     .fingerprint = 0xb20f998bcb46ed2a,
     .minimum_zig_version = "0.17.0",
     .license = .mit,

@@ -173,6 +173,14 @@ pub fn main(init: std.process.Init) !u8 {
         app.pending_scan_start = true;
     }
     loadSettings(&app, st); // fps / 打开上次工程 / UI 缩放状态 / 字体路径
+    // **命令行里的工程路径**（文件关联双击 / “打开方式” / 拖到 exe 上）：
+    // 必须写在 `loadSettings` **之后**（把 `open_last` 的待打开项**盖掉**）——
+    // 否则双击 A.saw 会打开“上次那个工程”，一保存就写错档。
+    // 首帧 dirty=false → 直接开、不弹确认；旧版存档照旧走“备份并升级”。
+    {
+        var pbuf: [4096]u8 = undefined;
+        if (projectPathArg(init, &pbuf)) |p| app.setPendingOpen(p);
+    }
     // 实际生效值：自动 = 检测值；固定 = settings 里的 ui_scale（字体已按它加载过）
     app.ui_scale = dpi_res.scale;
     app.setDetectedScale(dpi_res);
@@ -970,73 +978,10 @@ pub fn main(init: std.process.Init) !u8 {
         app.publishAutoLane();
 
         // 同步调音台通道参数（增益/声像/静音/效果链）到音频线程
+        // （发布顺序（链长最后写）硬约束在 `App.publishChannelParams` 里，回归测试共用）
         const n_mixer: usize = @min(app.mixer_channels_state.items.len, app.params.channels_cap);
         app.params.channel_count.store(@intCast(n_mixer), .monotonic);
-        for (0..n_mixer) |ci| {
-            const mc = app.mixer_channels_state.items[ci];
-            app.params.channel_gain[ci].store(mc.volume, .monotonic);
-            app.params.channel_pan[ci].store(mc.pan, .monotonic);
-            app.params.channel_muted[ci].store(mc.muted, .monotonic);
-            // 效果链长度 + 元数据（kind/enabled/mix）：逐槽对比才写
-            const eff_n: usize = @min(mc.effects.items.len, app.params.slots_cap);
-            app.params.effect_count[ci].store(@intCast(eff_n), .monotonic);
-            var chain_changed = false;
-            for (0..eff_n) |slot| {
-                const es = &mc.effects.items[slot];
-                // 先备好/发布 DSP 状态盒（**指针先到、kind 后到**——防音频线程
-                // 在帧间看到“新 kind + 旧/空指针”或反向）
-                app.syncFxStateForSlot(ci, slot, es);
-                const k: u32 = @backingInt(es.kind);
-                if (app.params.effect_kind[ci][slot].load(.monotonic) != k) {
-                    app.params.effect_kind[ci][slot].store(k, .monotonic);
-                    chain_changed = true;
-                }
-                if (app.params.effect_enabled[ci][slot].load(.monotonic) != es.enabled) {
-                    app.params.effect_enabled[ci][slot].store(es.enabled, .monotonic);
-                    chain_changed = true;
-                }
-                if (app.params.effect_mix[ci][slot].load(.monotonic) != es.mix) {
-                    app.params.effect_mix[ci][slot].store(es.mix, .monotonic);
-                    chain_changed = true;
-                }
-            }
-            if (chain_changed) {
-                const v = app.params.effect_chain_version[ci].load(.monotonic);
-                app.params.effect_chain_version[ci].store(v +% 1, .monotonic);
-            }
-            // 新效果器参数（混响/延迟/压缩器）：逐槽直接同步（store 廉价）
-            for (0..eff_n) |slot| {
-                const es = &mc.effects.items[slot];
-                for (0..@import("effects.zig").max_params) |pi| {
-                    app.params.fxParam(ci, slot, pi).store(es.p[pi], .monotonic);
-                }
-                // VST3 插件实例指针（null = 未加载/直通）
-                app.params.plugin_ptrs[ci][slot].store(es.plugin, .monotonic);
-            }
-            // EQ 参数（取**首个 EQ** 的参数——当前 EQ 参数由链上 EQ 共享）
-            var eq_bands: ?[eq.band_count]eq.BandParams = null;
-            for (mc.effects.items) |es| {
-                if (es.kind == .eq) {
-                    eq_bands = es.bands;
-                    break;
-                }
-            }
-            if (eq_bands) |bands| {
-                var ch_changed = false;
-                for (0..eq.band_count) |b| {
-                    const old = app.params.channel_eq[ci][b];
-                    const new = bands[b];
-                    if (old.freq != new.freq or old.gain_db != new.gain_db or old.q != new.q) {
-                        app.params.channel_eq[ci][b] = new;
-                        ch_changed = true;
-                    }
-                }
-                if (ch_changed) {
-                    const v = app.params.channel_eq_version[ci].load(.monotonic);
-                    app.params.channel_eq_version[ci].store(v +% 1, .monotonic);
-                }
-            }
-        }
+        for (0..n_mixer) |ci| app.publishChannelParams(ci);
 
         // 播放推进 + 序列器调度：**由音频采样时钟驱动**（frames_played），不由渲染驱动。
         // 每步 = 1 / (每拍步数) 拍；每拍步数 = U / 分母（拍号可变）。
@@ -1562,6 +1507,34 @@ fn cliValue(init: std.process.Init, prefix: []const u8, buf: []u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+/// 从参数列表里挑**第一个位置参数**（不以 `-` 开头）= 启动时要打开的工程文件。
+/// 纯函数（仅太长的路径返回 null），便于单测；`projectPathArg` 包一层真 argv 迭代器。
+fn pickPositionalArg(args: []const []const u8, buf: []u8) ?[]const u8 {
+    for (args) |a| {
+        if (a.len == 0 or a[0] == '-') continue; // 空串 / 开关：跳过
+        if (a.len > buf.len) return null; // 超长路径：宁可不打开，也不截断成错路径
+        @memcpy(buf[0..a.len], a);
+        return buf[0..a.len];
+    }
+    return null;
+}
+
+/// 启动时的工程路径参数（argv0 已由调用方跳过）：
+/// Windows 文件关联（`"<exe>" "%1"`）、“打开方式”、把 `.saw` 拖到 exe 图标上、
+/// 终端里 `Sawdust.exe 某工程.saw` —— 全都长成“argv 里一个裸路径”这个样子。
+/// 值拷进 `buf`（理由同 `cliValue`）。
+fn projectPathArg(init: std.process.Init, buf: []u8) ?[]const u8 {
+    var it = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return null;
+    defer it.deinit();
+    _ = it.skip(); // argv0
+    var rest: [64][]const u8 = undefined;
+    var n: usize = 0;
+    while (n < rest.len) : (n += 1) {
+        rest[n] = it.next() orelse break;
+    }
+    return pickPositionalArg(rest[0..n], buf);
 }
 
 /// `--check-save=<路径>`：读一遍存档，打印版本/内容概况/错误定位；退出码 0 = 能读能升级。
@@ -5556,12 +5529,19 @@ fn exportMidiCommon(app: *App, io: std.Io, path: []const u8, pattern: i32) void 
         };
         defer app.allocator.free(notes);
         if (notes.len == 0) continue; // 空组不落盘
+        // 轨道元信息：轨名（FF 03）= 乐器名、乐器名（FF 04）= 音源、音色号（仅 SF2）。
+        // 不写的话，导出→导入只剩“MIDI 轨 N”（导入正是拿 FF 03 当乐器名）。
+        var meta: App.MidiTrackMeta = .{};
+        app.exportMidiMetaForGroup(rows, g, &meta);
         const bytes = midi.write(app.allocator, .{
             .bpm = app.bpm_doc, // MIDI 文件头写**文档 BPM**（tempo 自动化不写入）
             .time_num = @intCast(std.math.clamp(app.time_num, 1, 255)),
             .time_den = @intCast(std.math.clamp(app.time_den, 1, 64)),
             .notes = notes,
             .channel_pan = app.exportChannelPansForGroup(rows, g), // 通道声像 = 乐器声像
+            .track_names = meta.names,
+            .instrument_names = meta.instruments,
+            .programs = meta.programs,
         }) catch |e| {
             app.setToastWith("导出失败：生成失败（{s}）", .{@errorName(e)});
             return;
@@ -6453,6 +6433,24 @@ test "main: 打不开的存档 → 弹窗（不是 Toast）：旧 JSON / 非工�
     const still = try std.Io.Dir.cwd().readFileAlloc(io, bad_path, alloc, .unlimited);
     defer alloc.free(still);
     try std.testing.expectEqualStrings("SAWD\x05\xff\xff", still); // 原件保留
+}
+
+test "main: 命令行位置参数 = 要打开的工程（文件关联双击 / 拖到 exe 上）" {
+    var buf: [64]u8 = undefined;
+    // 典型形态：开关在前、路径在后；路径带空格也要原样拿到
+    try std.testing.expectEqualStrings("C:\\Music\\我的 工程.saw", pickPositionalArg(&.{
+        "--sched-log",
+        "C:\\Music\\我的 工程.saw",
+    }, &buf).?);
+    // 只有开关 / 空串 → 无路径（退回“打开上次工程”的默认行为）
+    try std.testing.expect(pickPositionalArg(&.{ "--sched-log=2", "--scan-plugins" }, &buf) == null);
+    try std.testing.expect(pickPositionalArg(&.{}, &buf) == null);
+    try std.testing.expect(pickPositionalArg(&.{""}, &buf) == null);
+    // 第一个位置参数就赢（后面的不管）
+    try std.testing.expectEqualStrings("a.saw", pickPositionalArg(&.{ "--x", "a.saw", "b.saw" }, &buf).?);
+    // 超长路径：宁可不打开也不截断成错路径
+    var tiny: [4]u8 = undefined;
+    try std.testing.expect(pickPositionalArg(&.{"toolong.saw"}, &tiny) == null);
 }
 
 test "main: 点击窗口只提升最上层——其余窗口层次不变（回归：后方窗口不得被抬到第二层）" {
