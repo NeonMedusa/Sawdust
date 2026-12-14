@@ -290,15 +290,23 @@ fn drawStrip(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32) void
         }
         cx += mute_size + 4;
     }
-    // [S] 独奏（占位，暂未接音频）
+    // [R] **录制武装**（代替原来的 [S] 占位，“独奏”未实现且录音更需要这个位）。
+    // 红底白字 = 已武装；**没有输入源 → 拒绝 + Toast**（静默成功是最坏的失败方式）。
     {
         const my = y + @divTrunc(h - mute_size, 2);
+        const armed = mc.record_armed;
         const hovered = util.hitUI(ui, cx, my, mute_size, mute_size);
-        ui.renderer.fillRect(cx, my, mute_size, mute_size, ui.theme.slider_track);
+        ui.renderer.fillRect(cx, my, mute_size, mute_size, if (armed) ui.theme.record else ui.theme.slider_track);
         ui.renderer.strokeRect(cx, my, mute_size, mute_size, ui.theme.panel_border);
-        ui.label("S", cx + 5, my + 2, ui.theme.text_dim);
+        ui.label("R", cx + 5, my + 2, if (armed) ui.theme.text else ui.theme.text_dim);
         if (hovered and ui.mouse_pressed) {
-            app.setToast("独奏：计划中");
+            // 不能武装时把**原因**说清楚（不同原因同一句 Toast 会让人猜）
+            if (!mc.record_armed) {
+                if (app.recordArmBlockedReason(ci)) |why| {
+                    app.setToastWith("CH {d} 不能武装：{s}", .{ ci, why });
+                }
+            }
+            _ = app.toggleRecordArm(ci);
             consumed = true;
         }
         cx += mute_size + 8;
@@ -402,6 +410,11 @@ fn drawStrip(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32) void
 /// 右区：选中通道的效果器链（抬头 + 效果行 + 空槽 + 添加按钮）
 fn drawEffectPanel(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32) void {
     const mc = &app.mixer_channels_state.items[ci];
+    // 「输入源」下拉展开期间：本面板正文控件一律不响应（菜单在本函数末尾才画，
+    // 只有它看得到真实按下——同 `view_sf2.drawBody` 的做法；否则点菜单 = 同时点到下面的行）
+    const prev_pressed = ui.mouse_pressed;
+    defer ui.mouse_pressed = prev_pressed;
+    if (app.mixer_win.capture_menu != null) ui.mouse_pressed = false;
     var cy = y + 6;
 
     // 抬头：CH n · 路由乐器名 +N
@@ -417,6 +430,12 @@ fn drawEffectPanel(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
         ui.labelClipped(title, x + pad_inner, cy, w - pad_inner * 2, ui.theme.text);
     }
     cy += 20;
+    ui.renderer.hline(x + pad_inner, cy, w - pad_inner * 2, ui.theme.panel_border);
+    cy += 6;
+
+    // ── 信号链头部：「输入源」行（docs/recording.md §2）──
+    drawCaptureRow(ui, app, ci, x + pad_inner, cy, w - pad_inner * 2);
+    cy += capture_row_h;
     ui.renderer.hline(x + pad_inner, cy, w - pad_inner * 2, ui.theme.panel_border);
     cy += 6;
 
@@ -462,6 +481,141 @@ fn drawEffectPanel(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
             app.openPresetBrowser(.{ .create_effect = ci });
         }
     }
+
+    // **菜单最后画**（盖在效果行/添加按钮之上）：只有它能看得到真实按下
+    ui.mouse_pressed = prev_pressed;
+    drawCaptureMenu(ui, app, ci, x, y, w, h);
+}
+
+/// 「输入源」行高
+const capture_row_h: i32 = 22;
+
+/// 右区「输入源」行：`输入源 ▸ <设备 · 输入 N>  [听]`。
+/// 点击左侧条 → 展开下拉；右侧小方框 = **监听开关**（默认开；只有武装才会真正打开设备）。
+fn drawCaptureRow(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32) void {
+    const mc = &app.mixer_channels_state.items[ci];
+    const bh = capture_row_h - 4;
+    const mon_w: i32 = 22; // 监听开关占宽（含间隙）
+    const lbl = "输入源";
+    ui.label(lbl, x, y + 3, ui.theme.text_dim);
+    const lx = x + @as(i32, @intFromFloat(ui.font.measure(lbl))) + 6;
+    const lw = @max(20, w - (lx - x) - mon_w);
+
+    // 值：无输入源 = “无”；设备缺失 = 红字（**不改写存储值**，换回原机器就恢复）
+    const missing = mc.capture.isSet() and app.engine.findCaptureDevice(mc.capture.deviceName()) == null;
+    var vbuf: [192]u8 = undefined;
+    const val: []const u8 = if (!mc.capture.isSet())
+        "无"
+    else if (mc.capture.stereo)
+        std.fmt.bufPrint(&vbuf, "{s} · 输入 {d}+{d}", .{ mc.capture.deviceName(), mc.capture.port + 1, mc.capture.port + 2 }) catch "…"
+    else
+        std.fmt.bufPrint(&vbuf, "{s} · 输入 {d}", .{ mc.capture.deviceName(), mc.capture.port + 1 }) catch "…";
+    app.mixer_win.capture_menu_anchor = .{ lx, y, lw, bh };
+    {
+        const hov = util.hitUI(ui, lx, y, lw, bh);
+        ui.renderer.fillRect(lx, y, lw, bh, if (hov) ui.theme.item_hover else ui.theme.slider_track);
+        ui.renderer.strokeRect(lx, y, lw, bh, ui.theme.panel_border);
+        util.menuArrow(ui, lx + lw - 11, y + 5, ui.theme.text);
+        const txt_col = if (missing) ui.theme.record else if (mc.capture.isSet()) ui.theme.text else ui.theme.text_dim;
+        const shown: []const u8 = if (missing) "（设备缺失）" else val;
+        ui.labelClipped(shown, lx + 4, y + 3, @max(10, lw - 18), txt_col);
+        if (hov and ui.mouse_pressed) {
+            app.engine.refreshCaptureDevices(); // 打开即刷新：新插的设备立刻可见
+            app.mixer_win.capture_menu = ci;
+            app.mixer_win.capture_menu_just = true;
+        }
+    }
+
+    // 监听开关（小方框；无输入源时只灰显不可点）
+    {
+        const mx = x + w - 18;
+        const my = y + 2;
+        const on = mc.capture.monitor and mc.capture.isSet();
+        const hov = mc.capture.isSet() and util.hitUI(ui, mx, my, 16, 16);
+        ui.renderer.fillRect(mx, my, 16, 16, if (on) ui.theme.accent else ui.theme.slider_track);
+        ui.renderer.strokeRect(mx, my, 16, 16, ui.theme.panel_border);
+        ui.label("听", mx + 3, my + 1, if (on) ui.theme.text else ui.theme.text_dim);
+        if (hov and ui.mouse_pressed) {
+            mc.capture.monitor = !mc.capture.monitor;
+            app.commitHistory("切换输入监听");
+        }
+    }
+}
+
+/// 「输入源」下拉：`无` + 所有采集设备（按名字）。
+/// 必须在 `drawEffectPanel` 的最后调用（盖在效果行之上）。
+fn drawCaptureMenu(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32) void {
+    const just = app.mixer_win.capture_menu_just;
+    app.mixer_win.capture_menu_just = false;
+    if (app.mixer_win.capture_menu == null) return;
+    if (app.mixer_win.capture_menu.? != ci or ci >= app.mixer_channels_state.items.len) {
+        app.mixer_win.capture_menu = null;
+        return;
+    }
+
+    // 条目：`无` + 每个设备的（单声道端口 / 立体声对）——见 docs/recording.md §2/§7
+    const Item = struct { label: []const u8, dev: []const u8 = "", port: u8 = 0, stereo: bool = false };
+    const max_items = 48;
+    var items: [max_items]Item = undefined;
+    var text_buf: [max_items * 72]u8 = undefined;
+    var text_off: usize = 0;
+    var n: usize = 0;
+    items[n] = .{ .label = "无" };
+    n += 1;
+    for (app.engine.captureDevices()) |*d| {
+        const pc: usize = d.portCount();
+        // 单声道：输入 1 … 输入 N
+        var i: usize = 0;
+        while (i < pc and n < max_items) : (i += 1) {
+            const lbl = std.fmt.bufPrint(text_buf[text_off..], "{s} · 输入 {d}", .{ d.label(), i + 1 }) catch break;
+            text_off += lbl.len;
+            items[n] = .{ .label = lbl, .dev = d.label(), .port = @intCast(i), .stereo = false };
+            n += 1;
+        }
+        // 立体声对：输入 1+2 … (N-1)+N
+        i = 0;
+        while (i + 1 < pc and n < max_items) : (i += 1) {
+            const lbl = std.fmt.bufPrint(text_buf[text_off..], "{s} · 输入 {d}+{d}", .{ d.label(), i + 1, i + 2 }) catch break;
+            text_off += lbl.len;
+            items[n] = .{ .label = lbl, .dev = d.label(), .port = @intCast(i), .stereo = true };
+            n += 1;
+        }
+    }
+    var names: [max_items][]const u8 = undefined;
+    for (items[0..n], 0..) |it, i| names[i] = it.label;
+
+    var iw: i32 = 140;
+    for (names[0..n]) |nm| iw = @max(iw, @as(i32, @intFromFloat(ui.font.measure(nm))) + 24);
+    iw = @min(iw, @max(80, w - 16));
+
+    const a = app.mixer_win.capture_menu_anchor;
+    var mx: i32 = a[0];
+    var my: i32 = a[1];
+    var open = true;
+    const clicked = util.menuPanel(
+        ui,
+        &mx,
+        &my,
+        &open,
+        just,
+        .{ .button = .{ .x = a[0], .y = a[1], .w = a[2], .h = a[3] } },
+        .{ .x = x, .y = y, .w = w, .h = h },
+        names[0..n],
+        iw,
+        null,
+    );
+    if (clicked) |pick| {
+        if (pick < n) {
+            const it = items[pick];
+            if (it.dev.len == 0) {
+                app.setCapture(ci, "", 0, false);
+            } else {
+                app.setCapture(ci, it.dev, it.port, it.stereo);
+            }
+            app.commitHistory("选择录音输入源");
+        }
+    }
+    if (!open) app.mixer_win.capture_menu = null;
 }
 
 /// 一行效果器：开关 + 名字（点击开面板）+ 干湿旋钮

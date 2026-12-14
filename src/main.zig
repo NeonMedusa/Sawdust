@@ -1216,6 +1216,8 @@ pub fn main(init: std.process.Init) !u8 {
         }
         app.pollGestureHistory();
         app.pollClipAutoGrow(); // 端点未拉过的片段随音符自动加长（帧末一趟）
+        app.pollRecording(); // 录音中：临时片段跟着已录帧数拉长
+        app.pollCaptureDevice(); // 采集设备跟随“当前武装状态”（会重建设备 → 只能帧末做）
         app.pollCapacityReclaim();
         app.pollSnapshotRebuild(); // pull 模型：内容指纹门控的快照重建/发布
 
@@ -3336,7 +3338,20 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
     // 录制开关：当前只切换“武装”状态（录音写入还没接）——
     // 激活时红底白点（与播放的蓝底拉开区分）
     if (ui.iconButton(202, .record, x, by, 36, bh, app.record_armed, ui.theme.record)) {
-        app.record_armed = !app.record_armed;
+        // 关掉 = **停录但继续播放**（手动收工不该打断演奏）；
+        // 开：**播放中直接起录**（从此刻的播放头开始），没武装通道/设备打不开才拒绝。
+        if (app.record_armed) {
+            app.record_armed = false;
+            app.recordOnTransportBreak();
+        } else if (app.armedRecordChannelCount() == 0) {
+            app.setToast("没有武装的录音通道（先在混音台选「输入源」并点 [R]）");
+        } else if (app.capture_unavailable) {
+            app.setToast("输入设备打不开，无法录音（检查设备是否被其它程序占用）");
+        } else {
+            app.record_armed = true;
+            // 播放中点亮 → **立刻开录**（起点 = 当前播放头；不必先停再放）
+            if (app.playing) app.recordOnTransportStart();
+        }
     }
     x += 46;
 
@@ -6303,6 +6318,8 @@ test {
     _ = @import("view_wave.zig");
     _ = @import("note_preview.zig"); // 跨桶长音的遍历去重（重合提亮的前提）
     _ = @import("view_plugins.zig"); // 扫描路径显示形态（`~/data` 缩写）
+    _ = @import("timefmt.zig"); // 录音文件名用的本地时间戳/净化
+    _ = @import("record.zig"); // 录音落盘（WAV 写入线程）
 }
 test "main: 编辑器遮挡矩形相交判定（插件子窗口隐藏用）" {
     try std.testing.expect(rectsOverlap(0, 0, 10, 10, 5, 5, 10, 10));

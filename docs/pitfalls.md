@@ -16,6 +16,25 @@
 
 ## Zig API 陷阱（0.16 / 0.17 通用）
 
+### `@min(x, 常量)` 会把结果**收窄成最小整型** → 后续乘法静默溢出
+
+```zig
+// ✗ n 的类型被推成 u13（能装下 4096 的最小整型）→ `n * 3` 溢出
+const n = @min(buf.len - i, 4096);   // n: u13
+const bytes = n * 3;                 // Debug: integer overflow；ReleaseFast: 静默截断/越界
+try file.writeAll(tmp[0..bytes]);
+
+// ✓ 显式标类型
+const n: usize = @min(buf.len - i, 4096);
+```
+
+- **现象**：`wav.Writer.writeFrames` 一次写 4096 帧时 Debug 构建 panic `integer overflow`；
+  导出路径一次只写 2048 样本，所以这个雷埋了很久才被**录音**踩到（2026-12）。
+- **根因**：Zig 0.17 的 `@min` 对 `(usize, comptime_int)` 做类型解析时取**能表示上限的最小整型**
+  （4096 → `u13`），于是 `n * 3 = 12288 > 8191`。
+- **规矩**：凡是 `@min/@max` 的结果后面还要**参与算术**（尤其乘以 3/4 这种字节数换算），
+  一律显式标 `usize`。守门测试：`wav: 大块写入（8192 样本跨 4096 分块）不越界`。
+
 ### `build.zig`：编译选项挂在 **Module** 上，不在 `Compile` 上
 
 ```zig
@@ -1325,6 +1344,13 @@ const names = if (total == 1) first.? else
   否则那个文件的用例**静默不执行**（2026-12 实测：给 `view_wave.zig` 加了用例，
   `zig build test` 照样全绿，只因“总数没变”才发现它根本不在清单里）。
   自查办法：新用例跑完看**总数是否 +1**，不要只看“0 failed”。
+- **`zig build test` 偶发 `failed command: … test.exe … --listen=-`（但直接跑同一个 exe 全绿）**：
+  现象：`zig build test` 偶尔非零退出，同一次输出里混着 `mmwrapper.cpp` 等**第三方插件**的 stdout；
+  随后直接执行 `.zig-cache\o\<hash>\test.exe` → `N passed; 0 failed`。
+  根因：用例会加载**真实的已安装 VST3 插件**，它们往 stdout 写日志，**污染 build-runner 的 `--listen=-` 协议**。
+  → 复核顺序固定：① 重跑 `zig build test`；② 仍失败就跑缓存里的 `test.exe` 直接看统计；
+  ③ 以 `test.exe` 的 `passed / failed` 为准，并把“加载真实插件的用例”当成已知的不稳定源
+  （**不要盲目归因到自己的改动**）。
 - **永不用 PowerShell `Set-Content` / shell 重定向写源码**：曾把 `app.zig` 的行尾/切片写坏
   （症状：编译错误一片 + diff 全红）。→ 一律用专用编辑工具做定点替换；
   万一写坏，`git checkout` 回滚重做，别在坏文件上继续打补丁。
