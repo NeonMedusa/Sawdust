@@ -470,6 +470,21 @@ pub const SavedMixerChannel = struct {
     /// 效果器链（**动态长度**：导出时按实际槽数分配，至多 `app.max_effects_per_channel`；
     /// 旧存档为固定 4 槽数组——切片解析天然兼容）
     effects: []const SavedEffectSlot = &.{},
+    /// **录音输入源（v13）**：设备名 + 端口 + 单/双声道 + 监听开关
+    capture: SavedCapture = .{},
+};
+
+/// 通道的录音输入源（v13 新增字段；见 `docs/recording.md` §8）。
+/// 设备名是**机器相关的**：换机找不到就显示“设备缺失”，但**不改写存档里的值**。
+pub const SavedCapture = struct {
+    /// 设备名（与设置页同一套 label）；空 = 无输入源
+    device: []const u8 = "",
+    /// 端口序号（0 起）
+    port: u8 = 0,
+    /// false = 单声道（只取 `port`）；true = 立体声对（`port` + `port+1`）
+    stereo: bool = false,
+    /// 监听开关（默认开）
+    monitor: bool = true,
 };
 
 pub const Project = struct {
@@ -738,6 +753,8 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         if (comptime std.mem.eql(u8, name, "bend_range")) return binary_version_v11;
         // 名字“用户自定义”标志（v11；旧档跳过 → false = 允许自动命名）
         if (comptime std.mem.eql(u8, name, "name_custom")) return binary_version_v11;
+        // **录音输入源**（v13，只有 SavedMixerChannel 有）：旧档跳过 → 无输入源
+        if (comptime std.mem.eql(u8, name, "capture")) return binary_version_v13;
         // **SF2 字段（v11）**：v10 发布版根本没有这三个字段。漏登 → 读 v10 档时多读 3 个字段
         // → 后面全部错位（实测：真实 v10 工程打不开，报在 `SavedDrumPad.name`）。
         inline for (.{ "sf2_path", "sf2_bank", "sf2_program", "sf2_sig" }) |fn_name| {
@@ -1899,6 +1916,42 @@ test "persist: probeVersion——二进制看版本字节 / 截断或垃圾 → 
     // 非二进制（旧 JSON / 干脆是垃圾）→ null
     try std.testing.expect(probeVersion(a, "definitely not a project") == null);
     try std.testing.expect(probeVersion(a, "{\"version\":3}") == null);
+}
+
+test "persist: v13 新增通道录音字段清单——introducedVersion 必须刚好是这几条" {
+    // v13 给 SavedMixerChannel **只**加了 `capture` 一个字段：
+    // 漏登 → 旧档整档错位；多登一个 → 同样多跳字节（V36 实测过这个坑）。
+    try std.testing.expectEqual(@as(?u8, binary_version_v13), introducedVersion(SavedMixerChannel, "capture"));
+    const info = @typeInfo(SavedMixerChannel).@"struct";
+    inline for (info.field_names) |fname| {
+        if (introducedVersion(SavedMixerChannel, fname) == binary_version_v13) {
+            try std.testing.expectEqualStrings("capture", fname);
+        }
+    }
+    // 旧档（< v13）不读 capture → 默认空 = 无输入源，监听默认开
+    const d = SavedCapture{};
+    try std.testing.expectEqual(@as(usize, 0), d.device.len);
+    try std.testing.expectEqual(@as(u8, 0), d.port);
+    try std.testing.expect(!d.stereo);
+    try std.testing.expect(d.monitor);
+}
+
+test "persist: 通道录音输入源——二进制往返（设备名/端口/单双声道/监听）" {
+    const a = std.testing.allocator;
+    var cap = SavedCapture{ .device = "麦克风 (Realtek)", .port = 1, .stereo = true, .monitor = false };
+    var mix = [_]SavedMixerChannel{.{ .volume = 0.75, .capture = cap }};
+    const project = Project{ .mixer = &mix };
+    const bytes = try toBinary(a, project);
+    defer a.free(bytes);
+    const parsed = try fromBinary(a, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.mixer.len);
+    const got = parsed.value.mixer[0].capture;
+    try std.testing.expectEqualStrings("麦克风 (Realtek)", got.device);
+    try std.testing.expectEqual(@as(u8, 1), got.port);
+    try std.testing.expect(got.stereo);
+    try std.testing.expect(!got.monitor);
+    cap.device = ""; // 旌旗：改局部不影响断言（防编译器告警未使用）
 }
 
 test "persist: v12（V34）媒体字段清单——removed_fields 必须**刚好**补上 v13 删掉的那几个" {

@@ -63,6 +63,162 @@ pub const PlaybackDevice = struct {
 
 const playback_device_cap = 64;
 
+/// 「输入源」/录音用的采集设备（与 `PlaybackDevice` 对称；ID 只在当前 context 生存期内有效）。
+/// 设备名是**展示与匹配用的唯一键**（`CaptureSource.device` 存的就是它）——
+pub const CaptureDevice = struct {
+    id: ma.ma_device_id = std.mem.zeroes(ma.ma_device_id),
+    name: [256]u8 = @splat(0),
+    name_len: usize = 0,
+    is_default: bool = false,
+    /// 该设备的**输入端口数**（取原生格式里最大的 channels；0 = 设备没报 → 按 1 处理）
+    channels: u8 = 0,
+
+    pub fn label(self: *const CaptureDevice) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    /// 可用端口数（至少 1）
+    pub fn portCount(self: *const CaptureDevice) u8 {
+        return if (self.channels == 0) 1 else self.channels;
+    }
+};
+
+const capture_device_cap = 32;
+
+/// 采集环形缓冲：**单生产者 / 单消费者**（音频线程只 `write`，落盘线程只 `read`）。
+/// 位置用**单调帧计数**而不是下标（下标 = `位置 % cap`）：`head - tail <= cap` 恒成立，
+/// 两个指针各自独占，无需锁。
+/// **溢出策略：丢新帧并计数**（不动 `tail`——它是消费者独占的，改它就是竞态）。
+pub const CaptureRing = struct {
+    /// 交织样本（长度 = `cap * channels`）——**声道数 = 设备输入端口数**
+    buf: []f32 = &.{},
+    /// 容量（**帧**）
+    cap: usize = 0,
+    /// 交织声道数（1..8；设备端口数）
+    channels: u8 = 2,
+    head: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    tail: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 因环满被丢弃的帧数（诊断：>0 = 落盘跟不上）
+    dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub fn init(allocator: std.mem.Allocator, frames: usize, channels: u8) !CaptureRing {
+        const n = @max(frames, 1);
+        const ch: usize = @max(1, @min(channels, 8));
+        const buf = try allocator.alloc(f32, n * ch);
+        @memset(buf, 0);
+        return .{ .buf = buf, .cap = n, .channels = @intCast(ch) };
+    }
+
+    pub fn deinit(self: *CaptureRing, allocator: std.mem.Allocator) void {
+        if (self.buf.len > 0) allocator.free(self.buf);
+        self.buf = &.{};
+        self.cap = 0;
+    }
+
+    /// 音频线程：写入 `src.len / channels` 帧（交织）。写不下的帧计入 `dropped`（只计一次）。
+    pub fn write(self: *CaptureRing, src: []const f32) void {
+        if (self.cap == 0) return;
+        const ch: usize = self.channels;
+        const want: usize = src.len / ch;
+        if (want == 0) return;
+        const head = self.head.load(.monotonic);
+        const tail = self.tail.load(.acquire);
+        const used: usize = @intCast(@min(head -% tail, @as(u64, self.cap)));
+        const space: usize = self.cap - used;
+        // 单块也可能比整个环还大 → 就写到环满为止
+        const n: usize = @min(want, space);
+        if (n < want) _ = self.dropped.fetchAdd(want - n, .monotonic);
+        if (n == 0) return;
+        const start: usize = @intCast(head % @as(u64, self.cap));
+        const first: usize = @min(n, self.cap - start);
+        @memcpy(self.buf[start * ch .. (start + first) * ch], src[0 .. first * ch]);
+        if (n > first) {
+            @memcpy(self.buf[0 .. (n - first) * ch], src[first * ch .. n * ch]);
+        }
+        self.head.store(head + n, .release);
+    }
+
+    /// 消费者：读最多 `out.len / channels` 帧，返回**实际读到的帧数**。
+    pub fn read(self: *CaptureRing, out: []f32) usize {
+        if (self.cap == 0) return 0;
+        const ch: usize = self.channels;
+        const head = self.head.load(.acquire);
+        const tail = self.tail.load(.monotonic);
+        const avail: u64 = head -% tail;
+        const want: usize = @min(out.len / ch, @as(usize, @intCast(avail)));
+        if (want == 0) return 0;
+        const start: usize = @intCast(tail % @as(u64, self.cap));
+        const first: usize = @min(want, self.cap - start);
+        @memcpy(out[0 .. first * ch], self.buf[start * ch .. (start + first) * ch]);
+        if (want > first) {
+            @memcpy(out[first * ch .. want * ch], self.buf[0 .. (want - first) * ch]);
+        }
+        self.tail.store(tail + want, .release);
+        return want;
+    }
+
+    /// 可读帧数
+    pub fn available(self: *const CaptureRing) u64 {
+        return self.head.load(.acquire) -% self.tail.load(.acquire);
+    }
+
+    /// 重置（**只能在设备已停时调**：生产者与消费者都不在跑）
+    pub fn reset(self: *CaptureRing) void {
+        self.head.store(0, .monotonic);
+        self.tail.store(0, .monotonic);
+        self.dropped.store(0, .monotonic);
+    }
+};
+
+test "audio: 采集环——写入/读出/跨边界回绕" {
+    const alloc = std.testing.allocator;
+    var r = try CaptureRing.init(alloc, 8, 2); // 很小的容量，专门碰回绕
+    defer r.deinit(alloc);
+
+    var src: [32]f32 = undefined;
+    for (&src, 0..) |*v, i| v.* = @floatFromInt(i);
+
+    // 写 6 帧（12 样本）
+    r.write(src[0..12]);
+    try std.testing.expectEqual(@as(u64, 6), r.available());
+
+    // 读 4 帧（out 容量 4 帧）
+    var out: [8]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), r.read(&out));
+    try std.testing.expectEqual(@as(f32, 0), out[0]);
+    try std.testing.expectEqual(@as(f32, 7), out[7]); // 第 4 帧的 R 样本 = 7
+    try std.testing.expectEqual(@as(u64, 2), r.available());
+
+    // 再写 5 帧 → head = 11（下标已越过 cap，回绕从 0 开始）
+    r.write(src[0..10]);
+    try std.testing.expectEqual(@as(u64, 7), r.available());
+    try std.testing.expectEqual(@as(usize, 4), r.read(&out));
+    try std.testing.expectEqual(@as(f32, 8), out[0]); // 剩下的第 5 帧
+    try std.testing.expectEqual(@as(usize, 3), r.read(&out));
+    try std.testing.expectEqual(@as(f32, 9), out[5]); // 回绕后的最后一帧 R
+    try std.testing.expectEqual(@as(u64, 0), r.available());
+}
+
+test "audio: 采集环——写不下就丢帧并计数（不动 tail）" {
+    const alloc = std.testing.allocator;
+    var r = try CaptureRing.init(alloc, 2, 2);
+    defer r.deinit(alloc);
+
+    var src: [8]f32 = @splat(0.5); // 4 帧，比环（2 帧）还大
+    r.write(&src);
+    try std.testing.expectEqual(@as(u64, 2), r.available());
+    try std.testing.expectEqual(@as(u64, 2), r.dropped.load(.monotonic)); // 多出的 2 帧
+    r.write(&src); // 已满 → 这 4 帧全丢
+    try std.testing.expectEqual(@as(u64, 2), r.available());
+    try std.testing.expectEqual(@as(u64, 6), r.dropped.load(.monotonic));
+
+    var out: [4]f32 = undefined; // 2 帧
+    try std.testing.expectEqual(@as(usize, 2), r.read(&out));
+    try std.testing.expectEqual(@as(u64, 0), r.available());
+    r.write(&src); // 腾出空间后又能写
+    try std.testing.expectEqual(@as(u64, 2), r.available());
+}
+
 /// 一个“发声时长”记录：某个（乐器, 音高）从 start 一直响到 start+len 步。
 /// `hung` = 超过看门狗阈值（只是**标记**，默认不会强制释音）。
 pub const LongRec = struct {
@@ -618,6 +774,13 @@ pub const Params = struct {
     playing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 音频线程回传：已播放帧数（UI 读取用于显示播放位置/驱动游标）
     frames_played: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 音频线程回传：采集已写入环的**总帧数**（单调；环满/写不下时不再前进）
+    capture_head: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 音频线程回传：设备**实际送进来**的采集帧数（不管写不写得进环）——
+    /// “采了多少”的真值；它停滞才说明设备停了或回调没跑
+    capture_seen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 音频线程回传：因环满丢弃的采集帧数（>0 = 落盘跟不上，必须提示）
+    capture_dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 音频线程回传：stash 满丢弃的累计数
     dbg_drop_stash: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 音频线程回传：VSTi 事件批满丢弃的累计数
@@ -1252,6 +1415,18 @@ pub const Engine = struct {
     /// 当前后端枚举到的播放设备；给设置页读，ID 仅在 `ctx` 有效期间传入初始化配置。
     playback_devices: [playback_device_cap]PlaybackDevice = @splat(.{}),
     playback_device_n: usize = 0,
+    /// 当前后端枚举到的**采集**设备（混音台「输入源」行读；打开下拉时刷新）
+    capture_devices: [capture_device_cap]CaptureDevice = @splat(.{}),
+    capture_device_n: usize = 0,
+    /// 采集环形缓冲（null = 未开启过采集）；开启时按 8 秒分配，关闭不释放
+    capture_ring: ?CaptureRing = null,
+    /// 当前打开的采集设备名（空 = 仅播放）
+    capture_device: [256]u8 = @splat(0),
+    capture_device_len: usize = 0,
+    /// 采集真正在跑（duplex 建成功）
+    capture_active: bool = false,
+    /// 采集设备的**端口数**（= 环里的声道数；1..8）
+    capture_channels: u8 = 2,
     /// 每乐器一个声部池（**仅音频线程访问**；堆分配——32 池 × 256 声部体积可观）
     synths: []synth.Synth = &.{},
     /// **乐器级增益/声像的块率平滑值**（仅音频线程读写）：
@@ -1430,13 +1605,14 @@ pub const Engine = struct {
         var device_i: ?usize = null;
         if (ctx_ptr) |_| {
             self.refreshPlaybackDevices();
+            self.refreshCaptureDevices();
             device_i = self.preferredPlaybackDevice();
             if (device_i == null and audio_pref.current.deviceName().len > 0) {
                 std.debug.print("[audio] 输出设备“{s}”未找到 -> 回退系统默认\n", .{audio_pref.current.deviceName()});
             }
         }
         // 启动时 `sample_rate = 0` ＝ 用设备默认；之后热切换会锁定它（见 switchPlaybackDevice）
-        self.startDeviceOn(device_i, 0) catch |e| {
+        self.startDeviceOn(device_i, 0, null) catch |e| {
             if (self.ctx_ok) {
                 _ = ma.ma_context_uninit(&self.ctx);
                 self.ctx_ok = false;
@@ -1477,6 +1653,53 @@ pub const Engine = struct {
         return self.findPlaybackDevice(audio_pref.current.deviceName());
     }
 
+    /// 采集设备快照（混音台「输入源」行用）
+    pub fn captureDevices(self: *const Engine) []const CaptureDevice {
+        return self.capture_devices[0..self.capture_device_n];
+    }
+
+    /// 重新枚举采集设备（打开「输入源」下拉时调：运行中新插的麦克风/吉他接口能立刻出现）。
+    /// 没 context 或后端不报采集设备 → 列表清空（UI 显示“无可用输入设备”）。
+    pub fn refreshCaptureDevices(self: *Engine) void {
+        self.capture_device_n = 0;
+        if (!self.ctx_ok) return;
+        var infos: [*c]ma.ma_device_info = null;
+        var count: ma.ma_uint32 = 0;
+        var dummy_playback: [*c]ma.ma_device_info = null;
+        var dummy_playback_n: ma.ma_uint32 = 0;
+        if (ma.ma_context_get_devices(&self.ctx, &dummy_playback, &dummy_playback_n, &infos, &count) != ma.MA_SUCCESS) return;
+        if (infos == null) return;
+        const n: usize = @min(@as(usize, @intCast(count)), capture_device_cap);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const info = infos[i];
+            const name_len = std.mem.indexOfScalar(u8, &info.name, 0) orelse info.name.len;
+            // 端口数 = 原生格式里最大的 channels（虚拟设备会报很多组排列）
+            var ch: u32 = 0;
+            const nf: usize = @min(@as(usize, @intCast(info.nativeDataFormatCount)), info.nativeDataFormats.len);
+            for (info.nativeDataFormats[0..nf]) |df| {
+                if (df.channels > ch) ch = df.channels;
+            }
+            self.capture_devices[i] = .{
+                .id = info.id,
+                .name = info.name,
+                .name_len = name_len,
+                .is_default = info.isDefault != 0,
+                .channels = @intCast(@min(ch, 255)),
+            };
+        }
+        self.capture_device_n = n;
+    }
+
+    /// 按名字找采集设备（`CaptureSource.device` 存的就是 label；找不到 → null = “设备缺失”）
+    pub fn findCaptureDevice(self: *const Engine, name: []const u8) ?usize {
+        if (name.len == 0) return null;
+        for (self.captureDevices(), 0..) |device, i| {
+            if (std.mem.eql(u8, name, device.label())) return i;
+        }
+        return null;
+    }
+
     /// 按名称找设备下标（`name.len == 0` 或找不到 → null = 系统默认）
     fn findPlaybackDevice(self: *const Engine, name: []const u8) ?usize {
         if (name.len == 0) return null;
@@ -1489,19 +1712,32 @@ pub const Engine = struct {
     /// 构造播放设备配置（`init` 与热切换**共用**，保证两条路径参数一致）。
     /// `sample_rate = 0` → 用设备默认（仅首次启动）；热切换传当前值以**锁定采样率**。
     fn playbackConfig(self: *Engine, device: ?usize, sample_rate: u32) ma.ma_device_config {
-        var config = ma.ma_device_config_init(ma.ma_device_type_playback);
+        return self.deviceConfig(device, sample_rate, null);
+    }
+
+    /// 设备配置（三条路径共用：`init` / 播放设备热切换 / **采集开关**）。
+    /// `capture != null` → **duplex**（一次回调里既出又入，**同一时钟**——录音对齐的前提）。
+    fn deviceConfig(self: *Engine, device: ?usize, sample_rate: u32, capture: ?usize) ma.ma_device_config {
+        const kind: ma.ma_device_type = if (capture != null) ma.ma_device_type_duplex else ma.ma_device_type_playback;
+        var config = ma.ma_device_config_init(kind);
         config.playback.format = ma.ma_format_f32;
         config.playback.channels = 2;
         config.sampleRate = sample_rate;
         config.dataCallback = dataCallback;
         config.pUserData = self; // 引擎实例（回调里取 params + synths）
         if (device) |i| config.playback.pDeviceID = &self.playback_devices[i].id;
+        if (capture) |i| {
+            config.capture.format = ma.ma_format_f32;
+            // **声道数 = 设备端口数**（每个 take 在 `record.Recorder` 里抽自己的端口）
+            config.capture.channels = self.capture_channels;
+            config.capture.pDeviceID = &self.capture_devices[i].id;
+        }
         return config;
     }
 
     /// 在指定设备上初始化并启动 `ma_device`（失败时把设备资源清干净）。
-    fn startDeviceOn(self: *Engine, device: ?usize, sample_rate: u32) !void {
-        var config = self.playbackConfig(device, sample_rate);
+    fn startDeviceOn(self: *Engine, device: ?usize, sample_rate: u32, capture: ?usize) !void {
+        var config = self.deviceConfig(device, sample_rate, capture);
         if (ma.ma_device_init(&self.ctx, &config, &self.device) != ma.MA_SUCCESS) return error.AudioInitFailed;
         // 锁定的采样率必须被采纳：否则音高/速度会整体跑偏（插件与效果器都按它初始化）
         if (sample_rate != 0 and self.device.sampleRate != sample_rate) {
@@ -1530,6 +1766,85 @@ pub const Engine = struct {
         return self.active_device[0..self.active_device_len];
     }
 
+    /// 当前打开的采集设备名（空 = 仅播放）
+    pub fn captureDeviceName(self: *const Engine) []const u8 {
+        return self.capture_device[0..self.capture_device_len];
+    }
+
+    fn setCaptureName(self: *Engine, name: []const u8) void {
+        self.capture_device_len = @min(name.len, self.capture_device.len);
+        @memcpy(self.capture_device[0..self.capture_device_len], name[0..self.capture_device_len]);
+    }
+
+    /// 采集真正在跑（duplex 建成功）
+    pub fn captureActive(self: *const Engine) bool {
+        return self.capture_active;
+    }
+
+    /// 当前打开的采集设备下标（未开采集 → null）——换输出设备时用来保留采集
+    fn currentCaptureIndex(self: *Engine) ?usize {
+        if (!self.capture_active) return null;
+        return self.findCaptureDevice(self.captureDeviceName());
+    }
+
+    /// **打开/关闭采集**（会重建 `ma_device`：playback ↔ duplex）。
+    /// 调用方负责选时机（武装状态变化后、帧末）——回调里绝不能干这个。
+    /// 采集建不起来时**退回仅播放**（不能把播放一起废掉）并返回错误。
+    pub fn setCaptureDevice(self: *Engine, name: []const u8) !void {
+        if (!self.initialized or !self.ctx_ok) return error.NotInitialized;
+        if (std.mem.eql(u8, name, self.captureDeviceName())) return; // 配置没变
+        const sr = self.device.sampleRate;
+        const prev_play = self.findPlaybackDevice(self.activeDevice());
+
+        var cap_i: ?usize = null;
+        if (name.len > 0) {
+            self.refreshCaptureDevices();
+            cap_i = self.findCaptureDevice(name) orelse return error.CaptureDeviceNotFound;
+        }
+        if (cap_i != null) {
+            // 端口数取自设备报告（1..8）；环只在首次开启时分配（8 秒 @ 当前采样率）
+            const dev = self.capture_devices[cap_i.?];
+            self.capture_channels = @max(1, @min(dev.portCount(), 8));
+            const need = @as(usize, sr) * 8;
+            const have_ok = if (self.capture_ring) |*r| (r.cap >= need and r.channels == self.capture_channels) else false;
+            if (!have_ok) {
+                if (self.capture_ring) |*r| r.deinit(self.allocator);
+                self.capture_ring = try CaptureRing.init(self.allocator, need, self.capture_channels);
+            }
+            if (self.capture_ring) |*r| r.reset();
+            self.params.capture_head.store(0, .monotonic);
+            self.params.capture_seen.store(0, .monotonic);
+            self.params.capture_dropped.store(0, .monotonic);
+        }
+
+        // 停旧设备（回调退出后才返回）
+        _ = ma.ma_device_stop(&self.device);
+        ma.ma_device_uninit(&self.device);
+        self.initialized = false;
+        self.capture_active = false;
+        self.setCaptureName(if (cap_i == null) "" else name);
+
+        self.startDeviceOn(prev_play, sr, cap_i) catch |e| {
+            self.setCaptureName("");
+            self.startDeviceOn(prev_play, sr, null) catch return error.AudioInitFailed;
+            return e;
+        };
+        self.capture_active = cap_i != null;
+    }
+
+    /// 音频线程：把这一块的采集写入环（只在 duplex 且 `pInput` 非空时调）。
+    /// **不做端口选择**：环里就是设备的全部端口，抽哪一路由 `record.Recorder` 决定。
+    fn writeCapture(self: *Engine, input: *const anyopaque, frames: u32) void {
+        if (!self.capture_active or frames == 0) return;
+        const ring = if (self.capture_ring) |*r| r else return;
+        _ = self.params.capture_seen.fetchAdd(frames, .monotonic);
+        const src: [*]const f32 = @ptrCast(@alignCast(input));
+        const ch: usize = self.capture_channels;
+        ring.write(src[0 .. @as(usize, frames) * ch]);
+        self.params.capture_head.store(ring.head.load(.monotonic), .monotonic);
+        self.params.capture_dropped.store(ring.dropped.load(.monotonic), .monotonic);
+    }
+
     /// **热切换输出设备**（同一后端内）：锁定当前采样率重建 `ma_device`，
     /// 引擎/插件/效果器状态一概不动（它们全按当前 sr 初始化）。
     /// - `name.len == 0` → 系统默认设备；名字找不到也当默认（与启动时一致）；
@@ -1549,10 +1864,12 @@ pub const Engine = struct {
         ma.ma_device_uninit(&self.device);
         self.initialized = false;
 
-        self.startDeviceOn(target, self.sample_rate) catch |e| {
+        // 换输出时**保留正在跑的采集**（否则改个输出就把录音弄断了）
+        const cap_now = self.currentCaptureIndex();
+        self.startDeviceOn(target, self.sample_rate, cap_now) catch |e| {
             // 回滚到原设备（同一个锁定采样率）
             const back = self.findPlaybackDevice(prev[0..prev_len]);
-            self.startDeviceOn(back, self.sample_rate) catch {
+            self.startDeviceOn(back, self.sample_rate, cap_now) catch {
                 std.debug.print("[audio] 切换设备失败（{s}）且回滚失败：将静音直至重启\n", .{@errorName(e)});
                 return error.AudioInitFailed;
             };
@@ -1589,6 +1906,12 @@ pub const Engine = struct {
     /// 释放全部堆缓冲/容量数组（**不含设备**）。`deinit` 与 `init` 复用同一 Engine 前
     /// 都调它；全部按 `len > 0` 守卫，所以对全新的 `Engine{}`（allocator=undefined）安全。
     fn freeStorage(self: *Engine) void {
+        if (self.capture_ring) |*r| {
+            r.deinit(self.allocator);
+            self.capture_ring = null;
+        }
+        self.capture_active = false;
+        self.capture_device_len = 0;
         if (self.synths.len > 0) {
             self.allocator.free(self.synths);
             self.synths = &.{};
@@ -6156,8 +6479,9 @@ fn dataCallback(
     input: ?*const anyopaque,
     frame_count: ma.ma_uint32,
 ) callconv(.c) void {
-    _ = input;
     const engine: *Engine = @ptrCast(@alignCast(device.?.pUserData));
+    // duplex：先把这一块采集写进环（写入只碰环与原子量，不分配、不阻塞）
+    if (input) |inp| engine.writeCapture(inp, frame_count);
     const out: [*]f32 = @ptrCast(@alignCast(output.?));
     renderBlock(engine, engine.params, out, frame_count, @floatFromInt(device.?.sampleRate));
 }

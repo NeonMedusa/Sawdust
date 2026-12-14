@@ -18,6 +18,9 @@ const sf2_mod = @import("sf2.zig");
 const sf2_loader = @import("sf2_loader.zig");
 const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
 const midi = @import("midi.zig");
+const record = @import("record.zig");
+const timefmt = @import("timefmt.zig");
+const port_io = @import("port_io.zig");
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
 // miniaudio 绑定：**按平台选择**。结构体布局随编译期启用的后端变化
 // （Linux 的 ma_device/ma_context 内嵌 pulse/alsa/jack 状态 → sizeof 比 Windows 大 464 字节），
@@ -1833,11 +1836,66 @@ pub fn fxKindFromCategory(id: []const u8) ?EffectKind {
 pub const effects_per_channel = max_effects_per_channel;
 
 /// 一个调音台通道：增益/声像/静音 + **效果器链**（插件式，动态列表）
+/// 通道的**录音输入源**（会话级；见 `docs/recording.md` §2）。
+/// 定长存储（同 `MixerChannel.name`）：避免生命周期管理，设备名超长截断。
+/// `device_len == 0` = 未选（默认“无”）。
+pub const CaptureSource = struct {
+    /// 设备名（与设置页同一套 label；不是设备 ID——换机后匹配不到就显示“设备缺失”）
+    device: [64]u8 = @splat(0),
+    device_len: usize = 0,
+    /// 端口序号（0 起；设备声明的输入通道号）
+    port: u8 = 0,
+    /// false = 单声道（只取 `port`）；true = 立体声对（`port` + `port+1`）
+    stereo: bool = false,
+    /// 监听开关（默认开；**只有武装的通道**才真正打开设备，见 `docs/recording.md` §2）
+    monitor: bool = true,
+
+    pub fn isSet(self: *const CaptureSource) bool {
+        return self.device_len > 0;
+    }
+    pub fn deviceName(self: *const CaptureSource) []const u8 {
+        return self.device[0..self.device_len];
+    }
+    /// 写入设备名（超长截断；空名 = 清空 → “无输入源”）
+    pub fn setDevice(self: *CaptureSource, name: []const u8) void {
+        self.device_len = @min(name.len, self.device.len);
+        @memcpy(self.device[0..self.device_len], name[0..self.device_len]);
+    }
+};
+
+/// 录音会话状态（`docs/recording.md` §4）。
+/// `idle` ↔ `recording`；`armed` 不是独立状态——它由“通道武装 + 全局 ●”即时推导。
+pub const RecordSession = enum { idle, recording };
+
+/// 一次录音的会话态（`recordOnTransportStart` 建，`recordOnTransportBreak` 落地）。
+pub const RecordTake = struct {
+    /// 目标通道（干声回放走它的 FX 链）
+    channel: usize,
+    /// 录制起点（全局步；片段的 `start`）
+    start_step: i32,
+    /// 落地轨道
+    track: i32,
+    /// 临时片段下标（`clips`；录制期间只显示不发声——样式的 `asset` 还是 -1）
+    clip: i32,
+    /// 已建的音频样式下标（建时 `asset = -1`，落地时载入）
+    style: i32,
+    /// 文件绝对路径 + 样式名（各自堆内存，落地时释放）
+    path: []u8,
+    name: []u8,
+    sample_rate: u32,
+};
+
 pub const MixerChannel = struct {
     /// 推子位置（0..1；**0 dB 在 0.75**，顶部 = +5 dB——见 `audio.faderGain`）
     volume: f32 = 0.75,
     pan: f32 = 0.5, // 0-1（0.5 = 居中）
     muted: bool = false,
+    /// **录音输入源**（`docs/recording.md` §2）：`device_len == 0` = 无输入源。
+    /// 会话级配置；随工程保存是 Step 2 的事（存档字段 `SavedMixerChannel.capture`）。
+    capture: CaptureSource = .{},
+    /// **录制武装**（会话级，**不入存档**）：通道条上的 `[R]`。
+    /// 只有 `record_armed and capture.isSet()` 才算“真武装”（见 `App.recordChannelArmed`）。
+    record_armed: bool = false,
     /// **稳定身份**（0 = 未分配，惰性分配）：自动化绑定按键靠它，而**不是数组下标**——
     /// 通道上移/下移只是元素交换，uid 跟着通道走（用户明确要求：绑到通道 A 的曲线要一直跟着 A）。
     uid: u32 = 0,
@@ -1854,6 +1912,18 @@ pub const MixerChannel = struct {
         return defaultChannelName(index, buf);
     }
 };
+
+/// 文件是否存在（录音命名去重用；只是打开一下，不开就关）
+fn fileExists(io: std.Io, path: []const u8) bool {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    f.close(io);
+    return true;
+}
+
+/// 删文件（失败静默：调用方已在处理错误路径）
+fn deleteFile(io: std.Io, path: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+}
 
 /// 通道默认占位名（写入调用方缓冲）：通道 0 = “主通道”；其余 = “通道#N”
 pub fn defaultChannelName(index: usize, buf: []u8) []const u8 {
@@ -1891,6 +1961,13 @@ pub const MixerWindow = struct {
     panel: ?EffectRef = null,
     /// 当前选中的通道（右侧效果器链显示哪个通道；默认 0）
     selected_channel: i32 = 0,
+    /// 右区「输入源」**下拉菜单**（null = 关；值 = 通道号）——见 `docs/recording.md` §2。
+    /// 展开期间 `menuIsOpen()` 必须计入（否则点菜单 = 同时点到下面的内容）。
+    capture_menu: ?usize = null,
+    /// 「输入源」下拉的**开启帧**标记（同 `menuPanel` 的 `just_opened`：打开那一下不立即选）
+    capture_menu_just: bool = false,
+    /// 「输入源」行锚矩形（x / y / w / h；打开下拉时快照，避免两处各算一遍布局）
+    capture_menu_anchor: [4]i32 = .{ 0, 0, 0, 0 },
     /// 通道竖条区的横向滚动（像素；窗口太窄时滚轮查看）
     strips_scroll: i32 = 0,
     /// 效果链区的纵向滚动（像素；效果器太多放不下时滚轮查看）
@@ -2910,9 +2987,22 @@ pub const App = struct {
     /// 每小节步数（**派生量**：`model.stepsPerBarFor(time_num, time_den)`；不信任存档值）
     steps_per_bar: i32 = model.units_per_whole,
     playing: bool = false,
-    /// 录制武装（工具栏红点按钮）——目前只切换视觉状态（录音写入未实现）；
+    /// 录制武装（工具栏红点按钮）= **全局录音开关**；只有它亮着 + 至少一个通道真武装
+    /// + 传输由停转播，才会进入 `RecordSession.recording`（见 `docs/recording.md` §4）。
     /// **不进入存档**（会话态；重开工程回到未武装）
     record_armed: bool = false,
+    /// 录音会话状态（**会话级**，不入存档）
+    record_session: RecordSession = .idle,
+    /// 本次录音的起点步（`recording` 时有效；片段 start 与时长折算的基准）
+    record_start_step: i32 = 0,
+    /// 本次录音的通道位掩码（≤ 32 通道；`recording` 时有效）
+    record_mask: u32 = 0,
+    /// 采集打不开（设备被占/拔掉/后端拒绝）：工具栏录音按钮据此**拒绝点亮**
+    capture_unavailable: bool = false,
+    /// 录音落盘器（写入线程；`record_session == .recording` 时在跑）
+    recorder: record.Recorder = .{},
+    /// 本次录音的 take 列表（**每个真武装通道一条**；start 建、break 落地）
+    record_takes: std.ArrayListUnmanaged(RecordTake) = .empty,
     /// 文本输入（就地重命名乐器/通道）
     text_input: TextInput = .{},
 
@@ -6703,6 +6793,12 @@ pub const App = struct {
 
     /// 释放全部乐器（名字 + 合成器参数，含退役的）+ 保存相关字段——进程退出时调用
     pub fn deinitAll(self: *App) void {
+        // 录音：先收尾（落盘 + join 写入线程）——否则关程序时文件没有尺寸
+        if (self.record_session != .idle) self.recordOnTransportBreak();
+        self.recorder.stop();
+        self.clearRecordTakes();
+        self.record_takes.deinit(self.allocator);
+        self.recorder.takes.deinit(self.allocator);
         // 媒体重定位面板（行/扫描缓存）
         self.stopMediaScan();
         self.clearMediaTable();
@@ -11764,6 +11860,11 @@ pub const App = struct {
                 mc.volume = sm.volume;
                 mc.pan = sm.pan;
                 mc.muted = sm.muted;
+                // 录音输入源（v13 新增；旧档没有 → 空 = 无输入源）
+                mc.capture.setDevice(sm.capture.device);
+                mc.capture.port = sm.capture.port;
+                mc.capture.stereo = sm.capture.stereo;
+                mc.capture.monitor = sm.capture.monitor;
                 const n = @min(sm.name.len, mc.name.len);
                 @memcpy(mc.name[0..n], sm.name[0..n]);
                 mc.name_len = n;
@@ -13253,6 +13354,8 @@ pub const App = struct {
             self.auto_win.pick_open or
             self.mixer_win.ctx_effect != null or self.mixer_win.ctx_channel != null or
             self.mixer_win.ctx_pan != null or self.mixer_win.ctx_vol != null or
+            // 混音台右区「输入源」下拉（会把菜单画到面板外；不瞌就会“点菜单 = 点到了下面的效果行”）
+            self.mixer_win.capture_menu != null or
             // SF2 面板：四个旋钮的右键菜单 / 音色库下拉——**菜单会画出窗口矩形之外**，
             // 而层矩形只盖窗口本身 → 不遮就穿透到下面的钢音卷帘（“点菜单 = 放了个音符”，实测）。
             self.sf2_knob_ctx != 0 or self.sf2_lib_menu;
@@ -13502,6 +13605,7 @@ pub const App = struct {
                 }
             }
             if (sm.name.len > 0) self.allocator.free(sm.name);
+            if (sm.capture.device.len > 0) self.allocator.free(sm.capture.device); // v13 录音输入源
             if (sm.effects.len > 0) self.allocator.free(sm.effects);
         }
     }
@@ -14092,11 +14196,380 @@ pub const App = struct {
 
     /// 停止播放（停声 + 作废调度事件）
     pub fn stopPlayback(self: *App) void {
+        self.recordOnTransportBreak(); // 传输停止 = 录音必须结束（docs/recording.md §4）
         self.playing = false;
         self.params.playing.store(false, .monotonic);
         self.scheduler.gen +%= 1;
         self.params.sched_gen.store(self.scheduler.gen, .monotonic);
         self.events.push(.{ .kind = .all_off });
+    }
+
+    // ── 录音会话（`docs/recording.md` §4；Step 1 只做状态机与触发点）──
+
+    /// 该通道是否“真武装”（武装 + 选好了输入源）
+    pub fn recordChannelArmed(self: *const App, ci: usize) bool {
+        if (ci >= self.mixer_channels_state.items.len) return false;
+        const mc = &self.mixer_channels_state.items[ci];
+        return mc.record_armed and mc.capture.isSet();
+    }
+
+    /// 真武装的通道数（UI 与起录判断共用）
+    pub fn armedRecordChannelCount(self: *const App) usize {
+        var n: usize = 0;
+        for (self.mixer_channels_state.items, 0..) |_, ci| {
+            if (self.recordChannelArmed(ci)) n += 1;
+        }
+        return n;
+    }
+
+    /// 武装该通道前先问它：null = 可以，否则是**给用户看的原因**（UI 直接 Toast）。
+    pub fn recordArmBlockedReason(self: *const App, ci: usize) ?[]const u8 {
+        if (ci >= self.mixer_channels_state.items.len) return "通道不存在";
+        const mc = &self.mixer_channels_state.items[ci];
+        if (!mc.capture.isSet()) return "没有输入源（先在右侧选「输入源」）";
+        // 一步只能用**一台**输入设备（多个设备 = 多路采集 → 时钟漂移；docs/recording.md §7）
+        // 但**不同端口可以并行**（同一设备的不同输入）——只拒绝端口区间重叠
+        for (self.mixer_channels_state.items, 0..) |other, oi| {
+            if (oi == ci or !other.record_armed or !other.capture.isSet()) continue;
+            if (!std.mem.eql(u8, other.capture.deviceName(), mc.capture.deviceName()))
+                return "一次只能用一台输入设备（已有通道选了别的设备）";
+            const a0 = mc.capture.port;
+            const a1 = a0 + (if (mc.capture.stereo) @as(u8, 2) else 1);
+            const b0 = other.capture.port;
+            const b1 = b0 + (if (other.capture.stereo) @as(u8, 2) else 1);
+            if (a0 < b1 and b0 < a1) return "该输入端口已被别的通道占用";
+        }
+        if (self.capture_unavailable) return "输入设备打不开（见状态栏提示）";
+        return null;
+    }
+
+    /// 尝试武装该通道（`[R]` 点击）：不能武装 → 返回 false（原因见 `recordArmBlockedReason`）。
+    pub fn toggleRecordArm(self: *App, ci: usize) bool {
+        if (ci >= self.mixer_channels_state.items.len) return false;
+        const mc = &self.mixer_channels_state.items[ci];
+        if (mc.record_armed) {
+            mc.record_armed = false;
+            return true;
+        }
+        if (self.recordArmBlockedReason(ci) != null) return false;
+        mc.record_armed = true;
+        return true;
+    }
+
+    /// 期望的采集设备 = **第一个真武装通道**的设备（空 = 不需要采集）
+    pub fn desiredCaptureDevice(self: *const App, buf: []u8) []const u8 {
+        for (self.mixer_channels_state.items, 0..) |_, ci| {
+            if (!self.recordChannelArmed(ci)) continue;
+            const nm = self.mixer_channels_state.items[ci].capture.deviceName();
+            const n = @min(nm.len, buf.len);
+            @memcpy(buf[0..n], nm[0..n]);
+            return buf[0..n];
+        }
+        return "";
+    }
+
+    /// 把引擎的采集配置同步到「当前武装状态」。**帧末调用**（会重建 `ma_device`，不能每帧做）。
+    /// 失败时退回仅播放并置 `capture_unavailable`（工具栏据此拒绝点亮 ●）。
+    pub fn pollCaptureDevice(self: *App) void {
+        if (!self.engine.initialized) return;
+        var buf: [256]u8 = undefined;
+        const want = self.desiredCaptureDevice(&buf);
+        if (std.mem.eql(u8, want, self.engine.captureDeviceName())) {
+            self.capture_unavailable = false;
+            return;
+        }
+        self.engine.setCaptureDevice(want) catch |e| {
+            self.capture_unavailable = want.len > 0;
+            if (want.len > 0) {
+                self.setToastWith("无法打开输入设备「{s}」（{s}）", .{ want, @errorName(e) });
+            }
+            return;
+        };
+        self.capture_unavailable = false;
+    }
+
+    /// 设置通道的输入源（空名 = “无输入源”）；**无输入源时自动退武装**——
+    /// 否则会出现“R 亮着但录不到”，是最坏的失败方式。
+    pub fn setCaptureDevice(self: *App, ci: usize, name: []const u8) void {
+        if (ci >= self.mixer_channels_state.items.len) return;
+        const mc = &self.mixer_channels_state.items[ci];
+        mc.capture.setDevice(name);
+        if (!mc.capture.isSet()) mc.record_armed = false;
+    }
+
+    /// 设置输入源（设备 + 端口 + 单/双声道）；端口变化也要重开采集。
+    pub fn setCapture(self: *App, ci: usize, name: []const u8, port: u8, stereo: bool) void {
+        if (ci >= self.mixer_channels_state.items.len) return;
+        const mc = &self.mixer_channels_state.items[ci];
+        mc.capture.setDevice(name);
+        mc.capture.port = port;
+        mc.capture.stereo = stereo;
+        if (!mc.capture.isSet()) mc.record_armed = false;
+    }
+
+    /// 起播：满足“全局 ● + 至少一个真武装通道”就进入 `recording`；否则什么也不做。
+    /// 进入后立刻建 take（文件 + 临时样式 + 临时片段）；**建不起来就退回 idle**（不假装在录）。
+    pub fn recordOnTransportStart(self: *App) void {
+        if (self.record_session == .recording) return;
+        if (!self.record_armed) return;
+        var mask: u32 = 0;
+        var n: usize = 0;
+        for (self.mixer_channels_state.items, 0..) |_, ci| {
+            if (ci >= 32) break;
+            if (!self.recordChannelArmed(ci)) continue;
+            mask |= (@as(u32, 1) << @intCast(ci));
+            n += 1;
+        }
+        if (n == 0) return;
+        // 起点 = **当前播放头**：播放中点亮 ● 也要从“此刻”开始，而不是从静止游标
+        self.record_start_step = @max(0, self.recordAnchorStep());
+        self.record_mask = mask;
+        self.beginRecordTake() catch |e| {
+            self.record_mask = 0;
+            self.record_start_step = 0;
+            self.setToastWith("无法开始录音：{s}", .{@errorName(e)});
+            return;
+        };
+        self.record_session = .recording;
+    }
+
+    /// 位置不连续 / 停止 / 暂停：结束本次录音（落盘 + 建样式/片段；太短则丢弃）。
+    pub fn recordOnTransportBreak(self: *App) void {
+        if (self.record_session == .idle) return;
+        self.record_session = .idle;
+        self.record_mask = 0;
+        self.finishRecordTake();
+        self.record_start_step = 0;
+    }
+
+    /// 录音起点：播放中取**直播播放头**（`cursorStepFrac`；BPM 自动化下也准），
+    /// 停止态取静止游标。
+    pub fn recordAnchorStep(self: *const App) i32 {
+        if (self.playing) {
+            const f = self.cursorStepFrac(self.sel.song_mode);
+            return @intFromFloat(@round(f));
+        }
+        return self.playback.cursorStep(self.sel.song_mode);
+    }
+
+    /// 帧数与步数的换算（BPM 取当前文档值；改 BPM 后音频/音符错位是既有性质，见 docs §5）。
+    pub fn framesToSteps(self: *const App, frames: u64, sample_rate: u32) i32 {
+        const sr: f64 = @floatFromInt(@max(sample_rate, 1));
+        const spq: f64 = @floatFromInt(@divTrunc(model.units_per_whole, 4)); // 960 PPQN
+        const bpm: f64 = self.bpm;
+        const steps: f64 = @as(f64, @floatFromInt(frames)) * bpm * spq / (60.0 * sr);
+        return @intFromFloat(@max(1.0, @round(steps)));
+    }
+
+    /// 录音目标轨道：从当前选中轨向下找**第一个在该点为空的轨道**（轨道是无限的，不需要新建）。
+    fn pickRecordTrack(self: *const App, start: i32) i32 {
+        var t: i32 = @max(0, self.sel.track);
+        while (t < 4096) : (t += 1) {
+            var busy = false;
+            for (self.clips.items) |c| {
+                if (c.track != t) continue;
+                if (c.start <= start and start < c.start + c.len) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) return t;
+        }
+        return 0;
+    }
+
+    /// 建 take：`<exe>/data/samples/<工程>_<时间戳>_<通道>.wav` + 临时样式（asset=-1 → 静音）
+    /// + 临时片段（只显示，长度由 `pollRecording` 每帧拉长）。
+    /// 建 take（**每个真武装通道一条**）：`<exe>/data/samples/<工程>_<时间戳>_<通道>.wav`
+    /// + 临时样式（`asset = -1` → 录制期间静音）+ 临时片段（长度由 `pollRecording` 拉长）。
+    /// 同一个写入线程管所有 take（环只读一次，按端口分发）。
+    fn beginRecordTake(self: *App) !void {
+        const io = self.io orelse return error.NoIo;
+        const ring = if (self.engine.capture_ring) |*r| r else return error.NoCaptureStream;
+        const a = self.allocator;
+
+        const dir = try std.fs.path.join(a, &.{ self.dataRoot(), "samples" });
+        defer a.free(dir);
+        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+
+        var stamp_buf: [24]u8 = undefined;
+        const stamp = timefmt.formatStamp(&stamp_buf, timefmt.now(self.io));
+        const proj = self.projectName() orelse "";
+        var proj_buf: [80]u8 = undefined;
+        const proj_s = timefmt.sanitize(&proj_buf, if (proj.len > 0) proj else "未命名工程", 60);
+        const sr: u32 = @intCast(@max(self.params.sample_rate, 1));
+
+        const Pending = struct { ch: usize, path: []u8, name: []u8, lo: u8, span: u8 };
+        var pending: std.ArrayListUnmanaged(Pending) = .empty;
+        var specs: std.ArrayListUnmanaged(record.TakeSpec) = .empty;
+        defer {
+            for (pending.items) |p| {
+                if (p.path.len > 0) a.free(p.path);
+                if (p.name.len > 0) a.free(p.name);
+            }
+            pending.deinit(a);
+            specs.deinit(a);
+        }
+        errdefer for (pending.items) |p| deleteFile(io, p.path);
+
+        // ① 逐通道算文件名（同秒重名 → `_2`、`_3`…），并收集写入线程的 spec
+        for (self.mixer_channels_state.items, 0..) |_, ch| {
+            if (ch >= 32) break;
+            if (!self.recordChannelArmed(ch)) continue;
+            const cap = self.mixer_channels_state.items[ch].capture;
+            var inst_buf: [32]u8 = undefined;
+            var ch_buf: [80]u8 = undefined;
+            const ch_s = timefmt.sanitize(&ch_buf, self.mixer_channels_state.items[ch].displayName(ch, &inst_buf), 32);
+
+            var stem_buf: [192]u8 = undefined;
+            var got: ?[]u8 = null;
+            var stem_len: usize = 0;
+            for (0..99) |k| {
+                stem_len = if (k == 0)
+                    (std.fmt.bufPrint(&stem_buf, "{s}_{s}_{s}", .{ proj_s, stamp, ch_s }) catch return error.NameTooLong).len
+                else
+                    (std.fmt.bufPrint(&stem_buf, "{s}_{s}_{s}_{d}", .{ proj_s, stamp, ch_s, k + 1 }) catch return error.NameTooLong).len;
+                const p = try std.fmt.allocPrint(a, "{s}/{s}.wav", .{ dir, stem_buf[0..stem_len] });
+                if (self.audioStyleFindByPath(p) != null or fileExists(io, p)) {
+                    a.free(p);
+                    continue;
+                }
+                got = p;
+                break;
+            }
+            const path = got orelse return error.NameTooLong;
+            const name = try a.dupe(u8, stem_buf[0..stem_len]);
+            const span: u8 = if (cap.stereo) 2 else 1;
+            try pending.append(a, .{ .ch = ch, .path = path, .name = name, .lo = cap.port, .span = span });
+            try specs.append(a, .{ .path = path, .lo = cap.port, .span = span });
+        }
+        if (specs.items.len == 0) return error.NoArmedChannel;
+
+        // ② 一次性建好所有文件 + 起写入线程（失败时还没建样式/片段，回滚便宜）
+        try self.recorder.start(a, io, ring, specs.items, sr);
+        errdefer {
+            self.recorder.stop();
+            for (pending.items) |p| deleteFile(io, p.path);
+        }
+
+        // ③ 样式 + 片段 + take 记录（**每个 take 一条自己的空轨**）
+        for (pending.items) |*p| {
+            const style_i = self.audioStyleAppend(p.name, p.path, -1, @intCast(p.ch), 1.0, 1.0, 0, .{}, true) orelse return error.OutOfMemory;
+            const track = self.pickRecordTrack(self.record_start_step);
+            try self.clips.append(a, .{
+                .track = track,
+                .start = self.record_start_step,
+                .len = 1,
+                .pattern = 0,
+                .audio_style = @intCast(style_i),
+            });
+            try self.record_takes.append(a, .{
+                .channel = p.ch,
+                .start_step = self.record_start_step,
+                .track = track,
+                .clip = @intCast(self.clips.items.len - 1),
+                .style = @intCast(style_i),
+                // 所有权移交（defer 看到空切片就不再 free）
+                .path = p.path,
+                .name = p.name,
+                .sample_rate = sr,
+            });
+            p.path = &.{};
+            p.name = &.{};
+        }
+    }
+
+    /// 帧末：录音中把**每条**临时片段的长度拉长到“已录帧数对应的步数”。
+    pub fn pollRecording(self: *App) void {
+        if (self.record_takes.items.len == 0) return;
+        const frames = self.recorder.framesWritten();
+        for (self.record_takes.items) |t| {
+            if (t.clip < 0) continue;
+            const ci: usize = @intCast(t.clip);
+            if (ci >= self.clips.items.len) continue;
+            self.clips.items[ci].len = self.framesToSteps(frames, t.sample_rate);
+        }
+    }
+
+    /// 该片段是否是“录制中的临时片段”（播放列表据此画红框、不显示“音频缺失”）
+    pub fn isRecordingClip(self: *const App, clip_i: usize) bool {
+        for (self.record_takes.items) |t| {
+            if (t.clip >= 0 and @as(usize, @intCast(t.clip)) == clip_i) return true;
+        }
+        return false;
+    }
+
+    /// 清空 take 记录（释放 path/name）
+    fn clearRecordTakes(self: *App) void {
+        for (self.record_takes.items) |t| {
+            self.allocator.free(t.path);
+            self.allocator.free(t.name);
+        }
+        self.record_takes.clearRetainingCapacity();
+    }
+
+    /// 落地：停止落盘 → 载入资产 → 定长 → 历史；太短/出错 → **整批**丢弃。
+    /// 为什么整批丢：所有 take 来自同一段输入，留半批只会让人以为“另一条录丢了”。
+    fn finishRecordTake(self: *App) void {
+        if (self.record_takes.items.len == 0) {
+            self.recorder.stop();
+            return;
+        }
+        const io = self.io orelse {
+            self.recorder.stop();
+            self.clearRecordTakes();
+            return;
+        };
+        self.recorder.stop();
+        const frames = self.recorder.framesWritten();
+        const failed = self.recorder.failed();
+
+        var too_short = failed;
+        for (self.record_takes.items) |t| {
+            const min_frames: u64 = @as(u64, t.sample_rate) * 3 / 10; // 0.3 s
+            if (frames < min_frames) too_short = true;
+        }
+        if (too_short) {
+            // 从后往前删（片段/样式下标会随删除前移）
+            var i: usize = self.record_takes.items.len;
+            while (i > 0) {
+                i -= 1;
+                const t = self.record_takes.items[i];
+                if (t.clip >= 0 and @as(usize, @intCast(t.clip)) < self.clips.items.len) {
+                    _ = self.clips.orderedRemove(@intCast(t.clip));
+                }
+                if (t.style >= 0 and @as(usize, @intCast(t.style)) < self.audio_styles.items.len) {
+                    _ = self.removeAudioStyle(@intCast(t.style));
+                }
+                deleteFile(io, t.path);
+            }
+            self.clearRecordTakes();
+            if (failed) {
+                self.setToast("录音写盘失败：已丢弃");
+            } else {
+                self.setToast("录音太短（< 0.3 s）：已丢弃");
+            }
+            return;
+        }
+
+        for (self.record_takes.items) |t| {
+            // 载入资产（干声文件 → 样式可播）
+            if (t.style >= 0 and @as(usize, @intCast(t.style)) < self.audio_styles.items.len) {
+                const si: usize = @intCast(t.style);
+                if (self.loadAudioAsset(t.path)) |ai| {
+                    self.audio_styles.items[si].asset = ai;
+                } else {
+                    self.setToast("录音文件读不回来（样本已保留在 data/samples）");
+                }
+            }
+            if (t.clip >= 0 and @as(usize, @intCast(t.clip)) < self.clips.items.len) {
+                const ci: usize = @intCast(t.clip);
+                self.clips.items[ci].len = self.framesToSteps(frames, t.sample_rate);
+                self.clips.items[ci].trim_len = 0; // 用到素材末尾
+            }
+        }
+        self.clearRecordTakes();
+        self.commitHistory("录音");
     }
 
     /// **播放 / 暂停**（工具栏按钮与空格键的**唯一入口**）。
@@ -14111,6 +14584,7 @@ pub const App = struct {
     pub fn togglePlayback(self: *App) void {
         self.playing = !self.playing;
         if (!self.playing) {
+            self.recordOnTransportBreak(); // 暂停 = 录音结束
             self.params.playing.store(false, .monotonic);
             return;
         }
@@ -14126,6 +14600,8 @@ pub const App = struct {
         self.params.sched_gen.store(self.scheduler.gen, .monotonic);
         // 步积分器同步到起点（与 `jumpPlaybackCursor` 同一处理；见上面注释）
         self.params.play_step.store(@floatFromInt(from), .monotonic);
+        // 起播：满足“全局 ● + 通道真武装”就开录（否则什么也不做）
+        self.recordOnTransportStart();
     }
 
     /// 当前模式（SONG/PAT）的循环区域（与当前游标同坐标；null = 未设置）
@@ -14848,6 +15324,9 @@ pub const App = struct {
     /// 跨起点音符）——与手动跳转同一套语义，声部释放/重触发都正确。
     pub fn tickPlaybackLoop(self: *App) void {
         if (!self.playing) return;
+        // ⚠ **录制中不回跳**（用户拍板 2026-12）：循环区与“内容末尾自动循环”都停摆，
+        // 让播放头一直往前走——不然录到一半就被拽回开头（且录音也跟着断）。
+        if (self.record_session == .recording) return;
         const song_mode = self.sel.song_mode;
         const cur = self.playback.cursorStep(song_mode);
 
@@ -14953,6 +15432,8 @@ pub const App = struct {
     }
 
     pub fn jumpPlaybackCursor(self: *App, step: i32) void {
+        // 位置不连续 = 录音必须结束（用户跳转 / 循环回跳 / 双击片段 / 模式切换都走这里）
+        self.recordOnTransportBreak();
         if (self.sel.song_mode) {
             self.playback.song_step = step;
         } else {
@@ -15124,6 +15605,8 @@ pub const App = struct {
     /// 发布顺序：软标志 → gen 递增 + 发布 → **最后**入队事件（音频回调若落在
     /// “新事件已入队、新代未发布”的窗口会把它们当旧代作废——整段丢失）。
     fn seamlessSwitchPlayback(self: *App, target: i32) void {
+        // 模式切换（保位）也算“换了一个播放域”→ 录音结束（docs/recording.md §4）
+        self.recordOnTransportBreak();
         const new_mode = self.sel.song_mode;
         if (new_mode) {
             self.playback.song_step = target;
@@ -18470,6 +18953,11 @@ test "app: menuIsOpen——每种菜单都必须计入（漏项会穿透下层�
     app.mixer_win.ctx_vol = 0;
     try std.testing.expect(app.menuIsOpen());
     app.mixer_win.ctx_vol = null;
+
+    // 混音台右区「输入源」下拉（菜单会画出面板外 → 不遮就会“点菜单 = 点到下面的效果行”）
+    app.mixer_win.capture_menu = 0;
+    try std.testing.expect(app.menuIsOpen());
+    app.mixer_win.capture_menu = null;
 
     // 自动化链接窗口的行内右键菜单
     app.auto_win.ctx_row = 0;
@@ -25273,6 +25761,298 @@ test "app: 起播把步积分器同步到起点（修“停止后再播放游标
     try std.testing.expect(!app.playing);
     try std.testing.expect(!app.params.playing.load(.monotonic));
     try std.testing.expectEqual(@as(f32, 480), app.params.play_step.load(.monotonic));
+}
+
+/// 录音相关测试的公共前置：io / 采样率 / 采集环 / dataRoot。
+/// 只选输入源、**不武装**（测试各自决定何时武装）——引擎不真开设备，环由测试直接喂。
+fn testRecordSetup(app: *App, alloc: std.mem.Allocator) !void {
+    app.attachIo(port_io.blocking()); // testing.io 是 mock：后台线程里写文件会炸，用真实阻塞 io
+    app.setDataRoot("tmp/record_test");
+    std.Io.Dir.cwd().createDirPath(port_io.blocking(), "tmp/record_test") catch {};
+    app.params.sample_rate = 48000;
+    app.engine.capture_ring = try audio.CaptureRing.init(alloc, 48000, app.engine.capture_channels);
+    app.engine.capture_active = true;
+    app.mixer_channels_state.items[1].capture.setDevice("麦克风");
+}
+
+test "app: 录音——起播落盘、停止后建样式与片段；太短则丢弃" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+    app.playback.song_step = 0;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+
+    // ① 太短：喂 0.1 s → 停止后被丢弃（不留样式/片段）
+    _ = app.toggleRecordArm(1);
+    app.record_armed = true;
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    try std.testing.expectEqual(@as(usize, 1), app.record_takes.items.len);
+    {
+        var fake: [4800 * 2]f32 = @splat(0.25);
+        app.engine.capture_ring.?.write(&fake);
+    }
+    app.togglePlayback(); // 暂停 → 落地
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+    try std.testing.expectEqual(@as(usize, 0), app.record_takes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.audio_styles.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.clips.items.len);
+
+    // ② 正常：喂 1 s（48k）→ 停止后得到样式 + 片段，文件是合法 WAV
+    app.togglePlayback(); // 再起播
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    {
+        var chunk: [4800 * 2]f32 = @splat(0.25);
+        for (0..10) |_| app.engine.capture_ring.?.write(&chunk);
+    }
+    app.togglePlayback(); // 暂停 → 落地
+    try std.testing.expectEqual(@as(usize, 1), app.audio_styles.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.clips.items.len);
+    const st = app.audio_styles.items[0];
+    try std.testing.expect(app.clips.items[0].audio_style == 0);
+    try std.testing.expectEqual(@as(i32, 1), st.channel); // 干声回放到录制通道
+    try std.testing.expect(st.asset >= 0); // 资产已载入 → 可播
+    try std.testing.expect(std.mem.endsWith(u8, st.path, ".wav"));
+    // 48000 帧 @120 BPM × 960 PPQN / 60 s = 1920 步
+    try std.testing.expectEqual(@as(i32, 1920), app.clips.items[0].len);
+    const data = try std.Io.Dir.cwd().readFileAlloc(port_io.blocking(), st.path, alloc, .unlimited);
+    defer alloc.free(data);
+    try std.testing.expect(data.len >= 12);
+    try std.testing.expectEqualStrings("RIFF", data[0..4]);
+    try std.testing.expectEqualStrings("WAVE", data[8..12]);
+    std.Io.Dir.cwd().deleteFile(std.testing.io, st.path) catch {};
+}
+
+test "app: 播放中点亮 ● 直接起录（起点 = 当前播放头）" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+    app.playback.song_step = 0;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+    _ = app.toggleRecordArm(1);
+
+    // 先起播（此时 ● 未亮 → 不录）
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+
+    // 播放头跑到 480 步（模拟已经播了一段）
+    app.params.play_step.store(480, .monotonic);
+
+    // 这时点亮 ● → **立刻开录**，起点 = 当前播放头（不是静止游标 0）
+    app.record_armed = true;
+    app.recordOnTransportStart();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    try std.testing.expectEqual(@as(i32, 480), app.record_start_step);
+    try std.testing.expectEqual(@as(i32, 480), app.clips.items[0].start);
+}
+
+test "app: 录音武装——同设备不同端口可并行；端口重叠 / 不同设备被拒" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(4);
+
+    app.setCapture(1, "接口", 0, false); // 输入 1（单声道）
+    app.setCapture(2, "接口", 1, false); // 输入 2
+    app.setCapture(3, "接口", 0, true); // 输入 1+2（与 ch1 重叠）
+    try std.testing.expect(app.recordArmBlockedReason(1) == null);
+    _ = app.toggleRecordArm(1);
+    // 不同端口 → 可以同时武装
+    try std.testing.expect(app.recordArmBlockedReason(2) == null);
+    _ = app.toggleRecordArm(2);
+    try std.testing.expectEqual(@as(usize, 2), app.armedRecordChannelCount());
+    // 重叠端口 → 拒绝
+    try std.testing.expect(app.recordArmBlockedReason(3) != null);
+    try std.testing.expect(!app.toggleRecordArm(3));
+    // 不同设备 → 拒绝
+    app.setCapture(3, "另一台声卡", 5, false);
+    try std.testing.expect(app.recordArmBlockedReason(3) != null);
+
+    // 退武装后释放端口：两条都退掉 → ch3 的 1+2 不再重叠
+    app.mixer_channels_state.items[1].record_armed = false;
+    app.mixer_channels_state.items[2].record_armed = false;
+    app.setCapture(3, "接口", 0, true);
+    try std.testing.expect(app.recordArmBlockedReason(3) == null);
+}
+
+test "app: 多通道录音——两条 armed 通道各得一份 take（不同端口）" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(3);
+    app.sel.song_mode = true;
+    app.playback.song_step = 0;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+    app.setCapture(1, "麦克风", 0, false);
+    app.setCapture(2, "麦克风", 1, false);
+    _ = app.toggleRecordArm(1);
+    _ = app.toggleRecordArm(2);
+    app.record_armed = true;
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    try std.testing.expectEqual(@as(usize, 2), app.record_takes.items.len);
+    // 两条 take 必须落在**不同轨道**（不然两段重叠在一起）
+    try std.testing.expect(app.record_takes.items[0].track != app.record_takes.items[1].track);
+
+    // 喂 1 s 的双通道数据（环是 2 声道：L/R 各自有值）
+    {
+        var chunk: [4800 * 2]f32 = undefined;
+        for (0..4800) |i| {
+            chunk[i * 2] = 0.5;
+            chunk[i * 2 + 1] = -0.5;
+        }
+        for (0..10) |_| app.engine.capture_ring.?.write(&chunk);
+    }
+    app.togglePlayback(); // 暂停 → 落地
+    try std.testing.expectEqual(@as(usize, 2), app.audio_styles.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.clips.items.len);
+    try std.testing.expectEqual(@as(i32, 1), app.audio_styles.items[0].channel);
+    try std.testing.expectEqual(@as(i32, 2), app.audio_styles.items[1].channel);
+    for (app.audio_styles.items) |st| {
+        try std.testing.expect(st.asset >= 0);
+        std.Io.Dir.cwd().deleteFile(port_io.blocking(), st.path) catch {};
+    }
+}
+
+test "app: 录音状态机——武装 + 起播 → recording；停止/暂停 → idle" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+    app.playback.song_step = 480;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+
+    // ① 已选好输入源（setup）→ 可武装，且只算一个真武装通道
+    try std.testing.expect(app.toggleRecordArm(1));
+    try std.testing.expectEqual(@as(usize, 1), app.armedRecordChannelCount());
+
+    // ③ 全局 ● 没亮 → 起播不录
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+    app.togglePlayback(); // 暂停
+
+    // ④ 点亮 ● 再起播 → recording；起点 = 游标，掩码 = 只有 ch1
+    app.record_armed = true;
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    try std.testing.expectEqual(@as(i32, 480), app.record_start_step);
+    try std.testing.expectEqual(@as(u32, 1 << 1), app.record_mask);
+
+    // ⑤ 暂停 → idle（掩码/起点清空）
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+    try std.testing.expectEqual(@as(u32, 0), app.record_mask);
+    try std.testing.expectEqual(@as(i32, 0), app.record_start_step);
+}
+
+test "app: 录音状态机——没有武装通道时起播不进入录音" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+    app.record_armed = true; // 全局 ● 亮着，但没人武装（setup 只选输入源、不武装）
+    app.togglePlayback();
+    try std.testing.expectEqual(@as(usize, 0), app.armedRecordChannelCount());
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+}
+
+test "app: 录音状态机——跳转 / 停止都会打断录音；录制中不回跳" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+    _ = app.toggleRecordArm(1);
+    app.record_armed = true;
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+
+    // ① 用户跳转（标尺拖动 / 双击片段 / 模式切换都走 jumpPlaybackCursor）
+    app.jumpPlaybackCursor(96);
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+
+    // ② **录制中不回跳**（用户拍板 2026-12）：游标推到循环区右缘也不回跳、录音不断
+    app.playing = true;
+    app.setLoopRegion(0, 96);
+    app.playback.song_step = 96;
+    app.recordOnTransportStart();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    app.tickPlaybackLoop();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session); // 仍在录
+    try std.testing.expectEqual(@as(i32, 96), app.playback.song_step); // 没有被拽回 0
+    try std.testing.expectEqual(@as(i32, 96), app.record_start_step); // 起点 = 起录时的播放头
+
+    // ③ 停止
+    app.recordOnTransportStart();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    app.stopPlayback();
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+}
+
+test "app: 输入源——CaptureSource 截断/清空；清空后自动退武装" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+
+    // 定长存储：超长设备名截断到 64 字节，不越界
+    var cs = CaptureSource{};
+    try std.testing.expect(!cs.isSet());
+    var long_buf: [200]u8 = @splat('X');
+    cs.setDevice(&long_buf);
+    try std.testing.expectEqual(@as(usize, 64), cs.deviceName().len);
+    try std.testing.expect(cs.isSet());
+    cs.setDevice("");
+    try std.testing.expect(!cs.isSet());
+
+    // 选好输入源 → 可武装；清掉输入源 → **自动退武装**（不允许“R 亮着但录不到”）
+    app.setCaptureDevice(1, "麦克风");
+    try std.testing.expect(app.mixer_channels_state.items[1].capture.isSet());
+    try std.testing.expect(app.toggleRecordArm(1));
+    try std.testing.expect(app.mixer_channels_state.items[1].record_armed);
+    try std.testing.expectEqual(@as(usize, 1), app.armedRecordChannelCount());
+
+    app.setCaptureDevice(1, "");
+    try std.testing.expect(!app.mixer_channels_state.items[1].record_armed);
+    try std.testing.expectEqual(@as(usize, 0), app.armedRecordChannelCount());
 }
 
 test "app: tempo 自动化——文档 BPM 不被污染 / 极点平滑 / 导出时长按曲线积分" {
