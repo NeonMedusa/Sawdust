@@ -83,6 +83,9 @@ const Lane = struct {
 - **导入**：CC 事件 → lane（每个事件一点 + `hold`），round-trip 只保证“采样点一致”，不保证曲线形状。
 - **内部永不量化**：量化只发生在这两个出口。
 
+> **CC 作为“调制源”的完整模型**（参数 / 源 / 映射三层，三引擎分工，16 通道分组）
+> 见 [`midi-cc-model.md`](midi-cc-model.md)（设计稿，**未实现**）。
+
 ## 七、目标定义（target）与归属
 
 `target` 必须是**稳定 id**（不是名字），否则改名/重载插件后 lane 对不上：
@@ -279,6 +282,8 @@ lane_core（view_lane.zig 内）
 ### 11.3 迁移步骤（当前进度）
 
 1. ✅ 命名改为 `CC7 · 通道音量` / `CC10 · 通道声像`（枚举 `cc7_volume` / `cc10_pan`）；
+   > **后来改名**：现在枚举叫 `mixer_vol` / `mixer_pan`（乐器级是 `inst_vol` / `inst_pan`），
+   > 行名也不再带 CC 号（CC 是“可选的绑定”，不是身份）。
 2. ✅ 播放列表行头列改成 **lane 列表**（主音量 / 通道1 音量 / 通道2 音量…），与钢琴窗同款；
 3. ⬜ 求值改为**按片段实例**（游标处找出覆盖它的实例 → 局部步求值 → 后开始者生效）；
 4. ⬜ 将来：CC 事件并入 `Snapshot.lanes`，音频线程按事件生效（与音符同一条路径）；
@@ -383,7 +388,7 @@ Target  { kind, idx }               // .cc(号) .mixer_vol(ch) .mixer_pan(ch) .m
 | 钢琴窗 `+ MIDI CC` 弹窗（#1/#7/#10/#11/#64/…） | **不做**（随钢琴窗 CC lane 一并删除） |
 | 钢琴窗 envelope 曲线视图、单位切换、键入数值 | **已删除**（这套 UI 现在**只在播放列表**存在） |
 | “开关型 CC 默认 hold” | 随 CC 目标一起搁置；若将来支持 CC 目标再恢复 |
-| `Target` 里的 `cc7_volume / cc10_pan` | 枚举值暂留作**将来 MIDI 导出的映射占位**，UI 不再出现 |
+| ~~`Target` 里的 `cc7_volume / cc10_pan`~~ | **已改名**：现在是 `mixer_vol` / `mixer_pan`（乐器级 `inst_vol` / `inst_pan`）；UI 里一律叫“音量 / 声像”，CC 号只在**绑定关系**里出现，不再当枚举名 |
 
 > 见 §11.20（定稿结论）与 §11.21（音频侧求值已落地）——可以认为本节是“UI 侧”的同一份定稿。
 
@@ -634,7 +639,8 @@ p.curve = clamp(valueOfYRaw(mouse_y) + grab_value − mid_lin, −1, 1)
 - `MixerChannel` 新增 **`uid: u32`**（0 = 未分配，惰性分配），`move` 只是数组元素交换 → uid 自动跟着走；
 - `Target{ kind, uid }`：`kind ∈ {mixer_vol, mixer_pan, master_vol, tempo, cc}`；混音台目标的 `uid` 即通道稳定 id（**不是**下标）；
 - `Binding{ curve_id, target }` 存在时，**所有界面文案都用 `curve.name`**；
-- `Curve.display_unit` 在**创建时**按目标类型初始化（音量 → `dB`/百分比、声像 → `PAN`），之后用户切换即固定。
+  - `Curve.display_unit` 在**创建时**按目标类型初始化（音量 → 百分比、声像 → `PAN`），之后用户切换即固定。
+    （历史：当时还有 `dB` 单位，**v13 已删**——推子的 dB 仍是独立文本输入 `formatDb`/`parseDb`。）
 
 ### 11.23 S2a 进度（数据模型换血，第一步已落地）
 
