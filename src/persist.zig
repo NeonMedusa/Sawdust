@@ -583,6 +583,10 @@ pub const Settings = struct {
     audio_backend: i32 = 0,
     /// 音频输出设备名（"" = 系统默认）
     audio_device: []const u8 = "",
+    /// 请求 WASAPI 独占模式（仅 Windows；打开失败引擎自动回退共享，见 `audio.ExclusiveFallback`）
+    audio_exclusive: bool = false,
+    /// 请求每周期帧数（0 = 设备/后端默认；合法范围见 `audio_pref.sanitizeBuffer`）
+    audio_buffer_frames: i32 = 0,
     /// 自选字体文件路径（"" = 自动探测：fontconfig → 系统名单 → data/fonts/）
     font_path: []const u8 = "",
     /// **节拍器开关**（§11.48.5：监听信号；不进工程存档，只存这里）
@@ -625,6 +629,8 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
         .ui_scale = 1.5,
         .audio_backend = 2,
         .audio_device = "USB Audio",
+        .audio_exclusive = true,
+        .audio_buffer_frames = 256,
         .font_path = "C:\\Fonts\\mi.ttf",
     });
     defer allocator.free(json);
@@ -638,6 +644,8 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
     try std.testing.expectEqual(@as(f32, 1.5), parsed.value.ui_scale);
     try std.testing.expectEqual(@as(i32, 2), parsed.value.audio_backend);
     try std.testing.expectEqualStrings("USB Audio", parsed.value.audio_device);
+    try std.testing.expect(parsed.value.audio_exclusive);
+    try std.testing.expectEqual(@as(i32, 256), parsed.value.audio_buffer_frames);
     try std.testing.expectEqualStrings("C:\\Fonts\\mi.ttf", parsed.value.font_path);
 
     // 未知字段忽略；缺字段 → 默认值（老 settings.json 照旧能读）
@@ -647,6 +655,8 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
     try std.testing.expect(parsed2.value.ui_scale_auto);
     try std.testing.expectEqual(@as(f32, 1.0), parsed2.value.ui_scale);
     try std.testing.expectEqual(@as(i32, 0), parsed2.value.audio_backend);
+    try std.testing.expect(!parsed2.value.audio_exclusive); // 老 settings.json 没有的字段 → 默认共享
+    try std.testing.expectEqual(@as(i32, 0), parsed2.value.audio_buffer_frames);
     try std.testing.expectEqualStrings("", parsed2.value.font_path);
     try std.testing.expect(!parsed2.value.open_last);
     try std.testing.expectEqualStrings("", parsed2.value.last_project);

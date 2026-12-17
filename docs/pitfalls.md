@@ -1101,7 +1101,7 @@ FFT 幅度未归一化时，任意信号都不会恰好“满刻度”：大幅�
 
 ### 实时回调的约束
 
-`dataCallback` 运行在**实时线程**：
+`onSinkBlock`（原 `dataCallback`，经 `AudioSink` 进来）运行在**实时线程**：
 - ✗ 不能分配内存、不能加锁、不能阻塞；
 - ✓ 参数用 `std.atomic.Value` 传递；状态（播放位置）用原子变量回传。
 
@@ -1109,6 +1109,15 @@ FFT 幅度未归一化时，任意信号都不会恰好“满刻度”：大幅�
 
 Windows 上会打印大量 `SarMMDeviceEnumerator` / `mmwrapper.cpp` 日志——
 **这是音频驱动（不是 miniaudio）的输出**，属正常现象。
+
+### miniaudio：独占模式失败**不会**自动回退共享
+
+WASAPI 独占 `IsFormatSupported(EXCLUSIVE)` 不给过 → `ma_device_init` 返回
+`MA_SHARE_MODE_NOT_SUPPORTED`（被别的程序独占 → `MA_ACCESS_DENIED` / `MA_BUSY`），
+**miniaudio 不会自己改用共享重开**。回退必须由调用方做：`Engine.startDeviceOn` 独占失败 →
+记 `exclusive_fallback`（原因分 denied / unsupported / failed）→ 用共享再 `tryOpen` 一次；
+共享也失败才向上抛。另：独占**只对 playback** 设 `playback.shareMode`（capture 保持共享），
+实际生效参数读 `dev.playback.internalPeriodSizeInFrames` / `internalPeriods`（两份平台绑定里都有）。
 
 ### `bufPrint` 不能自别名（“@memcpy arguments alias” panic）
 

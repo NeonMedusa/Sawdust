@@ -7,7 +7,9 @@
 
 ### 输出设备
 
-`audio_pref.zig` 保存两项：后端（自动 / PulseAudio / ALSA / JACK）与播放设备名称。
+`audio_pref.zig` 保存后端（自动 / PulseAudio / ALSA / JACK）、播放设备名称、
+是否请求 WASAPI 独占（`audio_exclusive`）与每周期帧数（`audio_buffer_frames`，
+0 = 设备/后端默认，上限 4096）。
 名称而非 `ma_device_id` 是持久化键：后者是后端私有二进制联合体，驱动更新、重插设备
 和重启后都不保证稳定。
 
@@ -17,15 +19,34 @@
 2. 找到同名设备 → 用本次 context 枚举到的 ID 初始化；
 3. 找不到 → 记录诊断并安全回退系统默认。
 
-**设备切换立即生效**（同一后端内）：`Engine.switchPlaybackDevice(name)` 会停掉旧
-`ma_device` → 用新 `pDeviceID` 重建 → 启动，**锁定当前采样率**（`config.sampleRate =
+**设备切换立即生效**（同一后端内）：`Engine.switchPlaybackDevice(name, exclusive, buffer_frames)`
+会停掉旧 sink → 用新 `pDeviceID`（及新独占/缓冲请求）重建 → 启动，**锁定当前采样率**（`config.sampleRate =
 当前值`，由后端重采样）——这样插件实例、效果器缓冲、帧↔步换算全部不用重建。
-切换失败（设备被占、不支持当前采样率、启动失败）会**自动回滚到原设备**并弹提示；
+切换失败（设备被占、不支持当前采样率、启动失败）会**自动回滚到原设备（连同原独占/缓冲请求）**并弹提示；
 新设备给不出同一采样率时**不会默默换**（音高/速度会整体跑偏）。
 导出进行中不切（设备已被独占停用），`pending` 保留到导出结束。
 
 **后端切换仍需重启**：换后端 = 重建 `ma_context`，影响面比设备大得多，暂不做热切换。
 设备列表在**打开设置页时重新枚举**（运行中新插的设备能立刻看到）。
+
+### 低延迟（AudioSink / 独占 / 缓冲帧数 / 往返延迟实测）
+
+- **`AudioSink`**（`src/audio_sink.zig`）：`Engine` 只通过这一层碰设备
+  （`init / start / stop / sampleRate / framesPlayed / state / info / deinit`），
+  `MiniaudioSink`（`audio.zig`）是现有实现，`FakeSink` 契约测试不碰声卡。
+  将来换 WDM-KS / ASIO 只改设备层。
+- **独占模式**（仅 Windows WASAPI；`audio_pref.exclusive_supported`）：`config.playback.shareMode =
+  exclusive`，只作用于输出（采集保持共享）。miniaudio 独占失败**不会自己回退**，由引擎
+  `startDeviceOn` 用共享模式重开并把原因记在 `Engine.exclusiveFallback()`
+  （`denied` = 被占用/无权，`unsupported` = 设备不支持独占，`failed` = 其他失败）；
+  设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
+- **每周期帧数**：`periodSizeInFrames`（预设 默认 / 64 / 128 / 256 / 512 / 1024）。
+  共享模式下客户端周期受引擎混音周期限制——设置页「实际（共享/独占）：N 帧/周期 × K 周期 =
+  … ≈ X ms @ sr」直接读 `Engine.outputInfo()`（sink `info()`：`internalPeriodSizeInFrames` /
+  `internalPeriods` / `playback.shareMode`）；请求值与实际不同会给一行说明。
+- **往返延迟实测**（`src/latency_ping.zig`，`LatencyPing`）：输出打 6 下短脉冲，输入端口 0 找回，
+  取中位数并报波动（`spread`）；失败原因 `no_signal` / `clicks_missing` / `unstable`。
+  设置页「测量往返延迟」需要先开输入源（duplex）；实时线程只做无锁状态机 + 逐采样比较。
 
 ### 导出
 
@@ -82,7 +103,8 @@ WAV 渲染完成、只是最后的 FFmpeg 编码失败时：**保留整整渲好
 ## 调用方契约
 
 - `audio_pref.load()` 必须早于 `Engine.init()`；设置页只调用 `requestBackend` /
-  `requestDevice`，由主循环帧末落盘；
+  `requestDevice` / `requestExclusive` / `requestBufferFrames`，由主循环帧末落盘
+  （同后端内设备/独占/缓冲由 `switchPlaybackDevice` 立即重开生效，后端变更重启生效）；
 - 调用 `App.exportAudioBegin()` 的路径必须来自 `audio_export.targetPath()`，以保证扩展
   名与编码格式一致；
 - 发布版本若要承诺“零外部依赖的 MP3/FLAC/OGG”，必须替换 FFmpeg 适配层为随程序分发
@@ -90,7 +112,11 @@ WAV 渲染完成、只是最后的 FFmpeg 编码失败时：**保留整整渲好
 
 ## 测试清单
 
-- `audio_pref`：旧版仅后端数字配置可读；新版设备名配置可读；
+- `audio_pref`：设置值 ↔ 后端 / 设备名称 / 独占 / 缓冲帧数（含截断、非法缓冲值归 0）；
+- `audio_sink`：`DeviceInfo` 缓冲帧数/毫秒换算；`AudioSink` 接口契约（`FakeSink`）；
+- `latency_ping`：已知延迟回环 → 中位数 = 延迟、波动 0；块大小与周期大小无关；无信号 → `no_signal`；
+  抖动 → `unstable`；运行中拒绝二次开始、取消无结果；
+- `persist`：`audio_exclusive` / `audio_buffer_frames` JSON 往返，老文件缺字段回默认；
 - `audio_export`：格式扩展名、扩展名替换；有 FFmpeg 时实际生成 MP3 / FLAC / OGG；
 - 手测：选择非默认输出设备后重启，确认 `Engine` 使用该设备；拔掉已保存设备后重启，
   确认回退系统默认；

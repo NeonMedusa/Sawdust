@@ -1,6 +1,6 @@
 # 录音（输入源 → 监听 → 录制）——设计文档
 
-> 状态：**设计定稿**（2026-12）。实现分 Step 1 / 2 / 3，分支 `feat/recording`（从 `main` 的 `f090a7e` 开）。
+> 状态：**Step 1–6 已落地**（2026-12），分支 `feat/recording`（从 `main` 的 `f090a7e` 开）。
 > 相关：[`audio-output-export.md`](audio-output-export.md)（输出后端与设备）、
 > [`save-format.md`](save-format.md)（字段登记纪律）、[`automation.md`](automation.md)（参数/自动化）、
 > [`pitfalls.md`](pitfalls.md)（音频线程纪律）。
@@ -138,6 +138,32 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
 - **状态栏常显**：`输入 <设备名> · 采 N.Ns`（开着采集才显示）——这是“duplex 到底建没建起来”的唯一可见证据，
   实机验证先看它。
 
+## 5.6 低延迟与往返延迟实测（Step 6 前置 + Step 6）
+
+- **`AudioSink`**（`src/audio_sink.zig`）：`Engine` 只通过这一层碰设备——`init / start / stop / sampleRate /
+  framesPlayed / state / info / deinit`。`MiniaudioSink`（`audio.zig`）是现有实现；`FakeSink` 契约测试不碰声卡。
+  音频回调 `onSinkBlock`：采集 → `renderBlock` → 延迟测量（空闲时只是一次原子读）。
+- **独占模式**（Windows WASAPI；`audio_pref.exclusive_supported`）：`config.playback.shareMode = exclusive`，
+  只作用于**输出**（采集保持共享——很多麦克风驱动不支持独占）。miniaudio **不会**自己回退共享 →
+  引擎 `startDeviceOn` 独占失败后自动用共享重开：`ACCESS_DENIED / BUSY → denied`、
+  `SHARE_MODE_NOT_SUPPORTED → unsupported`、其余 → `failed`，原因存 `Engine.exclusiveFallback()`；
+  设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
+- **每周期帧数**：`audio_pref.buffer_options = {0(默认), 64, 128, 256, 512, 1024}`（手改 settings.json 上限 4096），
+  作为 `ma_device_config.periodSizeInFrames` 传入。共享模式下周期受引擎混音周期限制，**实际值**以 `DeviceInfo` 为准。
+- **实际延迟显示**：`Engine.outputInfo()` = `{ sample_rate, period_frames(= internalPeriodSizeInFrames),
+  periods(= internalPeriods), exclusive(= playback.shareMode == exclusive) }`；缓冲 = `period_frames × periods` 帧，
+  毫秒 = `audio_sink.bufferLatencyMs(frames, sr)`。请求周期与设备实际不相等时设置页给一行说明。
+- **往返延迟实测**（`src/latency_ping.zig`，`LatencyPing`）：先空一个间隔量输入底噪，再发 6 个 7 帧三角脉冲
+  （`{0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25}`，中心是时间基准；间隔 `max(4096, sr×0.3)` 帧，约 2 秒），
+  输入端口 0 在每个间隔里找最响点；门限 `max(0.004, 6×底噪)`。各次延迟排序取中位数（偶数个取中间两个平均），
+  `spread = max − min`；`found < max(2, ⌈sent/2⌉) → clicks_missing`、`spread > 8 → unstable`、没听到回波 → `no_signal`。
+  实时线程只做逐采样比较 + 叠脉冲；开始 / 取消 / 收结果是无锁状态机（`phase: idle / armed / running / finished`）。
+  设置页「测量往返延迟」需先开输入源（duplex）；重开设备 / 换采集时测量作废。
+- **设置与生效**：`settings.json` 的 `audio_exclusive` / `audio_buffer_frames`；同后端内改设备 / 独占 / 缓冲帧数
+  **立即生效**（`Engine.switchPlaybackDevice(name, exclusive, buffer_frames)` 重开设备；失败连同原独占/缓冲请求回滚）；
+  改后端仍需重启。
+- **仍不做**：WDM-KS / ASIO 后端；按实测值自动补偿录音偏移（§0 已列）；插件延迟补偿（PDC）。
+
 ## 6. 文件与命名
 
 - 目录：`<exe 同目录>/data/samples/`（代码里既有约定，见锚点表测试；**不要**发明 `recorded/`）。
@@ -211,8 +237,8 @@ pub const SavedCapture = struct {
 | **Step 3** ✅ | `ma_device` 改 duplex（playback ↔ duplex）+ `CaptureRing`（SPSC 环，8 秒）+ `params.capture_head/capture_dropped` + `pollCaptureDevice` + 状态栏采集指示 | 状态栏“输入 X · 采 N.Ns”随说话增长 |
 | **Step 4** ✅ | 干声录制落盘：`record.Recorder`（写入线程）+ `timefmt`（本地时间戳）+ `beginRecordTake/finishRecordTake/pollRecording` + 播放列表红框增长片段 + `<0.3 s` 丢弃 + 2 条回归测试 | 录一段 → 样式栏出现 take、片段可回放 |
 | **Step 5** ✅ | 多通道同时录（每通道一条 take / 文件 / 片段，各自端口）；环改 **N 声道**（= 设备端口数）；下拉可选 `输入 1 / 输入 2 / 输入 1+2`；武装时拒绝端口重叠与不同设备；存档字段 `SavedCapture` + 守门测试 | 两通道并行 + 存档往返 |
-| **Step 6**（另开分支） | 低延迟：`独占模式` / `缓冲帧数` / 实测延迟显示 + 失败回退；之后才是 WDM-KS | 实测往返延迟曲线 |
-| **Step 6 前置** | `Engine` 抽一层 `AudioSink`（`init / start / stop / sampleRate / framesPlayed`）——现在 `Engine` 直接摸 `ma_device` 字段，不抽这层换不了后端 | 编译期即可验证 |
+| **Step 6 前置** ✅ | `Engine` 抽一层 `AudioSink`（`audio_sink.zig`：`init / start / stop / sampleRate / framesPlayed / state / info / deinit`；`MiniaudioSink` 实现 + `FakeSink` 契约测试）——`Engine` 不再直接摸 `ma_device` 字段 | `zig build test`（audio_sink 契约测试） |
+| **Step 6** ✅ | 低延迟：`独占模式`（WASAPI，失败自动回退共享 + 原因提示）/ `缓冲帧数`（预设档）/ `实际延迟显示`（`DeviceInfo`）/ `实测往返延迟`（`latency_ping.zig`）+ 设置持久化（见 §5.6） | 设置页改独占/缓冲 → “实际…”行随 `DeviceInfo` 变；接回环点「测量往返延迟」→ 显示中位数 ms（无回环 → `no_signal` 文案）。之后才是 WDM-KS |
 
 ## 11. 手工回归清单（每步完成都要过一遍）
 
