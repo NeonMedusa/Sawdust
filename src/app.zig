@@ -2213,6 +2213,10 @@ pub const SettingsDraft = struct {
     audio_backend: audio_pref.Backend = .auto,
     audio_device: [audio_pref.device_name_cap]u8 = @splat(0),
     audio_device_len: usize = 0,
+    /// 低延迟：请求独占模式（Windows WASAPI；失败引擎自动回退共享）
+    audio_exclusive: bool = false,
+    /// 低延迟：请求每周期帧数（0 = 设备/后端默认）
+    audio_buffer_frames: u32 = 0,
 
     pub fn audioDevice(self: *const SettingsDraft) []const u8 {
         return self.audio_device[0..self.audio_device_len];
