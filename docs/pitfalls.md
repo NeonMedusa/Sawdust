@@ -402,7 +402,7 @@ util.drawCursor(...);
 #include "miniaudio.h"
 ```
 Zig 侧用**预生成的绑定** import（`src/c/*.zig`，Zig 0.17 已删 `@cImport`），
-`build.zig` 里再 `addIncludePath` + `addCSourceFile`（见仓库根 `contributing.md` §0「引入第三方 C 库」）。
+`build.zig` 里再 `addIncludePath` + `addCSourceFile`（见仓库根 `contributing.md` §1「引入第三方 C 库」）。
 
 ### 测试不要用“假指针”绕过依赖
 

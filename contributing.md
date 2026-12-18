@@ -1,22 +1,38 @@
-# 参与开发：环境与构建、设计检查、代码纪律、存档自检、发版清单
+# 参与开发：环境与构建、设计检查、代码纪律、存档自检
 
-> 面向第一次提交 PR 的人。**先读这一页，再动代码。**
-> ⚠ **动手前先读 [`CLA.md`](CLA.md)（贡献者许可协议）**：提交贡献即视为接受——
-> 你保留著作权，但授权维护者**未来按任何 OSI 批准的开源许可（可能更严格如未来版本的 AGPL，也可能更宽松如 MIT）重新发布**
-> （承诺：贡献始终至少在一个 OSI 批准的开源许可下可用）。
-> **每次提 PR 时，建议在 PR 描述里留一句「我已阅读并接受 CLA.md」**——不写也视为接受
-> （提交即视为接受，见 CLA §1），但留一句能让“谁在何时接受”在 GitHub 上有明确记录。
-> 存档的硬规则在 [`save-format.md`](docs/save-format.md)；踩坑记录在 [`pitfalls.md`](docs/pitfalls.md)
-> （那份是**给 AI 看的高密度清单**，人类逐行读性价比低，需要时全文搜即可）；
-> 各功能的设计取舍在 `docs/` 下各自的文档里。
+## 0. 先读：来源与许可红线
 
-## 0. 环境与构建
+面向第一次提交 PR 的人——**先读这一节，再动代码**。提 PR 前请确认你的提交满足这几条（不满足的 PR 不会被合并）：
+
+- **只在 Gitee 提 PR；强烈建议单人 PR**：本项目只在 Gitee 接收 Pull Request（GitHub 仅为镜像，
+  请不要在那里提 PR / issue）。推荐一个 PR 只由一位作者提交（PR 内所有 commit 作者 = PR 提交者本人）；
+  多人协作 PR 也可接受，但 **PR 内每一位 commit 作者都必须已在 Gitee 签署 CLA**（否则不能合并）——
+  未签的作者请先到 CLA 签署页签署。
+- **CLA**：先读 [`CLA.md`](CLA.md)（贡献者许可协议）。在 Gitee 提 PR 前按页面提示完成 CLA 签署——
+  **未签署不会合并**。你保留著作权，但授权维护者按**任何许可证条款**（包括开源与专有/商业许可，
+  见 CLA §3）重新发布 Sawdust。建议每次 PR 在描述或评论里留一句「我已阅读并接受 CLA.md」作为兜底
+  记录（Gitee 签署记录是主要依据；不写也视为已接受，见 CLA 文末）。
+- **第三方代码只收 Public Domain / MIT**：Public Domain（含 CC0 / MIT-0）与 MIT 可以进；
+  **其它（BSD / Apache-2.0 / 任何 copyleft / 专有 SDK）一律不收**——它们会带来额外义务，
+  或把项目锁死在某个许可上、挡掉将来的再许可自由。**引入前先开 issue 讨论**（是否值得引入、
+  放成 submodule 还是直接进 `libs/`、许可证是否可收）；收录后按 §1 登记到
+  [`THIRD_PARTY.md`](THIRD_PARTY.md) 并把许可证原文放进 `LICENSES/`。
+- **必须是你有权授权的代码**：你的贡献须为你原创，或你已取得足够授权（见 CLA §5）。
+- **来源必须清楚**：**贡献渠道之外的代码不要贴进仓库**（聊天群、私聊、外部论坛等——不属于 CLA §1
+  的贡献渠道、没有授权）；issue / 讨论区里出现的代码，采用前也请原作者提 PR。思路可以借鉴
+  （版权不保护思想），**具体代码不要照抄**。
+
+> **其它资料（按需查）**：存档硬规则 [`docs/save-format.md`](docs/save-format.md)；
+> 踩坑记录 [`docs/pitfalls.md`](docs/pitfalls.md)（**给 AI 看的高密度清单**，人类逐行读性价比低，需要时全文搜即可）；
+> 各主题设计文档的索引见 §7；维护者（合并 PR / 发版）看 [`maintaining.md`](maintaining.md)。
+
+## 1. 环境与构建
 
 需要 **Zig 0.17**（主要开发平台 Windows；Linux/X11 命令完全相同，依赖与差异见 [`linux.md`](docs/linux.md)）。
 仓库含 submodule，**克隆必须带 `--recursive`**；克隆之后**构建期不需要联网**。
 
 ```bash
-git clone --recursive https://github.com/NeonMedusa/Sawdust.git   # 仓库含 submodule
+git clone --recursive https://gitee.com/NeonMedusa/Sawdust.git   # 主仓在 Gitee（GitHub 为镜像）；仓库含 submodule
 cd Sawdust
 zig build run                     # 构建并运行
 zig build test                    # 全部单测（必须全绿）
@@ -43,6 +59,9 @@ zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3   # AVX2 那一档（约 2013 �
 
 ### 引入第三方 C 库（`@cImport` 在 Zig 0.17 已移除）
 
+**引入前先开 issue 讨论**：这个库是否真的需要（太重、作用不大时不如自己写）、放成 submodule 还是
+直接放进 `libs/`、许可证是否可收（只收 Public Domain / MIT，见 §0）。讨论通过后再动手。
+
 头文件用 `zig translate-c` **预生成绑定并入库**（`src/c/*.zig`），C 实现走 `addCSourceFile`
 （`libs/*/*_impl.c`）——**构建期零网络、零翻译步骤**：
 
@@ -61,6 +80,9 @@ zig translate-c -I libs/miniaudio libs/miniaudio/miniaudio.h > src/c/miniaudio_l
 # 两边一致：
 zig translate-c -I libs/stb       libs/stb/stb_truetype.h    > src/c/stb_truetype.zig
 ```
+
+新增或升级第三方组件时：把许可证原文放进 `LICENSES/`、在 [`THIRD_PARTY.md`](THIRD_PARTY.md) 登记
+（版本 / 版权行 / 覆盖路径 / 是否修改），并更新程序 **「帮助 → 关于」** 页的第三方表（`src/view_help.zig`）。
 
 ### 代码地图：哪个文件管什么
 
@@ -90,9 +112,9 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
 编辑提交走“重扫”机制（作废未触发的旧事件、按新数据补齐，播放不中断）。
 全貌见 [`scheduler-protocol.md`](docs/scheduler-protocol.md)（不变量 / 事件生命期 / 重扫门控 / 诊断字段）。
 
-## 1. 动手前：先把设计想清楚
+## 2. 动手前：先把设计想清楚
 
-- **这个功能会不会动存档字段？** 会 → 先读第 4 节和 [`save-format.md`](docs/save-format.md)。
+- **这个功能会不会动存档字段？** 会 → 先读第 5 节和 [`save-format.md`](docs/save-format.md)。
 - **有没有更小、不动格式的做法？** 能"加个字段填默认值"就不要"改字段 / 删字段"；
   能"用已有字段推导"就不要"再加一个冗余字段"。
 - **设计先落文档**（`docs/*.md`），哪怕只有十几行：目标、取舍、为什么不用另外两种方案、已知局限。
@@ -100,7 +122,7 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
 - **鼓励先做实验**：拿不准就开一条**实验分支**去验证（改存档形态、试交互都行）。
   “未发布 = 不存在” → 开发期的字段可以随便改形，**不需要迁移**。
 - **唯一不能越过的线是“发布”**：一旦带某个字段的版本发布了，那一版的字段集合就是契约，
-  之后再改就必须走 `introducedVersion` / `removed_fields` / 值迁移（见 §4）。
+  之后再改就必须走 `introducedVersion` / `removed_fields` / 值迁移（见 §5）。
   换句话说：“先做出来再说”只适用于**开发**，不适用于**发布**。
 - **推荐流程**：实验分支验证可用性 → 好用就补存档门控/迁移 + `--check-save` 实测 + 守门测试 → 合入并发版；
   不好用就把该分支留作参考或重构后将commit压缩。
@@ -108,9 +130,9 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
   不是流程主义：**设计方向不合会被拒合 PR**（改动越大越容易），提前聊十分钟能省几天。
   **小修小补 / 明确的 bug / 已经验证过方向的实现可以不等回答**——拿一个原型换来的结论，通常比一轮讨论更硬。
 
-## 2. 代码纪律
+## 3. 代码纪律
 
-- **只写 Zig**；第三方 C 库按既有方式引入（预生成绑定 + `addCSourceFile`，见 §0）。
+- **只写 Zig**；第三方 C 库按既有方式引入（预生成绑定 + `addCSourceFile`，见 §1）。
 - 提交前 `zig fmt src build.zig`。
 - `zig build` 与 `zig build test` 必须都过。
 - **`zig build test` 不跟 UI 代码的引用链**：`view_*.zig` / `drawApp` 的绘制代码不在测试链上 →
@@ -124,7 +146,7 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
   指针类（插件实例 / DSP 状态盒）走"UI 发布 + **退役列表延迟销毁**"，直接 `destroy` 会踩空。
 - 写完发现"某个不变量必须一直成立"→ 把它写成**测试**（很多回归测试的名字就是坑的名字）。
 
-## 3. 提交与文档
+## 4. 提交与文档
 
 - **一块功能一个 commit**；message 描述**最终形态**，不要“试了 A 不行又改 B”的过程
   （过程中踩的坑可以写进`pitfalls.md`）。
@@ -140,30 +162,11 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
   反复出现的坑，写进对应 topic 文档的“已知限制”更有用。AI 会将它归纳成 `pitfalls.md` 的四件套
   （现象 / 根因 / 规矩 / 回归测试名）。**如果你确实想直接写，就按这四件套写、不要写调试故事。**
 - 改了行为就改文档（`README.md` / `docs/*.md`）。
-- **合并 PR / 打版前扫一遍“排除性声明”**（**不靠眼睛，靠命令**；CLA.md §1 明确不接受）：
-
-  ```bash
-  git grep -niE "not a contribution|non-contribution|not licensed|非贡献|不构成贡献" \
-      -- . ':!CLA.md' ':!contributing.md'
-  git log --all --grep="not a contribution" -i
-  ```
-
-  命中即要求作者删除或澄清后再合（不要自己删了了事——那等于替对方改许可声明）。
-- **来源不明 / 贡献渠道外的代码不进仓库**：issue / 讨论区里的代码按 CLA §1 **已经算授权**，
-  但采用仍请作者提 PR（来源可核 + 有陈述记录）；**贡献渠道之外的**（聊天群、私聊、外部论坛等）
-  不属于 CLA §1 的贡献渠道、**没有授权**——其中的问题描述与解决思路可以借鉴（版权不保护思想），
-  但**具体代码不要照抄**：自己独立实现，或请原作者走 GitHub PR 提交。直接抄进仓库的
-  代码属于“来源不明”（风险不在许可而在出处）；Review 时发现来源不明的代码，要求作者说明来源或删除。
-- **PR 里混着别人的 commit**（fork 协作者等）：请**每一位**在 PR 里出现 commit 的作者
-  本人在该 PR 下留一句确认（例如 "I accept the CLA" / "我接受 CLA" 即可，GitHub 上永久留痕）；
-  或者由提交者在 PR 里明确声明“已按 CLA §5.5 取得这些作者的授权”。两样都没有就别合。
-- **第三方只收 Public Domain / MIT**：Public Domain（含 CC0 / MIT-0）与 MIT 可以进；
-  **其它（BSD / Apache-2.0 / 任何 copyleft / 专有 SDK）一律不收**——它们会带来额外义务，
-  或把项目锁死在某个许可上、挡掉将来的再许可自由。
 - 不提交 `zig-out/`、`.zig-cache*/`、`workspace/`、`tmp/`；草稿、生成物、调试数据放 `tmp/` 或 `workspace/`。
 - 运行期写入只允许落在 `<exe 同目录>/data/`（**唯一例外**：用户自己选择的路径，如导出音频、保存工程、导入采样）。
+- 合并 PR 前的检查（只合 Gitee PR、全员 CLA 签署、许可红线、排除性声明、来源不明）见 [`maintaining.md`](maintaining.md) §1。
 
-## 4. 存档兼容性：提交前自检
+## 5. 存档兼容性：提交前自检
 
 **新增功能必须再三确认设计的正确性。**
 在设计与开发新功能时，首先要考虑到新功能是否需要增加、改动存档里的字段，
@@ -205,20 +208,6 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
    ```
 
    发布后**再**用新 exe 手动打开这些档，确认音符 / 片段 / 乐器 / 混音都在。
-
-## 5. 发版清单（维护者）
-
-1. **版本号两处一起改**：
-   - `src/app.zig` 的 `app_version`（显示用，如 `"V36"`，帮助页的「关于」会显示它）；
-   - `build.zig.zon` 的 `.version`（包管理器语义化版本，如 `"36.0.0"`，必须 `x.y.z`）。
-2. `zig fmt` → `zig build` → `zig build test`；**再用 `-Doptimize=ReleaseFast` 跑一遍 `zig build test`**
-   （未定义行为这类问题往往只在优化构建下才暴露）。
-3. 产物：
-   - Windows：`zig build -Doptimize=ReleaseFast` → `zig-out/bin/Sawdust.exe`
-   - Linux：`zig build -Dcpu=baseline -Doptimize=ReleaseFast`
-     （**`baseline` 才能分发**；`-Dcpu=native` / `x86_64_v3` 只在本机用，老 CPU 上会崩）
-4. 校验：两个二进制里都能搜到版本串；Linux 用 `ldd` 确认只依赖系统库（X11 / libc / libm …）。
-5. 公告必须写清：本次更新、**存档版本有没有变**（变了要说明"旧档会弹「备份并升级」、回退用 `.bak.saw`"）、SHA256。
 
 ## 6. 目录约定（放东西的地方）
 

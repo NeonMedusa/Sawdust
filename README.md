@@ -2,6 +2,9 @@
 
 **S**imple **A**udio **W**orkstation — 用 Zig 写的 DAW。
 
+> **项目已迁移到 Gitee 主仓：[gitee.com/NeonMedusa/Sawdust](https://gitee.com/NeonMedusa/Sawdust)**
+> 开发、issue、PR、CLA 签署都在 Gitee 进行；GitHub 仓库仅作镜像，**不接受 GitHub PR**。
+
 SAWtooth（锯齿波）是我最喜欢的波形之一，而Zig的'Z'就是锯齿波的形状，SAW刚好是Simple Audio Workstation的缩写，而 "dust" 你可以理解为**声音的尘埃**：数字音频就是每秒几万个微小的采样点，
 我们只是把它们扫成形状，声音是DAW里产出的锯末（你也可以理解为此软件的作者做的音乐难听得像是在拉锯子一样😄）。
 
@@ -12,7 +15,9 @@ https://drive.google.com/drive/folders/1vHJcw6CiEt24WLKBgtTzmiMKY8IMpbfF?usp=sha
 
 ## 下载与安装
 
-**直接使用**：从 [Releases](https://github.com/NeonMedusa/Sawdust/releases) 下载对应二进制，双击（或命令行）运行即可——**单个二进制，无需安装任何运行时**：
+**直接使用**：从 [Gitee Releases](https://gitee.com/NeonMedusa/Sawdust/releases)
+（或 [GitHub Releases](https://github.com/NeonMedusa/Sawdust/releases) 镜像）
+下载对应二进制，双击（或命令行）运行即可——**单个二进制，无需安装任何运行时**：
 
 - Windows：`Sawdust.exe`
 - Linux（x86-64，动态链接 X11）：`Sawdust-Linux-amd64`（依赖与已知差异见 [`docs/linux.md`](docs/linux.md)）
@@ -94,7 +99,7 @@ scoop install sawdust
 - [ ] **音频录制**（输入设备 → 干声落盘 → 音频样式 + 片段；可选监听走通道 FX；
   设计定稿见 [`docs/recording.md`](docs/recording.md)，先做 WASAPI 共享模式）
 - [ ] asio支持（**待定**：ASIO SDK 是 GPLv3-only，引入就等于放弃把项目再许可为
-  「任何许可」的自由——见 [`contributing.md`](contributing.md) §2「第三方只收 Public Domain / MIT」）
+  「任何许可」的自由——见 [`contributing.md`](contributing.md) §0「来源与许可红线」）
 - [ ] MIDI 键盘/控制器输入与音符录制（设备枚举与热插拔 / 实时 thru 试听 /
   播放中录音符：量化、力度、声像 / 循环叠录）
 - [ ] 音频内存：**P3a** i16 / 保留单声道存储（2~4×）+ 字节预算闸门；
@@ -116,9 +121,10 @@ scoop install sawdust
 
 ## 参与开发
 
-- **开 issue / 参与讨论前**：先读 [`CLA.md`](CLA.md)（贡献者许可协议——提交贡献即视为接受）；**每次提 PR 时建议在描述里留一句「我已阅读并接受 CLA」**
+- **开 issue / 参与讨论前**：先读 [`CLA.md`](CLA.md)（贡献者许可协议——提交贡献即视为接受）；**只在 Gitee 接收 PR（需先签 CLA）；建议每次 PR 在描述/评论里留一句「我已阅读并接受 CLA」**
 - **动手写代码前**：读 [`contributing.md`](contributing.md)
-  —— 环境与构建、代码与测试纪律、提交约定、存档自检、发版清单都在里面
+  —— 来源与许可红线、环境与构建、代码与测试纪律、提交约定、存档自检都在里面
+- **维护者（合并 PR / 发版）**：看 [`maintaining.md`](maintaining.md)
 - 踩坑记录见 [`docs/pitfalls.md`](docs/pitfalls.md)（AI 维护的高密度清单，人按需全文搜）
 - 各功能的设计取舍在 `docs/` 下的主题文档里（索引见 [`contributing.md`](contributing.md) §7）
 
@@ -145,6 +151,8 @@ scoop install sawdust
 - [zig-vst3](https://github.com/joshburgess/zig-vst3)（本项目 fork，submodule `libs/zig-vst3`）— MIT；
   VST3 绑定 + 插件侧框架（钉版 VST3 SDK v3.8.0 build 66；VST3 SDK 2025 起亦为 MIT）
 
+完整清单、版权行与许可证原文见 [`THIRD_PARTY.md`](THIRD_PARTY.md) 与 [`LICENSES/`](LICENSES/)。
+
 ## 交流
 
 **Sawdust 编作曲交流群（QQ）：1130996634** —— 使用问题、报 bug、交流编曲都可以在这里（虽然群主经常失踪，但交流依然会比提issues更即时一些）。
@@ -154,4 +162,4 @@ scoop install sawdust
 Sawdust 以 **AGPLv3** 开源许可证发布，全文见 [`LICENSE`](LICENSE)。
 
 本程序包含的第三方组件（miniaudio / stb / zig-vst3 / VST3 SDK）均为 MIT 或 Public Domain 类许可（与 AGPLv3 兼容）：
-组件、版权与链接列在程序内 **「帮助 → 关于」**，许可全文见各组件自带的 `libs/*/LICENSE` / 源文件头部。
+组件、版权与链接列在程序内 **「帮助 → 关于」**，完整清单与许可证原文见 [`THIRD_PARTY.md`](THIRD_PARTY.md) / [`LICENSES/`](LICENSES/)。
