@@ -91,8 +91,10 @@ scoop install sawdust
   但**实际渲染出来的声音是否合格仍待考察**——支持矩阵、逐条规范依据与已知限制见 [`docs/sf2.md`](docs/sf2.md)
 - [ ] 更多效果器（合唱 / 失真 / 滤波器……）
 - [ ] 将自带的减法合成器升级成更强大的波表合成器，用合成器捏出一整套midi标准乐器音色
-- [ ] 音频录制（麦克风 / 线路输入 → 采样层与音频片段）
-- [ ] asio支持
+- [ ] **音频录制**（输入设备 → 干声落盘 → 音频样式 + 片段；可选监听走通道 FX；
+  设计定稿见 [`docs/recording.md`](docs/recording.md)，先做 WASAPI 共享模式）
+- [ ] asio支持（**待定**：ASIO SDK 是 GPLv3-only，引入就必须把整个项目按 GPLv3 发布
+  —— 见 [`contributing.md`](contributing.md) §0「提交 PR 前必读」）
 - [ ] MIDI 键盘/控制器输入与音符录制（设备枚举与热插拔 / 实时 thru 试听 /
   播放中录音符：量化、力度、声像 / 循环叠录）
 - [ ] 音频内存：**P3a** i16 / 保留单声道存储（2~4×）+ 字节预算闸门；
@@ -110,112 +112,18 @@ scoop install sawdust
 - **自动化编辑器**：不能框选曲线上的点批量移动；“ALT + 鼠标划过画线”未实现；点数与同时生效
   绑定数受音频侧共享点池预算限制（**16384 点 / 64 条绑定**，超出会跳过并弹一次 Toast）。
   见 [`docs/automation.md`](docs/automation.md) §11.45。
-- ~~音高自动化未做~~ **已实现（v4）**：乐器作用域的 pitch bend（0.5 = 不弯，±2 半音）。
-  VST3 走 `IMidiMapping`（弯音就是插件的一个参数，JUCE 系叫 `MIDI CC <ch>|129`）；
-  内置合成器直接改频率。换插件**绑定保留**（不支持时只是不驱动）。
-  设计稿与实现笔记见 [`docs/automation.md`](docs/automation.md) §11.46。
 - **Linux**：只在 WSLg 上开发验证过，**尚未在真机 Linux 上实测**。见 [`docs/linux.md`](docs/linux.md)。
 
-## 构建与运行
+## 参与开发
 
-**环境：Windows + Zig 0.17**（仓库含 submodule，克隆必须带 `--recursive`）。
-Linux（X11）同样适用：命令完全相同，依赖与差异见 [`docs/linux.md`](docs/linux.md)。
-```bash
-git clone --recursive https://github.com/NeonMedusa/Sawdust.git
-cd Sawdust
-zig build run             # 构建并运行
-```
+- **提交贡献**：**只在 GitHub 接收 PR**；按 [Apache-2.0](LICENSE) §5，向本项目提交的贡献即按 Apache-2.0 授权（无需另签 CLA）
+- **动手写代码 / 合代码前（贡献者与维护者一样）**：读 [`contributing.md`](contributing.md)
+  —— 净室与来源、许可与第三方、环境与构建、代码与测试纪律、提交约定、存档自检都在里面
+- **维护者（仓库管理员，合并 PR / 发版）**：先读 [`contributing.md`](contributing.md)（同一套技术标准），流程见 [`maintaining.md`](maintaining.md)
+- 踩坑记录见 [`docs/pitfalls.md`](docs/pitfalls.md)（AI 维护的高密度清单，人按需全文搜）
+- 各功能的设计取舍在 `docs/` 下的主题文档里（索引见 [`contributing.md`](contributing.md) §7）
 
-编译结果在 `zig-out\bin\` 目录中（Windows 为 `Sawdust.exe`，Linux 为 `Sawdust`）。
-
-**正式编译发布请用：**```zig build -Doptimize=ReleaseFast```
-
-想在自己机器上启用 **AVX/AVX2**（更快，但**不能分发**，老 CPU 上会崩）：
-```bash
-zig build -Doptimize=ReleaseFast -Dcpu=native      # 本机全部指令集
-zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3   # AVX2 那一档（约 2013 年后的 CPU）
-```
-
-**C 绑定（Zig 0.17 起）**：`@cImport` 已被 Zig 移除，本项目改为**预生成绑定**：
-`src/c/miniaudio.zig`、`src/c/stb_truetype.zig` 由 `zig translate-c` 生成并入库（构建期
-零网络、零翻译步骤）。C 实现仍走 `addCSourceFile`（`libs/*/*_impl.c`）。
-需要升级/更换第三方头文件时，重新生成：
-
-```bash
-zig translate-c -I libs/miniaudio libs/miniaudio/miniaudio.h > src/c/miniaudio.zig
-zig translate-c -I libs/stb       libs/stb/stb_truetype.h    > src/c/stb_truetype.zig
-```
-
-**关于 `libs/zig-vst3`**：只当作**普通源码目录**用（`build.zig` 里 `createModule` 直引
-`zig-vst3/src/root.zig`），**不跑它的 `build.zig`**——这样既不碰网络，也不受它自身
-构建 API 与 Zig 版本同步的影响。
-
-## 开发约定（提交代码前请读）
-
-**只使用 Zig。** 第三方库可以是 C 语言实现，但必须按下面这套既有方式引入：
-
-- 头文件用 `zig translate-c` **预生成绑定并入库**（`src/c/*.zig`；构建期零网络、零翻译步骤）；
-- C 实现走 `addCSourceFile`（`libs/*/*_impl.c`）；
-- 参考样例：miniaudio → `src/c/miniaudio*.zig`、stb_truetype → `src/c/stb_truetype.zig`
-  （生成命令见上面「构建与运行」）。
-
-**克隆即可离线编译，产物是单个二进制。** 干净克隆（`--recursive`）后，
-只要本机装有**对应版本的 Zig** 就能完整构建并运行，**构建期不需要联网**：
-不在 `build.zig` 里拉依赖包、不跑子项目的 `build.zig`、不调外部命令生成代码
-（第三方源码与 `zig translate-c` 预生成绑定一律入库）。
-
-编译产物必须是**单个可直接运行的可执行文件**（Windows 为 `Sawdust.exe`）：
-不引入需要随程序分发的 DLL / 资源文件 / 解释器 / 运行时（Linux 仅依赖系统自带的
-动态库，如 X11，见 `docs/linux.md`）。首次运行会在 exe 同目录自动创建 `data/`
-（设置 / 预设 / 日志）——那是**运行期数据**，不是构建产物。
-
-**运行期数据只允许落在 `data/`。** 设置、预设、日志、缓存、插件扫描结果……
-一切运行时写入都必须放在 `<exe 同目录>/data/` 下，**不允许写到工作目录、用户主目录
-或系统其它位置**。唯一例外是**用户自己选择的路径**（导出音频、保存/打开工程、导入采样）。
-
-**临时文件放进被忽略的目录：** `tmp/` 与 `workspace/` 已被 `.gitignore` 排除，
-草稿、生成物、调试数据、导出的音频都往这两处放，不要污染工作树。
-
-## 架构
-
-| 文件 | 职责 |
-|---|---|
-| `src/window.zig` | 窗口层：Win32 API + 消息循环 + 帧缓冲（DIB）。跨平台时只换这个文件 |
-| `src/render.zig` | 渲染层：软件光栅化图元（矩形/线/alpha blit），**可独立单测** |
-| `src/font.zig` | 字体层：stb_truetype 光栅化 + 字形缓存 + UTF-8 迭代 |
-| `src/ui.zig` | UI 层：立即式控件（按钮/旋钮/推子/菜单/滚动条，全自绘） |
-| `src/audio.zig` | 音频引擎：设备 + 实时回调 + 原子参数 + 调音台/效果链渲染 |
-| `src/synth.zig` | 减法合成器 + 鼓组层声部（复音管理/ADSR/滤波） |
-| `src/eq.zig` / `src/effects.zig` | 效果器 DSP：参数 EQ / 混响 / 延迟 / 压缩（含频谱分析） |
-| `src/sequencer.zig` | 音序器：事件调度、编辑重扫（播放中编辑水位线） |
-| `src/model.zig` | 数据模型：音符 / 片段 / 乐器 / 鼓组（`U = 3840` = 960 PPQN 的步长单位） |
-| `src/midi.zig` | MIDI 导入/导出（SMF 解析 + 写出；纯逻辑可单测） |
-| `src/persist.zig` | 工程保存/加载（二进制 `.saw`；版本迁移与字段登记表） |
-| `src/preset.zig` | 预设库（扫描 / 读写 / 分类） |
-| `src/vst_host.zig` | VST3 宿主：加载 / 处理 / 参数 / 状态 / 编辑器窗口（见 `docs/plugin-hosting.md`） |
-| `src/vstscan.zig` | VST3 探测工具（枚举 / 试跑 / 参数 / 编辑器冒烟） |
-| `src/main.zig` + `src/view_*.zig` | 应用主循环与各视图（播放列表/卷帘/调音台/机架/效果器/鼓组/预设） |
-| `src/c/*.zig` | **预生成的 C 绑定**（`zig translate-c` 产物：miniaudio / stb_truetype） |
-
-**文档**：踩坑记录见 `docs/pitfalls.md`；鼓组插件设计见 `docs/drumkit.md`；
-力度/声像编辑轨见 `docs/note-lane.md`；时间轴滚动条见 `docs/timeline-scrollbar.md`；
-VST3 宿主见 `docs/plugin-hosting.md`；**Zig 0.17 迁移实录**见 `docs/zig-017-migration.md`；
-**播放中编辑的调度与释音协议**见 `docs/scheduler-protocol.md`（不变量 / 事件生命期 / 重扫门控 / 诊断字段）；
-**内存 / CPU / 二进制体积账本**见 `docs/resources.md`（池化现状 / 优化 backlog / 发布口径矩阵 / `.rodata` 初值镜像坑）；
-**UI 缩放（DPI）**见 `docs/ui-scaling.md`（逻辑像素单点乘算 / 字体按 DPI 光栅化 /
-设置页滑块 + 自动检测 / 改完立即生效且有 15 s 后悔窗口）；
-**拖动 / 吸附 / Alt 细调 / Ctrl+Q 绝对量化**见 `docs/drag-snap.md`（八条不变式 / `GridRebase` 量化与重锚 / 橡皮筋与饱和点 / 手势路径对照表 / §9 量化两步法）；
-**网格与时间分辨率（960 PPQN = U 3840）**见 `docs/units-3840.md`（四族网格档位 / 整除上限 / 存档 v9 迁移 / 实机问题录）；
-**命中判定**见 `docs/pianoroll-hit.md`（像素容差 `noteAtMousePx` / 边缘热区 / 手势帧序瞬移 / 播放列表片段命中与叠放轮换）；
-**SONG / PAT 双模式**见 `docs/song-pat.md`（两个播放域 / 锚片段与白环 / 两个方向的切换映射表 / 幽灵游标 / 点片段带游标 / 手工回归清单）；
-**自动化（参数曲线）的模型与计划**见 `docs/automation.md`（点 + 每段插值 / 两种编辑视图 / 存取与历史纪律）。
-**线性工作流改造（轨道 + 片段，线性 DAW 风格）的设计稿**见 `docs/linear-refactor.md`。
-
-**线程模型**：UI 在主线程，音频回调在 miniaudio 的实时线程；
-参数用 `std.atomic.Value` 传递（无锁，实时安全）；编辑提交走"重扫"机制
-（作废未触发的旧事件、按新数据补齐，播放不中断）。
-
-**平台支持**：
+## 平台支持
 
 | 平台 | 状态 |
 |---|---|
@@ -238,13 +146,15 @@ VST3 宿主见 `docs/plugin-hosting.md`；**Zig 0.17 迁移实录**见 `docs/zig
 - [zig-vst3](https://github.com/joshburgess/zig-vst3)（本项目 fork，submodule `libs/zig-vst3`）— MIT；
   VST3 绑定 + 插件侧框架（钉版 VST3 SDK v3.8.0 build 66；VST3 SDK 2025 起亦为 MIT）
 
+完整清单、版权行与许可证原文见 [`THIRD_PARTY.md`](THIRD_PARTY.md) 与 [`LICENSES/`](LICENSES/)。
+
 ## 交流
 
 **Sawdust 编作曲交流群（QQ）：1130996634** —— 使用问题、报 bug、交流编曲都可以在这里（虽然群主经常失踪，但交流依然会比提issues更即时一些）。
 
 ## 许可证
 
-Apache-2.0（全文见 `LICENSE`）。
+Sawdust 以 **Apache-2.0** 开源许可证发布，全文见 [`LICENSE`](LICENSE)；版权与贡献者声明见 [`NOTICE`](NOTICE)。
 
 本程序包含的第三方组件（miniaudio / stb / zig-vst3 / VST3 SDK）均为 MIT 或 Public Domain 类许可：
-组件、版权与链接列在程序内 **「帮助 → 关于」**，许可全文见各组件自带的 `libs/*/LICENSE` / 源文件头部。
+组件、版权与链接列在程序内 **「帮助 → 关于」**，完整清单与许可证原文见 [`THIRD_PARTY.md`](THIRD_PARTY.md) / [`LICENSES/`](LICENSES/)。

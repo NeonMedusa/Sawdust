@@ -8,7 +8,7 @@
 
 | 事实 | 说明 |
 |---|---|
-| **VST3 SDK 已转 MIT** | 2025 年起 Steinberg 把 VST3/ASIO SDK 改为 **MIT 许可**；原 GPLv3 + 专有双授权**不再提供**。本项目（Apache-2.0）可直接使用，无传染风险 |
+| **VST3 SDK 已转 MIT** | 2025 年起 Steinberg 把 **VST3 SDK** 改为 **MIT 许可**；原 GPLv3 + 专有双授权不再提供。（ASIO SDK 仍是 GPLv3 / 专有双许可。）本项目（Apache-2.0）可直接使用，无传染风险 |
 | **Zig 侧绑定已存在** | `zig-vst3`（joshburgess）：**Zig 0.16**（与本项目同版本）、**MIT**、提供 VST3 **COM 接口的原始 Zig 绑定** + 插件侧框架 + **host-side test helpers**；钉版 SDK `v3.8.0_build_66`，CI 覆盖 Win/Linux/macOS |
 | **GUI 挂载机制明确** | VST3 编辑器 = `IEditController::createView("editor")` → `IPlugView::attached(父 HWND, "HWND")`。插件 GUI 是**独立子窗口**（通常插件自建 HWND 挂到宿主窗口下） |
 | GPL 老坑不复存在 | 仍可选 CLAP（MIT、纯 C ABI）作补充，但它主要是插件"易实现"友好；**宿主侧 VST3 绑定生态已足够**（且 VST3 插件存量 >> CLAP） |
@@ -55,13 +55,13 @@
 
 ## 3. 建议路线（分阶段）
 
-1. **阶段 1：绑定与探测（零风险探路）** ✅ 已完成：`src/vstscan.zig` 扫描工具；submodule `libs/zig-vst3`（path 依赖，构建零网络）。
+1. **阶段 1：绑定与探测（零风险探路）** ✅ 已完成：`src/vstscan.zig` 扫描工具（现由主程序自举：`Sawdust.exe --vst-scan`）；submodule `libs/zig-vst3`（path 依赖，构建零网络）。
 2. **阶段 2：效果器插件槽（核心）** ✅ 已完成：`src/vst_host.zig`（加载/实例化/立体声 process/退役延迟销毁）；
    调音台「添加效果器 → 插件（VST3）…」；存档 `plugin_path` 往返（导入时惰性重载）。
 3. **阶段 3：编辑器窗口** ✅ 已完成：插件面板「打开界面」→ `IEditController::createView(kEditor)` →
    **独立顶层窗口**（vst_host 注册窗口类 + 手写 `IPlugFrame`：`resizeView` → `SetWindowPos`；
    `WM_SETFOCUS/KILLFOCUS` → `onFocus`；用户点 X → `removed` → 销毁；卸载/退避前先 `closeEditor`）。
-   冒烟：`vstscan --editor <文件.vst3>`（打开 → 泵消息 1.5s → 关闭）。
+   冒烟：`Sawdust.exe --vst-scan --editor <文件.vst3>`（打开 → 泵消息 1.5s → 关闭）。
 4. **阶段 4：插件参数与状态** ✅ 已完成（2026-10）：
    - 参数面板：效果器面板列出全部参数（名称/值用插件自带的显示串），拖动编辑
      （离散参数吸附步长）、双击恢复默认、滚轮滚动；
@@ -72,7 +72,7 @@
    - 状态存档：工程保存时 `getState`（组件+控制器）→ base64 存入存档；加载/撤销恢复
      经 `pending_state` 在实例就绪后 `setState`/`setComponentState`（复用 `MemStream`）；
    - **实例救援**：导入/撤销时“位置+路径”匹配的旧插件实例保留（不重置参数）；
-   - 验证：`vstscan --params <文件.vst3>`（无头列参数）；gain/TDR Nova 参数与状态
+   - 验证：`Sawdust.exe --vst-scan --params <文件.vst3>`（无头列参数）；gain/TDR Nova 参数与状态
      往返测试。
    - **历史集成**（2026-10 追加）：历史快照**携带**插件状态（按内容哈希去重池共享，
      未编辑的插件在多条历史间共享同一份内存）；撤销/重做真正回退插件参数与结构改动；
@@ -105,7 +105,7 @@
    - 5e **多输出 VSTi（SFLT）**（2026-10）：总线**协商阶梯**——① 先试“仅主输出”（单总线
      旧路径）；② 被拒（SFLT：17 出全默认激活）→ 全激活 + 每总线 planar 缓冲 + 渲染**求和**。
      `vst_host.vsti_sum_all_buses`（默认 true；若某插件主输出是辅助的镜像导致音量
-     翻倍 → 改 false 只取主输出）。工具：`vstscan --buses`（布局诊断）+ `--run` 每总线能量。
+     翻倍 → 改 false 只取主输出）。工具：`Sawdust.exe --vst-scan --buses`（布局诊断）+ `--run` 每总线能量。
      实测：SFLT 0进17出加载/处理**不崩**（旧版直接拒绝）；sine-synth/Vital/效果器回归无损。
      注：SFLT 的 sf2 选择随工程存档依赖插件自身 `getState`（未专项回归）。
    - 已知边界：插件 MIDI 通道固定 0；`outputEvents`（插件 MIDI 输出）未接；
@@ -115,11 +115,14 @@
      不足者补环形缓冲；导出走同一逻辑，保证听感与成品的对齐一致。
 7. （可选）多总线/侧链探测、CLAP 支持。
 
-### 3.1 工具速查（`vstscan.exe`，与主程序同目录）
+### 3.1 工具速查（**同二进制自举**：`Sawdust.exe --vst-scan <子命令>`）
+
+> 它**不再是独立的 `vstscan.exe`**了（已并入主程序）：启动器识别 `--vst-scan` 就直接跑命令行模式，
+> 不开窗口。从终端启动时会把输出接回父控制台；被 GUI 当扫描 worker 拉起时则安静无窗口。
 
 | 子命令 | 用途 |
 |---|---|
-| `vstscan [目录...]` | 枚举 .vst3 模块与类（名称/厂商/子类/CID） |
+| `--vst-scan [目录...]` | 枚举 .vst3 模块与类（名称/厂商/子类/CID） |
 | `--classes <file>` | 列工厂全部类（含控制器等） |
 | `--buses <file>` | 音频总线布局（数量/类型/通道数/默认激活位；多输出诊断） |
 | `--params <file>` | 无头列参数（名称/显示串/步数） |
