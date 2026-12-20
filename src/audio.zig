@@ -30,14 +30,17 @@ const snapshot = @import("snapshot.zig");
 const model = @import("model.zig");
 const eq = @import("eq.zig");
 const fx = @import("effects.zig");
-const vst_host = @import("vst_host.zig");
+const vst_host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 /// SF2 类型（`Bank`/`Zone`/`Table`/`parse`、`buildTable`）的公开别名：
 /// 工具（`workspace/tools/sf2_probe.zig`，不进版本库）以模块依赖引入本文件时，
 /// 只能看到这里 `pub` 的东西——它需要拿 SF2 的数据结构，而 `audio` 已经是唯一一个
 /// 把所有依赖都链进来的模块（`zig_vst3` + miniaudio）。
 pub const sf2 = @import("sf2.zig");
 const sf2_mod = @import("sf2_mod.zig");
-const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
+const ivstevents = if (builtin.abi.isAndroid())
+    @import("vst_stub.zig").pluginterfaces.vst.ivstevents
+else
+    @import("zig_vst3").pluginterfaces.vst.ivstevents;
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
 // miniaudio 绑定：**按平台选择**。结构体布局随编译期启用的后端变化
 // （Linux 的 ma_device/ma_context 内嵌 pulse/alsa/jack 状态 → sizeof 比 Windows 大 464 字节），

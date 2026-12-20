@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.neonmedusa.sawdust"
+    android:versionCode="50"
+    android:versionName="0.50">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+  <application android:label="Sawdust" android:icon="@mipmap/ic_launcher" android:hasCode="false"
+      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+    <activity android:name="android.app.NativeActivity"
+        android:exported="true"
+        android:screenOrientation="landscape"
+        android:configChanges="orientation|keyboard|keyboardHidden|navigation|screenSize|screenLayout|smallestScreenSize|uiMode">
+      <meta-data android:name="android.app.lib_name" android:value="main" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

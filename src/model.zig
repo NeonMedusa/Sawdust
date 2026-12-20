@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const synth = @import("synth.zig");
-const vst_host = @import("vst_host.zig");
+const vst_host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 const sf2_mod = @import("sf2.zig");
 
 /// 播放列表中的一个样式片段。

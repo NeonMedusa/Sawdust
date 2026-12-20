@@ -1,0 +1,7 @@
+include_dir=/home/user/Doubao/chats/38458861828260866/sawdust/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include
+sys_include_dir=/home/user/Doubao/chats/38458861828260866/sawdust/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android
+cc_dir=/home/user/Doubao/chats/38458861828260866/sawdust/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/26
+crt_dir=/home/user/Doubao/chats/38458861828260866/sawdust/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/26
+msvc_lib_dir=
+kernel32_lib_dir=
+darwin_sdk_dir=

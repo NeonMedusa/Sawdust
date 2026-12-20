@@ -10,7 +10,7 @@ const r_mod = @import("render.zig");
 pub const Rect = @import("ui.zig").Rect;
 const model = @import("model.zig");
 const App = @import("app.zig").App;
-const vst_host = @import("vst_host.zig");
+const vst_host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 
 // ── 布局常量 ──
 pub const toolbar_h: i32 = 40; // 顶部工具栏高度
@@ -635,6 +635,9 @@ pub const rack_mix_w: i32 = 26; // 混音通道列宽
 pub const rack_name_w: i32 = 150; // 名称列宽
 pub const rack_add_h: i32 = 24; // 添加按钮高
 pub const menu_item_h: i32 = 20; // 下拉菜单项高
+/// 单次调用用的临时行高（0=用默认）。触屏轨道菜单靠它放成拇指可点，
+/// 又不会把其它长菜单顶出屏幕。
+pub var menu_item_override: i32 = 0;
 
 // ── 下拉菜单（“按钮 → 菜单”的共享实现）──
 //
@@ -694,8 +697,9 @@ pub fn menuPanel(
     item_w: i32,
     enabled: ?[]const bool,
 ) ?usize {
+    const row_h: i32 = if (menu_item_override > 0) menu_item_override else menu_item_h;
     const count: i32 = @intCast(items.len);
-    const mh: i32 = count * menu_item_h + 4;
+    const mh: i32 = count * row_h + 4;
     if (just_opened) {
         switch (anchor) {
             .button => |b| {
@@ -726,12 +730,12 @@ pub fn menuPanel(
     var clicked: ?usize = null;
     var inside_any = false;
     for (items, 0..) |item, i| {
-        const iy = pmy + 2 + @as(i32, @intCast(i)) * menu_item_h;
-        const ih = inRect(ui.mouse_x, ui.mouse_y, pmx + 1, iy, item_w - 2, menu_item_h);
+        const iy = pmy + 2 + @as(i32, @intCast(i)) * row_h;
+        const ih = inRect(ui.mouse_x, ui.mouse_y, pmx + 1, iy, item_w - 2, row_h);
         const ok = enabled == null or (i < enabled.?.len and enabled.?[i]);
         if (ih) {
             inside_any = true;
-            if (ok) ui.renderer.fillRect(pmx + 1, iy, item_w - 2, menu_item_h, ui.theme.item_hover);
+            if (ok) ui.renderer.fillRect(pmx + 1, iy, item_w - 2, row_h, ui.theme.item_hover);
         }
         ui.labelClipped(item, pmx + 8, iy + 2, item_w - 16, if (!ok) ui.theme.text_dim else if (ih) ui.theme.accent else ui.theme.text);
         // **开启帧不判定条目点击**：左键打开的菜单，打开那次 mouse_pressed 还压在

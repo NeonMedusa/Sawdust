@@ -14,6 +14,8 @@ const types = @import("window_types.zig");
 
 pub const Window = if (builtin.os.tag == .windows)
     WindowsWindow
+else if (builtin.os.tag == .linux and builtin.abi.isAndroid())
+    @import("window_android.zig").AndroidWindow
 else if (builtin.os.tag == .linux)
     @import("window_x11.zig").X11Window
 else

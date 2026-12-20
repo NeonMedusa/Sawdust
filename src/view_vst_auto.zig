@@ -26,7 +26,7 @@ const PluginSlotRef = app_mod.PluginSlotRef;
 const Ui = @import("ui.zig").Ui;
 const util = @import("view_util.zig");
 const view_lane = @import("view_lane.zig");
-const vst_host = @import("vst_host.zig");
+const vst_host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 const model = @import("model.zig");
 
 pub const W: i32 = 560;

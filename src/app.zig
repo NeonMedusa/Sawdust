@@ -16,7 +16,10 @@ const view_lane = @import("view_lane.zig");
 const persist = @import("persist.zig");
 const sf2_mod = @import("sf2.zig");
 const sf2_loader = @import("sf2_loader.zig");
-const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
+const ivstevents = if (builtin.abi.isAndroid())
+    @import("vst_stub.zig").pluginterfaces.vst.ivstevents
+else
+    @import("zig_vst3").pluginterfaces.vst.ivstevents;
 const midi = @import("midi.zig");
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
 // miniaudio 绑定：**按平台选择**。结构体布局随编译期启用的后端变化
@@ -28,7 +31,9 @@ const eq = @import("eq.zig");
 const fx = @import("effects.zig");
 const plugin_db = @import("plugin_db.zig");
 const soundfont_db = @import("soundfont_db.zig");
-const vst_host = @import("vst_host.zig");
+// 安卓没有 VST3 宿主环境（dlopen 一个 .so 也没有插件扫描那条路），
+// 走 `vst_stub.zig` 的空实现，接口签名与真库保持一致。
+const vst_host = if (builtin.abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig");
 const preset_mod = @import("preset.zig");
 const dpi_mod = @import("dpi.zig");
 const audio_pref = @import("audio_pref.zig");
@@ -2053,7 +2058,7 @@ const export_tail_sec: u64 = 2;
 /// **版本号**（发布时只改这一行；关于页会显示它）。
 /// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`36.0.0`），
 /// 与这里的展示用版本是两个东西——发版时两处一起改。
-pub const app_version = "V36";
+pub const app_version = if (@import("builtin").abi.isAndroid()) "0.52（安卓触屏版，上游 V36）" else "V36";
 
 /// 帮助窗口的**页面**（工具栏「帮助 ▾」下拉里选）
 pub const HelpPage = enum { shortcuts, about };
@@ -2533,7 +2538,7 @@ pub const App = struct {
     /// 主窗口句柄（VST3 编辑器窗口的 owner；main 初始化时写入；无窗口环境为 null）
     main_hwnd: ?*anyopaque = null,
     /// Linux 独立窗口模式：当前显示中的插件编辑器属于哪个插件（切目标/关面板时据此拆旧）
-    vst_editor_owner: ?*@import("vst_host.zig").Plugin = null,
+    vst_editor_owner: ?*vst_host.Plugin = null,
 
     // ── 文档数据（所有视图共享）──
     /// 已放置的样式片段
@@ -2960,6 +2965,8 @@ pub const App = struct {
     pending_plugin_file_pick: bool = false,
     /// 管理器「开始扫描 / 取消」待帧末执行
     pending_scan_start: bool = false,
+    /// 安卓：底部步进音序器视图是否展开（顶部工具栏「音序器」按钮切换）
+    step_seq_open: bool = false,
     pending_scan_cancel: bool = false,
 
     // ── 音色库（.sf2）：元数据缓存（`soundfont_db.zig`；扫描配置复用插件管理器那套）──

@@ -24,7 +24,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const vst3 = @import("zig_vst3");
+const vst3 = if (builtin.abi.isAndroid())
+    @import("vst_stub.zig")
+else
+    @import("zig_vst3");
 /// X11 编辑器后端（仅非 Windows 编译；Windows 用本文件里的 Win32 实现）
 const editor_x11 = if (builtin.os.tag == .windows) struct {} else @import("vst_editor_x11.zig");
 
