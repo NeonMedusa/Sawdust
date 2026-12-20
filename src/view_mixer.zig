@@ -17,6 +17,7 @@ const App = app_mod.App;
 const util = @import("view_util.zig");
 const view_lane = @import("view_lane.zig");
 const audio = @import("audio.zig");
+const audio_pref = @import("audio_pref.zig");
 const model = @import("model.zig");
 
 const win_title_h: i32 = 22;
@@ -538,7 +539,15 @@ fn drawCaptureRow(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32) void {
         ui.label("听", mx + 3, my + 1, if (on) ui.theme.text else ui.theme.text_dim);
         if (hov and ui.mouse_pressed) {
             mc.capture.monitor = !mc.capture.monitor;
-            if (mc.capture.monitor) app.setToast("监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响");
+            if (mc.capture.monitor) {
+                if (app.engine.outputInfo().exclusive) {
+                    app.setToast("监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响");
+                } else if (audio_pref.exclusive_supported) {
+                    app.setToast("监听已开（共享模式延迟较高，练琴建议独占/硬件监听）：外放会啸叫，请戴耳机；不用耳返就关掉 [听]");
+                } else {
+                    app.setToast("监听已开（共享模式延迟较高，练琴建议硬件监听）：外放会啸叫，请戴耳机；不用耳返就关掉 [听]");
+                }
+            }
             app.commitHistory("切换输入监听");
         }
     }

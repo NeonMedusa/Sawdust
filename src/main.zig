@@ -3348,7 +3348,7 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
         // 开：**播放中直接起录**（从此刻的播放头开始），没武装通道/设备打不开才拒绝。
         if (app.record_armed) {
             app.record_armed = false;
-            app.recordOnTransportBreak();
+            _ = app.recordOnTransportBreak();
         } else if (app.armedRecordChannelCount() == 0) {
             app.setToast("没有武装的录音通道（先在混音台选「输入源」并点 [R]）");
         } else if (app.capture_unavailable) {

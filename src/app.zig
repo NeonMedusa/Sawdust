@@ -6800,7 +6800,7 @@ pub const App = struct {
     /// 释放全部乐器（名字 + 合成器参数，含退役的）+ 保存相关字段——进程退出时调用
     pub fn deinitAll(self: *App) void {
         // 录音：先收尾（落盘 + join 写入线程）——否则关程序时文件没有尺寸
-        if (self.record_session != .idle) self.recordOnTransportBreak();
+        if (self.record_session != .idle) _ = self.recordOnTransportBreak();
         self.recorder.stop();
         self.clearRecordTakes();
         self.record_takes.deinit(self.allocator);
@@ -14202,7 +14202,7 @@ pub const App = struct {
 
     /// 停止播放（停声 + 作废调度事件）
     pub fn stopPlayback(self: *App) void {
-        self.recordOnTransportBreak(); // 传输停止 = 录音必须结束（docs/recording.md §4）
+        _ = self.recordOnTransportBreak(); // 传输停止 = 录音必须结束（docs/recording.md §4）
         self.playing = false;
         self.params.playing.store(false, .monotonic);
         self.scheduler.gen +%= 1;
@@ -14360,12 +14360,14 @@ pub const App = struct {
     }
 
     /// 位置不连续 / 停止 / 暂停：结束本次录音（落盘 + 建样式/片段；太短则丢弃）。
-    pub fn recordOnTransportBreak(self: *App) void {
-        if (self.record_session == .idle) return;
+    /// 返回本次落地片段的末尾步（多通道取最右；未落地/太短被丢弃 → null），给暂停路径停游标用。
+    pub fn recordOnTransportBreak(self: *App) ?i32 {
+        if (self.record_session == .idle) return null;
         self.record_session = .idle;
         self.record_mask = 0;
-        self.finishRecordTake();
+        const end = self.finishRecordTake();
         self.record_start_step = 0;
+        return end;
     }
 
     /// 录音起点：播放中取**直播播放头**（`cursorStepFrac`；BPM 自动化下也准），
@@ -14392,8 +14394,9 @@ pub const App = struct {
     /// （含跨过起点的片段）都算占用。`below` = 上一条通道已分到的轨道（-1 = 从头找）：
     /// 多通道按通道号从小到大依次调用，靠上的轨给通道号小的（`docs/recording.md` §5）。
     fn pickRecordTrack(self: *const App, start: i32, below: i32) i32 {
-        var t: i32 = @max(0, below + 1);
-        while (t < 4096) : (t += 1) {
+        const start_t: i32 = if (below < std.math.maxInt(i32)) below + 1 else below;
+        var t: i32 = @max(0, start_t);
+        while (t < std.math.maxInt(i32)) : (t += 1) {
             var busy = false;
             for (self.clips.items) |c| {
                 if (c.track != t) continue;
@@ -14404,7 +14407,7 @@ pub const App = struct {
             }
             if (!busy) return t;
         }
-        return 0;
+        return t;
     }
 
     /// 建 take：`<exe>/data/samples/<工程>_<时间戳>_<通道>.wav` + 临时样式（asset=-1 → 静音）
@@ -14549,15 +14552,16 @@ pub const App = struct {
 
     /// 落地：停止落盘 → 载入资产 → 定长 → 历史；太短/出错 → **整批**丢弃。
     /// 为什么整批丢：所有 take 来自同一段输入，留半批只会让人以为“另一条录丢了”。
-    fn finishRecordTake(self: *App) void {
+    /// 返回落地片段的最右末尾步（多通道取 max；无落地 → null）。
+    fn finishRecordTake(self: *App) ?i32 {
         if (self.record_takes.items.len == 0) {
             self.recorder.stop();
-            return;
+            return null;
         }
         const io = self.io orelse {
             self.recorder.stop();
             self.clearRecordTakes();
-            return;
+            return null;
         };
         self.recorder.stop();
         const frames = self.recorder.framesWritten();
@@ -14588,9 +14592,10 @@ pub const App = struct {
             } else {
                 self.setToast("录音太短（< 0.3 s）：已丢弃");
             }
-            return;
+            return null;
         }
 
+        var end_step: ?i32 = null;
         for (self.record_takes.items) |t| {
             // 载入资产（干声文件 → 样式可播）
             if (t.style >= 0 and @as(usize, @intCast(t.style)) < self.audio_styles.items.len) {
@@ -14605,10 +14610,26 @@ pub const App = struct {
                 const ci: usize = @intCast(t.clip);
                 self.clips.items[ci].len = self.framesToSteps(frames, t.sample_rate);
                 self.clips.items[ci].trim_len = 0; // 用到素材末尾
+                const clip_end = self.clips.items[ci].start + self.clips.items[ci].len;
+                end_step = if (end_step) |old| @max(old, clip_end) else clip_end;
             }
         }
         self.clearRecordTakes();
         self.commitHistory("录音");
+        return end_step;
+    }
+
+    /// 录音暂停时把游标泊到落地片段的末尾（多通道取最右）。
+    /// `pickRecordTrack` 判占用是 `clip.end > start`：游标若停在片段末尾前哪怕 1 步，
+    /// 上次的轨就会被判占用（空工程连录会在 track0 / track1 间来回跳）；泊到末尾后
+    /// 下一次录音起点等于 `clip.end`，同一轨即可继续用。
+    fn parkCursorAtRecordEnd(self: *App, end_step: i32) void {
+        const step = @max(0, end_step);
+        if (self.sel.song_mode) {
+            self.playback.song_step = step;
+        } else {
+            self.playback.piano_step = step;
+        }
     }
 
     /// **播放 / 暂停**（工具栏按钮与空格键的**唯一入口**）。
@@ -14623,8 +14644,9 @@ pub const App = struct {
     pub fn togglePlayback(self: *App) void {
         self.playing = !self.playing;
         if (!self.playing) {
-            self.recordOnTransportBreak(); // 暂停 = 录音结束
+            const record_end = self.recordOnTransportBreak(); // 暂停 = 录音结束
             self.params.playing.store(false, .monotonic);
+            if (record_end) |end| self.parkCursorAtRecordEnd(end);
             return;
         }
         const from: i32 = if (self.sel.song_mode) self.playback.song_step else self.playback.piano_step;
@@ -15472,7 +15494,7 @@ pub const App = struct {
 
     pub fn jumpPlaybackCursor(self: *App, step: i32) void {
         // 位置不连续 = 录音必须结束（用户跳转 / 循环回跳 / 双击片段 / 模式切换都走这里）
-        self.recordOnTransportBreak();
+        _ = self.recordOnTransportBreak();
         if (self.sel.song_mode) {
             self.playback.song_step = step;
         } else {
@@ -15645,7 +15667,7 @@ pub const App = struct {
     /// “新事件已入队、新代未发布”的窗口会把它们当旧代作废——整段丢失）。
     fn seamlessSwitchPlayback(self: *App, target: i32) void {
         // 模式切换（保位）也算“换了一个播放域”→ 录音结束（docs/recording.md §4）
-        self.recordOnTransportBreak();
+        _ = self.recordOnTransportBreak();
         const new_mode = self.sel.song_mode;
         if (new_mode) {
             self.playback.song_step = target;
@@ -25868,6 +25890,55 @@ test "app: 录音——起播落盘、停止后建样式与片段；太短则丢
     std.Io.Dir.cwd().deleteFile(std.testing.io, st.path) catch {};
 }
 
+test "app: 录音暂停把游标泊到片段末尾——空工程连录留同一轨" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    app.sel.song_mode = true;
+    app.playback.song_step = 0;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+    _ = app.toggleRecordArm(1);
+    app.record_armed = true;
+
+    // 第一次：起播录 1 s → 暂停；游标必须停在落地片段末尾（1920 步），而不是停在它前面
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    {
+        var chunk: [4800 * 2]f32 = @splat(0.25);
+        for (0..10) |_| app.engine.capture_ring.?.write(&chunk);
+    }
+    app.togglePlayback(); // 暂停 → 落地
+    try std.testing.expectEqual(RecordSession.idle, app.record_session);
+    try std.testing.expectEqual(@as(usize, 1), app.clips.items.len);
+    try std.testing.expectEqual(@as(i32, 1920), app.clips.items[0].len);
+    try std.testing.expectEqual(@as(i32, 1920), app.playback.song_step);
+
+    // 第二次：不碰游标直接起播再录 → 起点正好等于上一段末尾，仍落 track0
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    try std.testing.expectEqual(@as(i32, 1920), app.record_start_step);
+    try std.testing.expectEqual(@as(usize, 1), app.record_takes.items.len);
+    try std.testing.expectEqual(@as(i32, 0), app.record_takes.items[0].track);
+    {
+        var chunk: [4800 * 2]f32 = @splat(0.25);
+        for (0..10) |_| app.engine.capture_ring.?.write(&chunk);
+    }
+    app.togglePlayback(); // 暂停 → 落地
+    try std.testing.expectEqual(@as(usize, 2), app.clips.items.len);
+    try std.testing.expectEqual(@as(i32, 0), app.clips.items[1].track);
+    try std.testing.expectEqual(@as(i32, 1920), app.clips.items[1].start);
+    try std.testing.expectEqual(@as(i32, 3840), app.playback.song_step);
+
+    for (app.audio_styles.items) |st| {
+        std.Io.Dir.cwd().deleteFile(port_io.blocking(), st.path) catch {};
+    }
+}
+
 test "app: 播放中点亮 ● 直接起录（起点 = 当前播放头）" {
     const alloc = std.testing.allocator;
     var app = App{ .allocator = alloc };
@@ -26130,6 +26201,9 @@ test "app: 录音目标轨道——从上到下找第一条起点右侧为空的
     try std.testing.expectEqual(@as(i32, 3), app.pickRecordTrack(100, 0)); // 轨 1 右侧被占、轨 2 跨起点 → 轨 3
     try std.testing.expectEqual(@as(i32, 4), app.pickRecordTrack(100, 3));
     try std.testing.expectEqual(@as(i32, 4), app.pickRecordTrack(300, 3)); // 即使轨 0 空也不回头往上
+    // 越过 4096 边界仍继续往下找：不能回退 track0（否则满轨时多通道会撞在同一轨）
+    try std.testing.expectEqual(@as(i32, 4096), app.pickRecordTrack(100, 4095));
+    try std.testing.expectEqual(@as(i32, 4097), app.pickRecordTrack(100, 4096));
 }
 
 test "app: 多通道录音轨道顺序——通道号小的在靠上的轨；被占的轨跳过" {

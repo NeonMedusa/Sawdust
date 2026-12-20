@@ -10,12 +10,13 @@
 //! - 各次延迟排序取中位数（偶数个取中间两个的平均）；最大 − 最小 = 波动（> 8 帧判不稳定）；
 //! - 找回数 < `max(2, ⌈发出数 / 2⌉)` 判「脉冲缺失」，一个都没找回判「没信号」。
 //!
-//! 线程模型（无锁，只有一个状态字）：
+//! 线程模型（无锁；`state` 原子 = generation + phase 打包在 u64 里）：
 //! - UI 线程：`start` / `cancel` / `isRunning` / `isDone` / `takeResult`；
 //! - 音频线程（实时回调）：`process` —— 无分配、无阻塞，逐采样；
-//! - `phase`：idle → (UI start) armed → (音频线程看到) running → (测完) finished → (UI 取走) idle。
-//!   `start()` 先写好参数，再把 `phase` 置 armed（release）；音频线程看到 armed 就复位自己的字段、置 running；
-//!   测完置 finished。UI 只在 finished 时读音频线程写的结果。
+//! - `state`：低 2 位 phase（idle → armed → running → finished → idle），高位 generation；
+//!   `start()` 先写好参数再换 generation + armed（release）；音频线程只做**同 generation 的 CAS**
+//!   （armed→running、running→finished）——`cancel()` 或重新 `start()` 后旧回调的 CAS 必然失败，
+//!   不会把取消/重开后的状态覆盖成 running/finished，也不会冒出过期结果。
 
 const std = @import("std");
 
@@ -33,11 +34,24 @@ const min_echo: f32 = 0.004;
 const echo_snr: f32 = 6.0;
 /// 各次延迟极差超过这么多帧 = 不稳定（驱动抖动/漏样）
 const max_jitter: u32 = 8;
-/// 状态字编码
+/// 状态字：低 2 位 phase + 高位 generation
+const phase_mask: u64 = 3;
 const phase_idle: u8 = 0;
 const phase_armed: u8 = 1;
 const phase_running: u8 = 2;
 const phase_finished: u8 = 3;
+
+fn statePhase(s: u64) u8 {
+    return @intCast(s & phase_mask);
+}
+
+fn stateGen(s: u64) u64 {
+    return s >> 2;
+}
+
+fn stateMake(gen: u64, phase: u8) u64 {
+    return (gen << 2) | @as(u64, phase);
+}
 
 pub const Problem = enum(u8) {
     none,
@@ -82,7 +96,7 @@ pub const Result = struct {
 
 pub const LatencyPing = struct {
     // ── UI ↔ 音频线程 共享 ──
-    phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(phase_idle),
+    state: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     req_probes: std.atomic.Value(u32) = std.atomic.Value(u32).init(default_probes),
     req_gap: std.atomic.Value(u32) = std.atomic.Value(u32).init(14400),
     req_level: std.atomic.Value(f32) = std.atomic.Value(f32).init(0.5),
@@ -106,39 +120,43 @@ pub const LatencyPing = struct {
 
     /// 测量进行中（请求已发出或音频线程正在测；完成待取不算）
     pub fn isRunning(self: *const LatencyPing) bool {
-        const p = self.phase.load(.acquire);
+        const p = statePhase(self.state.load(.acquire));
         return p == phase_armed or p == phase_running;
     }
 
     /// 测完了、结果还没被 `takeResult` 取走
     pub fn isDone(self: *const LatencyPing) bool {
-        return self.phase.load(.acquire) == phase_finished;
+        return statePhase(self.state.load(.acquire)) == phase_finished;
     }
 
     /// UI 线程：请求开始（正在测 → false）。`gap` = 两次脉冲的间隔帧数（也是每次的听窗口）。
     /// 返回 true 只代表请求已发出：音频线程下一块看到才开始。
     pub fn start(self: *LatencyPing, probes: u32, gap: u32, level: f32) bool {
-        const p = self.phase.load(.acquire);
+        const cur = self.state.load(.acquire);
+        const p = statePhase(cur);
         if (p == phase_armed or p == phase_running) return false;
         const n: u32 = @min(@max(probes, 1), max_probes);
         const g: u32 = @max(gap, 512);
         self.req_probes.store(n, .monotonic);
         self.req_gap.store(g, .monotonic);
         self.req_level.store(std.math.clamp(level, 0.02, 1.0), .monotonic);
-        self.phase.store(phase_armed, .release);
+        self.state.store(stateMake(stateGen(cur) +% 1, phase_armed), .release);
         return true;
     }
 
-    /// UI 线程：取消（音频线程下一块看到 0 即停）。完成后调用 = 丢弃结果。
+    /// UI 线程：取消（音频线程下一块看到 idle 即停；在途旧块的 generation CAS 会失败）。
+    /// 完成后调用 = 丢弃结果。
     pub fn cancel(self: *LatencyPing) void {
-        self.phase.store(phase_idle, .release);
+        const cur = self.state.load(.acquire);
+        self.state.store(stateMake(stateGen(cur), phase_idle), .release);
     }
 
     /// UI 线程：完成（`isDone()`）后取结果并回到空闲；未完成 → null（不改状态）。
     pub fn takeResult(self: *LatencyPing) ?Result {
-        if (self.phase.load(.acquire) != phase_finished) return null;
+        const cur = self.state.load(.acquire);
+        if (statePhase(cur) != phase_finished) return null;
         const r = self.summarize();
-        self.phase.store(phase_idle, .release);
+        self.state.store(stateMake(stateGen(cur), phase_idle), .release);
         return r;
     }
 
@@ -196,13 +214,15 @@ pub const LatencyPing = struct {
     /// `input` = 交织的采集输入（只听**端口 0**；null = 没开采集 → 只会打脉冲 / 报没信号）；
     /// `output` = 交织的输出（脉冲叠加在 `renderBlock` 写好的内容上，所有声道同加；null = 无声）。
     pub fn process(self: *LatencyPing, input: ?[*]const f32, input_channels: u8, output: ?[*]f32, output_channels: u8, frames: u32) void {
-        const p = self.phase.load(.acquire);
+        const cur = self.state.load(.acquire);
+        const p = statePhase(cur);
         if (p == phase_armed) {
             self.arm();
-            self.phase.store(phase_running, .release);
+            if (self.state.cmpxchgStrong(cur, stateMake(stateGen(cur), phase_running), .release, .monotonic) != null) return;
         } else if (p != phase_running) {
             return;
         }
+        const gen = stateGen(cur);
         if (frames == 0) return;
 
         const in_step: usize = @max(1, input_channels);
@@ -221,7 +241,8 @@ pub const LatencyPing = struct {
                 self.next_tick = at + gap;
                 if (!more) {
                     self.cursor = at;
-                    self.phase.store(phase_finished, .release);
+                    // 仅当仍是本轮 running 才能置 finished：取消/重开改了 state 时 CAS 失败
+                    _ = self.state.cmpxchgStrong(stateMake(gen, phase_running), stateMake(gen, phase_finished), .release, .monotonic);
                     return;
                 }
             } else if (at < self.next_tick) {
@@ -253,7 +274,7 @@ pub const LatencyPing = struct {
         self.cursor += @as(u64, frames);
     }
 
-    /// 仅 UI 线程、且 `phase == finished` 时调（音频线程这时不再写这些字段）。
+    /// 仅 UI 线程、且 `state` 的 phase == finished 时调（音频线程这时不再写这些字段）。
     fn summarize(self: *const LatencyPing) Result {
         var r = Result{ .sent = self.emitted, .found = self.heard, .noise = self.quietRms() };
         if (self.heard == 0) {
