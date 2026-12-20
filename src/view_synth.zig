@@ -19,7 +19,7 @@ const app_mod = @import("app.zig");
 const synth = @import("synth.zig");
 const model = @import("model.zig");
 const util = @import("view_util.zig");
-const vst_host = @import("vst_host.zig");
+const vst_host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 const view_vst_auto = @import("view_vst_auto.zig");
 const view_sf2 = @import("view_sf2.zig");
 const view_drumkit = @import("view_drumkit.zig");

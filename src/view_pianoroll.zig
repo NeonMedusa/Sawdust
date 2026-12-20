@@ -541,6 +541,15 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                 app.auditionOn(pitch_at_mouse);
             }
         }
+        // 兜底释音：**只有所有手指都抬起时**才判定（此时任何"按住"状态都是残留）。
+        // 用户反馈"长按一下琴键就再也按不下去"就是 held_pitch / active_id 残留。
+        if (!ui.mouse_down and !ui.mouse_right_down and !ui.mouse_middle_down) {
+            if (app.piano.held_pitch) |hp| {
+                app.auditionOff(hp);
+                app.piano.held_pitch = null;
+            }
+            if (ui.active_id == 6000) ui.active_id = 0;
+        }
         // 注：不再做“兜底释音”——held_pitch 现在由音符交互共享，
         // 该分支会误杀音符试听（各管各的：琴键 active_id=6000；音符 drag_note）
     }
@@ -1164,12 +1173,25 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     // 放置音符时也试听一声（原型手感）：仅新放置（非拖动）
     // （按住即发声，松开琴键/点击后自然释音）
 
+    // 触屏长按音符 = 删除（长按的右键擦除已被禁用，这是手机上唯一的"删音符"手势）
+    if (ui.mouse_right_long and ui.hitRect(main_x, lane_y, main_w, lane_h)) {
+        if (note_hit) |nht| {
+            const nn = app.notes.items[nht.index];
+            app.clearNoteSelection();
+            if (app.eraseNotesAt(pattern, app.sel.instrument, nn.pitch, nn.step, .topmost) > 0) {
+                app.commitHistory("删除音符");
+                app.setToast("已删除音符（底部「撤销」可恢复）");
+            }
+            note_hit = null;
+        }
+    }
+
     // 右键：**起点在音符上 → 只删这一个**（之后拖到哪都不再处理）；
     // **起点在空白鼓面 → 按住拖动 = 擦除划过的一切**（与旧行为相同）
     // **点在空白处**（没命中音符）→ 取消选区（与左键点空白的语义一致）
     // **Ctrl+Shift+右键** 不是擦除：那是“框选剔除”（见上面框选段）→ 整段跳过
     const mq_sub = ui.mods_ctrl and ui.mods_shift;
-    if (!menu_click and !mq_sub and ui.mouse_right_pressed and ui.hitRect(main_x, lane_y, main_w, lane_h)) {
+    if (!menu_click and !mq_sub and ui.mouse_right_pressed and !ui.mouse_right_long and ui.hitRect(main_x, lane_y, main_w, lane_h)) {
         if (note_hit) |nht| {
             app.playlist.erase_drag = false; // 起点有内容：拖动不再擦
             // 用**命中音符自己的 (音高,步)** 去套叠放擦除——像素命中只负责“指向哪个格”，

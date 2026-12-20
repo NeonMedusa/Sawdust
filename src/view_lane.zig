@@ -750,7 +750,7 @@ pub fn draw(
     }
 
     // 右键：删锚点（至少保留 1 个）
-    if (ui.mouse_right_pressed and inside) {
+    if (ui.mouse_right_pressed and !ui.mouse_right_long and inside) {
         if (hit_anchor) |i| {
             if (lane.points.items.len > 1) {
                 lane.removeAt(i);

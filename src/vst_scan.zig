@@ -19,7 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const host = @import("vst_host.zig");
+const host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 
 /// 本平台的可加载模块扩展名（VST3 规范：Linux 是 `.so`，Windows 是 `.vst3`/`.dll`）。
 const module_exts: []const []const u8 = if (builtin.os.tag == .linux)

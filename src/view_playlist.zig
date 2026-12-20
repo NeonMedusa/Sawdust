@@ -154,7 +154,10 @@ pub fn drawTrackCtxMenu(ui: *Ui, app: *App) void {
     var my = app.panels.ctx_trk_y;
     var open = true;
     const bounds: @import("ui.zig").Rect = .{ .x = 0, .y = 0, .w = ui.renderer.logicalWidth(), .h = ui.renderer.logicalHeight() };
+    // 触屏：轨道菜单行高放到 44（默认 20 太细，拇指点不准，也更容易误触相邻项）
+    util.menu_item_override = if (@import("builtin").abi.isAndroid()) 44 else 0;
     const clicked = util.menuPanel(ui, &mx, &my, &open, false, .{ .cursor = {} }, bounds, &items, menu_w, null);
+    util.menu_item_override = 0;
     if (clicked) |ci| {
         switch (ci) {
             0 => app.beginRenameTrack(idx, mx + 6, my + 4),
@@ -181,14 +184,10 @@ pub fn drawTrackCtxMenu(ui: *Ui, app: *App) void {
                 }
             },
             4 => {
-                if (app.trackUsage(idx) == 0) {
-                    // 空行：直接删（下方整体上移）
-                    app.removeTrackRow(idx);
-                    app.commitHistory("删除轨道");
-                } else {
-                    app.modal = .track_delete;
-                    app.struct_del_req = .{ .track_row = idx };
-                }
+                // 一律弹确认框：以前空轨道是"点了就删"，触屏上极易误触
+                // （长按菜单正好压在手指下面，抬手/轻点就把轨道删了）。
+                app.modal = .track_delete;
+                app.struct_del_req = .{ .track_row = idx };
             },
             else => {},
         }
@@ -504,8 +503,14 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                     util.inRect(ui.mouse_x, ui.mouse_y, main_x, ty, header_w, track_h))
                 {
                     app.panels.ctx_track = i;
-                    app.panels.ctx_trk_x = ui.mouse_x;
-                    app.panels.ctx_trk_y = ui.mouse_y;
+                    // 触屏：菜单挪到手指右侧（否则第一项就压在指尖下，误触即中）
+                    if (comptime @import("builtin").abi.isAndroid()) {
+                        app.panels.ctx_trk_x = main_x + header_w + 12;
+                        app.panels.ctx_trk_y = ui.mouse_y - 8;
+                    } else {
+                        app.panels.ctx_trk_x = ui.mouse_x;
+                        app.panels.ctx_trk_y = ui.mouse_y;
+                    }
                 }
                 // 轨道内容区（背景 + 网格）
                 const lane_bg = if (i % 2 == 1) ui.theme.item_alt else ui.theme.panel;
@@ -1063,7 +1068,7 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
     // **点在空白处**（没命中片段）→ 取消选区（与左键点空白的语义一致）
     // **Ctrl+Shift+右键** 不是擦除：那是“框选剔除”（见上面框选段）→ 整段跳过
     const mq_sub = ui.mods_ctrl and ui.mods_shift;
-    if (!mq_sub and ui.mouse_right_pressed and ui.hitRect(main_x, tracks_y, main_w, tracks_h)) {
+    if (!mq_sub and ui.mouse_right_pressed and !ui.mouse_right_long and ui.hitRect(main_x, tracks_y, main_w, tracks_h)) {
         if (clip_hit) |ch| {
             app.playlist.erase_drag = false; // 起点有内容：拖动不再擦
             // 用**命中片段自己的 (轨道, 左端步)** 去套叠放擦除——像素命中只负责“指向哪个片段”，

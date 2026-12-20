@@ -10,7 +10,7 @@ pub const Event = union(enum) {
     quit,
     /// 鼠标移动（客户区坐标）
     mouse_move: struct { x: i32, y: i32 },
-    mouse_down: struct { x: i32, y: i32, button: MouseButton },
+    mouse_down: struct { x: i32, y: i32, button: MouseButton, touch_long: bool = false },
     mouse_up: struct { x: i32, y: i32, button: MouseButton },
     /// 双击（左键；窗口类需 CS_DBLCLKS）。
     /// **注意**：系统在双击时间窗内不发第二次 WM_LBUTTONDOWN，只发 WM_LBUTTONDBLCLK，

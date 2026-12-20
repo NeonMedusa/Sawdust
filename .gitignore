@@ -9,3 +9,4 @@ fonts/
 *.pdb
 nul
 sawdust-crash.log
+libmain_android.a

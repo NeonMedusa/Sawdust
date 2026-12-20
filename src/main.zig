@@ -46,10 +46,10 @@ const audio_pref = @import("audio_pref.zig");
 const view_plugins = @import("view_plugins.zig");
 const plugin_db = @import("plugin_db.zig");
 const soundfont_db = @import("soundfont_db.zig");
-const vst_scan_mod = @import("vst_scan.zig");
+const vst_scan_mod = if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_scan.zig");
 const app_mod = @import("app.zig");
 const fx = @import("effects.zig");
-const vst_host = @import("vst_host.zig");
+const vst_host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 const eq = @import("eq.zig");
 const audio = @import("audio.zig");
 const audio_export = @import("audio_export.zig");
@@ -102,7 +102,13 @@ pub fn main(init: std.process.Init) !u8 {
     var edir_buf: [1024]u8 = undefined;
     const exe_dir = exeDir(allocator, io, &edir_buf);
     var root_buf: [512]u8 = undefined;
-    const data_root: []const u8 = preset_mod.resolveDataRoot(io, exe_dir, &root_buf) orelse "";
+    const data_root: []const u8 = blk: {
+        if (comptime @import("builtin").abi.isAndroid()) {
+            const aa = @import("android_assets.zig");
+            if (aa.dataDir().len > 0) break :blk aa.dataDir();
+        }
+        break :blk preset_mod.resolveDataRoot(io, exe_dir, &root_buf) orelse "";
+    };
 
     var settings_parsed: ?std.json.Parsed(persist.Settings) = null;
     defer if (settings_parsed) |*sp| sp.deinit();
@@ -119,6 +125,10 @@ pub fn main(init: std.process.Init) !u8 {
         .scale = std.math.clamp(st.ui_scale, dpi.min_scale, dpi.max_scale),
         .source = .settings,
     };
+    // 安卓：包里有字体就先落到私有目录（仓库本身不带字体，这一步只决定"内置还是走系统"）
+    if (comptime builtin.abi.isAndroid()) {
+        @import("android_assets.zig").ensureBuiltinFont(allocator, io, data_root);
+    }
     // 字体按缩放后字号加载（字形位图一次到位，避免位图放大发糊）
     var font = loadFont(allocator, io, dpi_res.scale, st.font_path) catch |e| {
         std.debug.print("字体加载失败（{s}）\n", .{@errorName(e)});
@@ -130,6 +140,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (font_big) |*fb| fb.deinit();
     // 初始窗口按**逻辑尺寸** 1280×760 重新落地（物理尺寸由后端按 scale 换算，并夹到屏幕内）：
     // 建窗前还不知道真实 DPI，所以先开一个“物理 1280×760”，拿到 scale 后再校正。
+    // 安卓：屏幕密度由 `main_android.zig` 在 onCreate 里用 AConfiguration 直接读，
+    // 走到这儿已经 setDensity 过了，不再经 data/density.txt 中转。
     win.setClientSizeLogical(1280, 760, dpi_res.scale);
 
     var app = App{ .allocator = allocator, .sf2_cache = .{ .allocator = allocator } };
@@ -161,6 +173,32 @@ pub fn main(init: std.process.Init) !u8 {
     }
     defer app.deinitPluginDb();
     defer app.deinitSf2Lib();
+    // 安卓：内置音色库（GeneralUser GS，GM 269 预设）——首次启动复制到私有目录，
+    // 登记进扫描单文件列表，并**直接建一个钢琴 SF2 乐器**（program 0 = 大钢琴），
+    // 让首次进应用就能出声，不必自己去找 .sf2。
+    if (comptime @import("builtin").abi.isAndroid()) {
+        if (@import("android_assets.zig").ensureBuiltinSoundfont(allocator, io, data_root)) |sf_path| {
+            const sf_copy = allocator.dupe(u8, sf_path) catch null;
+            allocator.free(sf_path);
+            if (sf_copy) |sf| {
+                if (app.plugin_cfg) |*cfg| {
+                    var known = false;
+                    for (cfg.files.items) |f| {
+                        if (std.mem.eql(u8, f, sf)) known = true;
+                    }
+                    if (!known) cfg.files.append(allocator, sf) catch {};
+                }
+                app.pending_scan_start = true;
+                const ii = app.addInstrumentSf2();
+                if (ii >= 0) {
+                    const inst = &app.instruments.items[@intCast(ii)];
+                    inst.setSf2Path(sf);
+                    inst.sf2_bank = 0;
+                    inst.sf2_program = 0;
+                }
+            }
+        }
+    }
     // 隐藏开关 `--check-save=<路径>`：**只验旧存档能不能读**（不弹窗口）——
     // 打旧工程时先跑它，能立刻看到版本/读档结果/出错位置，不用在 UI 里试。
     {
@@ -195,17 +233,82 @@ pub fn main(init: std.process.Init) !u8 {
     // 音频回调启动后会解引用参数/队列指针）
     _ = app.addInstrument("减法合成器");
     app.resetHistory("初始状态"); // 空基线 = 历史基线（脏标记由历史派生）
+
+    // 安卓：上次进程被杀前留下的自动保存 → **在空基线之后**恢复。
+    // 早于基线建好就恢复的话，后面那句「初始片段 + 减法合成器现场」会把
+    // 刚恢复的工程又盖上一层（看似"回来变成新界面"）。
+    // 安卓：上次进程被杀前留下的自动保存 → 启动即恢复（并标脏，提醒还没正式保存）
+    if (comptime @import("builtin").abi.isAndroid()) {
+        if (std.fmt.allocPrint(allocator, "{s}/autosave.saw", .{data_root})) |ap| {
+            defer allocator.free(ap);
+            var has = false;
+            if (std.Io.Dir.cwd().statFile(io, ap, .{})) |stt| {
+                if (stt.size > 256) has = true;
+            } else |_| {}
+            if (has) {
+                loadProjectFromPath(&app, io, ap);
+                // 只有真的读进来了（project_path 被设上）才算恢复成功；
+                // 存档损坏时上面会弹提示并保持空基线，不能假装恢复成功。
+                if (app.project_path != null) {
+                    // 恢复出来的是「没正式保存过的工程」：清掉路径，点「保存」才会弹
+                    // 另存对话框——否则 project_path 指向 autosave.saw，一保存就写回
+                    // 内部自动存档里，用户以为存好了其实哪儿都没有。
+                    app.clearProjectPath();
+                    app.dirty = true;
+                    app.setToast("已恢复上次未保存的工程（记得另存）");
+                    // 自动存档比「上次打开的工程」更新：别让 pending_open 再把它盖掉
+                    app.clearPendingOpen();
+                }
+            }
+        } else |_| {}
+    }
+
+    // 安卓：界面状态（面板开关/在哪一页）也一并恢复——否则"切回来"像换了个界面
+    if (comptime @import("builtin").abi.isAndroid()) {
+        if (std.fmt.allocPrint(allocator, "{s}/ui_state.txt", .{data_root})) |up| {
+            defer allocator.free(up);
+            if (std.Io.Dir.cwd().readFileAlloc(io, up, allocator, .unlimited)) |txt| {
+                defer allocator.free(txt);
+                var it = std.mem.splitScalar(u8, txt, '\n');
+                while (it.next()) |ln| {
+                    if (std.mem.startsWith(u8, ln, "step=")) {
+                        app.step_seq_open = ln.len > 5 and ln[5] == '1';
+                    } else if (std.mem.startsWith(u8, ln, "piano=")) {
+                        const v = std.fmt.parseInt(i32, ln[6..], 10) catch -1;
+                        if (v >= 0 and v < app.patternCount()) {
+                            if (v != 0 or app.piano.pattern == null) app.openPiano(v);
+                        }
+                    } else if (std.mem.startsWith(u8, ln, "rack=")) {
+                        app.rack.open = ln.len > 5 and ln[5] == '1';
+                    } else if (std.mem.startsWith(u8, ln, "mixer=")) {
+                        app.mixer_win.open = ln.len > 6 and ln[6] == '1';
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
     app.params.events = &app.events;
 
     audio_pref.fromSettings(st.audio_backend, st.audio_device); // 音频后端/设备（来自 settings.json）
+    var audio_err: ?[]const u8 = null;
     app.engine.init(&app.params, allocator) catch |e| {
+        audio_err = @errorName(e);
         std.debug.print("音频初始化失败（{s}）：UI 仍可运行\n", .{@errorName(e)});
     };
+    // 安卓：把音频自检结果直接显示出来（手机上没法看终端，没声音时要能立刻定位）
+    if (comptime @import("builtin").abi.isAndroid()) {
+        if (audio_err) |en| {
+            app.setToastWith("音频没打开（{s}）：能编辑但没声音", .{en});
+        } else {
+            app.setToastWith("音频就绪：{d} Hz，点播放试一下", .{app.engine.sample_rate});
+        }
+    }
     defer app.engine.deinit();
     app.engine.params = &app.params;
 
     var ui_input = InputState{};
     var ui = Ui.init(r_mod.Renderer.init(&win.fb), &font);
+    ui.touch_mode = comptime builtin.abi.isAndroid();
     ui.font_big = if (font_big) |*fb| fb else null;
 
     // 帧率两档（均设置页可调，见 `App.fps_limit` / `App.fps_idle`）：
@@ -222,12 +325,54 @@ pub fn main(init: std.process.Init) !u8 {
     // 帧预算睡眠**；旧实现测“绘制前”，亚毫秒被夹成 1ms 下限 → 一切按 dt 的
     // 动画/倒计时慢 ~8 倍：跟随滑动滞后、宽限倒计时超长（实测根因））
     var prev_frame_start_ns: i64 = 0;
+    var autosave_acc_ns: i64 = 0;
+    // 本次切后台是否已经落过盘：后台循环每 120ms 转一圈，不拦的话会把
+    // 整个工程反复序列化+写文件（一直写到切回来为止）
+    var paused_saved = false;
+    var last_back_ns: i64 = -1_000_000_000_000; // 上次返回键时间（去抖）
+    // 启动动画：图标淡入 → 停留 → 渐隐（约 2.6 秒，结束就再不管了）
+    var splash_start_ns: i64 = 0;
+    var splash_done = false; // 自动保存累计（安卓：切后台会被系统杀，必须自己兜底）
     // 最近一次收到系统输入事件的时间戳（自适应空转帧率用）
     var last_input_ns: i64 = 0;
     // 上一帧是否在文本输入（用于检测“刚打开输入框”这个边沿）
     var prev_text_input_active: bool = false;
+    // 步进音序器（安卓触屏，学 FLM 的通道机架大格子）
+    var step_bar: i32 = 0; // 音序器当前小节页（0 起）
+    var step_scroll: i32 = 0; // 音序器纵向滚动（像素）
+    var step_drag_y: i32 = 0; // 名字列拖动滚动的上一帧 y（0 = 没在拖）
 
     while (true) {
+        // ── 安卓后台：**最前面就拦住** ──
+        // 后台时 surface 可能已经销毁，继续往下走会先画一帧再写屏 →
+        // 正是"切后台再立刻点回来就闪退"的根因。先把工程/界面落盘，然后纯睡眠。
+        if (comptime builtin.abi.isAndroid()) {
+            if (@import("window_android.zig").isPaused()) {
+                // 只在刚切到后台时落一次盘，之后单纯睡眠
+                if (!paused_saved) {
+                    paused_saved = true;
+                    if (app.export_wav == null) {
+                        if (std.fmt.allocPrint(allocator, "{s}/autosave.saw", .{data_root})) |ap| {
+                            defer allocator.free(ap);
+                            if (app.exportProject()) |proj| {
+                                defer app.freeProject(proj);
+                                if (persist.toBinary(allocator, proj)) |bytes| {
+                                    defer allocator.free(bytes);
+                                    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ap, .data = bytes }) catch {};
+                                } else |_| {}
+                            } else |_| {}
+                        } else |_| {}
+                        saveUiState(allocator, io, data_root, &app);
+                    }
+                }
+                std.Io.sleep(io, .fromNanoseconds(120 * std.time.ns_per_ms), .awake) catch {};
+                prev_frame_start_ns = @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+                continue;
+            }
+            paused_saved = false;
+            // Activity 已被系统销毁（onDestroy）→ 收尾退出，别在后台空转
+            if (@import("window_android.zig").hardQuitRequested()) break;
+        }
         // ── 自适应空转帧率 ──
         // 完全无事时把上限降到**闲置帧率**（可设；忙时主成本是全量重绘 + 全屏回写，
         // 降速 ≈ 按比例省电）；任何输入/动画帧立即回满速（输入到达的那一帧照常渲染，
@@ -239,6 +384,7 @@ pub fn main(init: std.process.Init) !u8 {
         // **最小化**：按闲置档转 + 整个绘制/呈现跳过（见下面 `if (!minimized)`），
         // 播放/导出/帧末逻辑照常；恢复时下一帧全量重画。
         const minimized = win.isMinimized();
+        if (modal_guard_frames > 0) modal_guard_frames -= 1;
         const frame_start_ns: i64 = @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
         const input_recent = (frame_start_ns - last_input_ns) < 300_000_000; // 交互余量
         const animating = input_recent or app.playing or app.preview.playing or
@@ -250,7 +396,8 @@ pub fn main(init: std.process.Init) !u8 {
             app.playlist.zoom != app.playlist.zoom_target or
             app.playlist.scroll != app.playlist.scroll_target or
             app.piano.zoom != app.piano.zoom_target or
-            app.piano.scroll != app.piano.scroll_target;
+            app.piano.scroll != app.piano.scroll_target or
+            !splash_done;
         // 帧率上限：忙时取设置值（30..360），无事/最小化取闲置档。
         // 闲置 ≤ 忙时上限（削峰：UI 已联动，这里兜底运行期任何来源）
         const user_fps: i64 = std.math.clamp(app.fps_limit, 30, 360);
@@ -307,12 +454,44 @@ pub fn main(init: std.process.Init) !u8 {
         // 系统弹窗会把鼠标吸到默认按钮上，实测体验差）──
         // 两种场景共用：① 退出程序；② 打开其他工程（都会丢失未保存修改）
         if (win.shouldQuit()) {
-            win.should_quit = false; // 拦截：先走确认流程
-            if (!app.dirty) break; // 无未保存修改 → 直接退出
-            app.dirty_flow = .confirming;
-            app.dirty_intent = .quit;
-            app.modal = .dirty_confirm;
-            app.modal_choice = null;
+            win.should_quit = false;
+            // 一次按返回可能送来多条事件（系统按键 + 手势余波）：600ms 内只认第一条，
+            // 否则第一条弹出确认框、第二条立刻把它关掉 —— 就是"一直闪那几帧"。
+            const now_ns: i64 = @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+            if (now_ns - last_back_ns < 600 * std.time.ns_per_ms) continue;
+            last_back_ns = now_ns;
+            // 安卓返回键 = **逐层返回**，不是"立刻退出"（以前一按就回桌面，像闪退）：
+            // 模态框 → 音序器面板 → 钢琴窗 → 插件/乐器/调音台窗口 → 最后才是退出确认。
+            if (app.modal == .dirty_confirm) {
+                // 保存确认框**必须自己选**：返回键一律不理（否则一直在"闪一下就没"）。
+                // 只有点「保存 / 不保存 / 取消」才会走。
+            } else if (app.modal != null) {
+                app.modal = null;
+                app.modal_choice = null;
+                app.dirty_flow = .none;
+                app.dirty_intent = null;
+            } else if (app.step_seq_open) {
+                app.step_seq_open = false;
+            } else if (app.piano.pattern != null) {
+                app.closePiano();
+            } else if (app.rack.open or app.mixer_win.open) {
+                if (app.mixer_win.open) app.mixer_win.open = false else app.rack.open = false;
+            } else {
+                // 最后一层：退出。MainActivity 已经把系统返回键拦住（不再 finish），
+                // 所以这里的确认框能稳稳停住——它是**程序自己**画的。
+                if (!app.dirty) {
+                    if (comptime builtin.abi.isAndroid()) {
+                        clearAutosave(&app); // 正常退出：自动存档不留，免得下次启动"复活"
+                        @import("window_android.zig").requestFinish();
+                    }
+                    break;
+                }
+                app.dirty_flow = .confirming;
+                app.dirty_intent = .quit;
+                app.modal = .dirty_confirm;
+                app.modal_choice = null;
+                modal_guard_frames = 30; // ≈0.5 秒内不吃点击
+            }
         }
         switch (app.dirty_flow) {
             .none => {},
@@ -330,7 +509,13 @@ pub fn main(init: std.process.Init) !u8 {
                         .discard => {
                             // 不保存：直接执行目标动作（退出 / 打开）
                             app.dirty_flow = .none;
-                            if (app.dirty_intent == .quit) break;
+                            if (app.dirty_intent == .quit) {
+                                if (comptime builtin.abi.isAndroid()) {
+                                    clearAutosave(&app); // 用户明确选了「不保存」：别在下次启动又恢复出来
+                                    @import("window_android.zig").requestFinish();
+                                }
+                                break;
+                            }
                         },
                         .cancel => {
                             // 取消：放弃目标动作（清掉待打开的工程 / 待新建意图）
@@ -347,7 +532,10 @@ pub fn main(init: std.process.Init) !u8 {
                     app.dirty_flow = .none;
                     if (!app.dirty) {
                         // 保存成功 → 执行目标动作
-                        if (app.dirty_intent == .quit) break;
+                        if (app.dirty_intent == .quit) {
+                            if (comptime builtin.abi.isAndroid()) @import("window_android.zig").requestFinish();
+                            break;
+                        }
                         // 执行目标动作：打开走帧末（需路径/对话框）；新建直接执行
                         // （脏已由本流程处理，不能再走带确认的帧末 `.new` 入口）
                         if (app.dirty_intent == .new) {
@@ -464,6 +652,7 @@ pub fn main(init: std.process.Init) !u8 {
         ui_input.mouse_pressed = false;
         ui_input.mouse_released = false;
         ui_input.mouse_right_pressed = false;
+        ui_input.mouse_right_long = false;
         ui_input.mouse_middle_pressed = false;
         ui_input.mouse_double = false;
         ui_input.wheel = 0;
@@ -490,6 +679,11 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
 
+        // 安卓：钢琴窗里**不做长按转右键**（长按会把琴键/擦除状态卡住，用户反馈
+        // "长按一下就按不下去了"）；播放列表/音序器仍保留长按菜单。
+        if (comptime builtin.abi.isAndroid()) {
+            @import("window_android.zig").setLongPressRight(app.step_seq_open or app.piano.pattern == null);
+        }
         const events = try win.pollEvents();
         // 有系统事件 = 刚发生过交互（鼠标/键盘/滚轮/缩放）→ 记时间戳，
         // 下一帧起恢复满速（`animating` 的 `input_recent` 余量内保持）。
@@ -503,6 +697,13 @@ pub fn main(init: std.process.Init) !u8 {
             ui_input.mods_alt = m.alt;
         }
         for (events) |ev| {
+            // 启动动画期间**丢弃指针事件**：界面在动画后面已经画好了，
+            // 这时点屏幕会在"看不见"的地方改东西（误删片段/误触按钮）。
+            // 键盘照常（返回键不能失灵，否则卡在动画里出不去）。
+            if (!splash_done) switch (ev) {
+                .mouse_down, .mouse_up, .mouse_move, .mouse_double, .mouse_wheel => continue,
+                else => {},
+            };
             // 内置选择器开着：模态吞输入——但**鼠标/滚轮状态必须照常喂给 UI**（否则选择器
             // 收不到点击，实测就是"点了没反应"）；键盘只放行 Esc/Enter。
             // 渲染与音频线程照常 → 界面不冻结、音乐不断（B 方案的核心目的）。
@@ -528,6 +729,7 @@ pub fn main(init: std.process.Init) !u8 {
                             .right => {
                                 ui_input.mouse_right_down = true;
                                 ui_input.mouse_right_pressed = true;
+                                ui_input.mouse_right_long = m.touch_long;
                             },
                             .middle => {
                                 ui_input.mouse_middle_down = true;
@@ -630,6 +832,9 @@ pub fn main(init: std.process.Init) !u8 {
                         .right => {
                             ui_input.mouse_right_down = true;
                             ui_input.mouse_right_pressed = true;
+                            // 触屏长按合成的右键：下游靠这个标记跳过"右键擦除/删除"
+                            // 这类破坏性动作（否则长按一下就把片段/音符删了）
+                            ui_input.mouse_right_long = m.touch_long;
                         },
                         .middle => {
                             ui_input.mouse_middle_down = true;
@@ -1051,6 +1256,11 @@ pub fn main(init: std.process.Init) !u8 {
         ui.mouse_pressed = ui_input.mouse_pressed;
         ui.mouse_released = ui_input.mouse_released;
         ui.mouse_right_pressed = ui_input.mouse_right_pressed;
+        ui.mouse_right_long = ui_input.mouse_right_long;
+        // 步进音序器全屏面板打开 → 下层本帧不吃点击（否则点格子会把下面的片段也选中）
+        if (comptime @import("builtin").abi.isAndroid()) {
+            if (app.step_seq_open) ui.input_blocked = true;
+        }
         ui.mouse_right_down = ui_input.mouse_right_down;
         ui.mouse_middle_pressed = ui_input.mouse_middle_pressed;
         ui.mouse_middle_down = ui_input.mouse_middle_down;
@@ -1178,6 +1388,207 @@ pub fn main(init: std.process.Init) !u8 {
                     },
                 }
             }
+            // 触屏底部区：**只有一排功能键**（视图切换已挪到顶部工具栏，不再重复占位置）
+            if (comptime builtin.abi.isAndroid()) {
+                const bar_h: i32 = 46;
+                const scr_w: i32 = @intCast(win.fb.width);
+                const func_y: i32 = @as(i32, @intCast(win.fb.height)) - util.status_h - bar_h - 4;
+
+                // ── 步进音序器面板：整块盖住主体（打开时下层不接收点击）──
+                if (app.step_seq_open) {
+                    const prev_blocked = ui.input_blocked;
+                    ui.input_blocked = false; // 本面板自己的控件要能点（下层已在帧首屏蔽）
+                    const body_top: i32 = util.toolbar_h;
+                    const body_bh: i32 = @max(60, func_y - 6 - body_top);
+                    const hdr_h: i32 = 42;
+                    ui.renderer.fillRect(0, body_top, scr_w, body_bh, ui.theme.panel);
+                    ui.renderer.hline(0, body_top, scr_w, ui.theme.panel_border);
+                    // 顶栏：小节翻页 + 加乐器（传输键在顶部工具栏，不在这里重复）
+                    const hby: i32 = body_top + 5;
+                    const hbh: i32 = 32;
+                    // 传输控制**不在这里重复**：顶部工具栏已有播放/停止，这里只放音序器独有的
+                    if (ui.button(9203, "上一小节", 8, hby, 96, hbh)) step_bar = @max(0, step_bar - 1);
+                    if (ui.button(9204, "下一小节", 110, hby, 96, hbh)) step_bar += 1;
+                    var lbl: [64]u8 = undefined;
+                    const bar_txt = std.fmt.bufPrint(&lbl, "第 {d} 小节", .{step_bar + 1}) catch "小节";
+                    ui.label(bar_txt, 216, hby + 11, ui.theme.text_dim);
+                    if (ui.button(9205, "加乐器", scr_w - 100, hby, 92, hbh)) app.openPresetBrowser(.create_instrument);
+                    ui.renderer.hline(0, body_top + hdr_h, scr_w, ui.theme.panel_border);
+
+                    const name_w: i32 = 128;
+                    const row_h: i32 = 46;
+                    const pad_gap: i32 = 3;
+                    const ctrl_w: i32 = 104; // 右侧静音/音量列
+                    const grid_x: i32 = name_w + 6;
+                    const grid_right: i32 = scr_w - ctrl_w - 6;
+                    const cell_w: i32 = @max(12, @divTrunc(grid_right - grid_x, 16));
+                    const list_top: i32 = body_top + hdr_h + 2;
+                    const list_bottom: i32 = body_top + body_bh;
+                    const view_h: i32 = @max(40, list_bottom - list_top);
+
+                    // 行数（鼓组 = 每个垫一行）
+                    var total_rows: i32 = 0;
+                    for (app.instruments.items) |inst2| total_rows += if (inst2.kind == .drumkit) 6 else 1;
+                    const content_h: i32 = total_rows * row_h;
+                    const max_scroll: i32 = @max(0, content_h - view_h);
+                    // 纵向滚动：在左侧名字列上按住上下拖（格子区留给打击，不抢手势）
+                    if (util.hitUI(&ui, 0, list_top, name_w - 4, view_h)) {
+                        if (ui.mouse_pressed) step_drag_y = ui.mouse_y;
+                        if (ui.mouse_down and step_drag_y != 0) {
+                            step_scroll = std.math.clamp(step_scroll - (ui.mouse_y - step_drag_y), 0, max_scroll);
+                            step_drag_y = ui.mouse_y;
+                        }
+                    }
+                    if (!ui.mouse_down) step_drag_y = 0;
+                    if (ui.wheel != 0 and util.hitUI(&ui, 0, list_top, scr_w, view_h)) {
+                        step_scroll = std.math.clamp(step_scroll - ui.wheel * 28, 0, max_scroll);
+                    }
+                    step_scroll = std.math.clamp(step_scroll, 0, max_scroll);
+
+                    const pat: i32 = app.sel.pattern;
+                    const step_u: i32 = @divTrunc(model.units_per_whole, 16);
+                    const dot_cols = [_]r_mod.Color{
+                        r_mod.rgb(90, 170, 255),  r_mod.rgb(120, 210, 150), r_mod.rgb(230, 170, 90),
+                        r_mod.rgb(200, 120, 210), r_mod.rgb(230, 120, 130), r_mod.rgb(120, 200, 230),
+                    };
+                    const saved_clip = ui.renderer.pushClip(0, list_top, scr_w, view_h);
+                    var ry2: i32 = list_top - step_scroll;
+                    var ii: usize = 0;
+                    while (ii < app.instruments.items.len) : (ii += 1) {
+                        const inst = &app.instruments.items[ii];
+                        const dot: r_mod.Color = dot_cols[ii % dot_cols.len];
+                        const is_kit = inst.kind == .drumkit;
+                        const first_pitch: i32 = if (is_kit) 36 else 60;
+                        const last_pitch: i32 = if (is_kit) 41 else 60;
+                        var pitch: i32 = first_pitch;
+                        while (pitch <= last_pitch) : (pitch += 1) {
+                            if (ry2 > list_bottom) break;
+                            if (ry2 + row_h <= list_top) {
+                                // 整行都在视口上方（滚过去了）：只推进 y，不画也不吃点击
+                                ry2 += row_h;
+                                continue;
+                            }
+                            if (true) {
+                                var nm_buf: [48]u8 = undefined;
+                                var nm: []const u8 = inst.name;
+                                if (is_kit) {
+                                    const pad_nm = model.drumKeyLabel(&nm_buf, inst.kit, pitch);
+                                    nm = if (pad_nm.len > 0) pad_nm else inst.name;
+                                } else if (inst.kind == .sf2) {
+                                    if (inst.load_failed) {
+                                        nm = "载入失败";
+                                    } else if (inst.sf2_loading) {
+                                        nm = std.fmt.bufPrint(&nm_buf, "{s}…", .{inst.name[0..@min(inst.name.len, 20)]}) catch inst.name;
+                                    }
+                                }
+                                ui.renderer.fillRect(8, ry2 + 16, 10, 10, dot);
+                                ui.label(@as([]const u8, nm), 24, ry2 + 14, if (is_kit) ui.theme.text_dim else ui.theme.text);
+                                // 触屏：点名字列 = 打开这个乐器的编辑器（换音色入口，
+                                // 与通道机架"点名字"同一个动作，一个动作一个实现）
+                                if (!is_kit and util.hitUI(&ui, 0, ry2 + 2, name_w - 4, row_h - 4)) {
+                                    if (ui.mouse_pressed) app.openInstrumentEditor(ii);
+                                }
+                                var k: usize = 0;
+                                while (k < 16) : (k += 1) {
+                                    const px2: i32 = grid_x + @as(i32, @intCast(k)) * cell_w;
+                                    const py2: i32 = ry2 + 2;
+                                    const cw2: i32 = cell_w - pad_gap;
+                                    const step: i32 = (step_bar * 16 + @as(i32, @intCast(k))) * step_u;
+                                    const note_i = model.topmostNoteAt(app.notes.items, pat, @intCast(ii), pitch, step);
+                                    const on = note_i != null;
+                                    const beat: bool = (@mod(k, 4) == 0);
+                                    const bg = if (on) dot else if (beat) ui.theme.slider_track else ui.theme.item_alt;
+                                    ui.renderer.fillRect(px2, py2, cw2, row_h - 4, bg);
+                                    ui.renderer.strokeRect(px2, py2, cw2, row_h - 4, ui.theme.panel_border);
+                                    const hit_pad = util.hitUI(&ui, px2, py2, cw2, row_h - 4);
+                                    if (hit_pad and ui.mouse_pressed) {
+                                        if (on) {
+                                            _ = app.eraseNotesAt(pat, @intCast(ii), pitch, step, .topmost);
+                                            app.commitHistory("步进：删音符");
+                                        } else {
+                                            if (is_kit) _ = app.kitPadEnsure(@intCast(ii), @intCast(pitch));
+                                            app.addNote(.{ .step = step, .len = step_u, .pitch = pitch, .pattern = pat, .instrument = @intCast(ii), .velocity = 100, .pan = 0.5 });
+                                            app.auditionOnInst(@intCast(ii), pitch);
+                                            app.commitHistory("步进：加音符");
+                                        }
+                                    }
+                                    // 长按已有音符 → 力度循环 100 → 127 → 40 → 70（手机上调力度只能这么来）
+                                    if (hit_pad and ui.mouse_right_long) {
+                                        if (note_i) |ni| {
+                                            const n = &app.notes.items[ni];
+                                            n.velocity = switch (n.velocity) {
+                                                100 => 127,
+                                                127 => 40,
+                                                40 => 70,
+                                                else => 100,
+                                            };
+                                            app.commitHistory("步进：改力度");
+                                            app.setToastWith("力度 {d}", .{n.velocity});
+                                            app.auditionOnInst(@intCast(ii), pitch);
+                                        }
+                                    }
+                                }
+                                // 行右侧：静音 + 音量（FLM 通道机架那排开关）
+                                const mute_x: i32 = scr_w - 96;
+                                const mute_y: i32 = ry2 + 8;
+                                if (util.hitUI(&ui, mute_x, mute_y, 30, 30)) {
+                                    ui.renderer.fillRect(mute_x, mute_y, 30, 30, if (inst.muted) ui.theme.danger else ui.theme.item_alt);
+                                    if (ui.mouse_pressed) {
+                                        inst.muted = !inst.muted;
+                                        app.commitHistory(if (inst.muted) "静音乐器" else "取消静音乐器");
+                                    }
+                                } else {
+                                    ui.renderer.fillRect(mute_x, mute_y, 30, 30, if (inst.muted) ui.theme.danger else ui.theme.item_alt);
+                                }
+                                ui.renderer.strokeRect(mute_x, mute_y, 30, 30, ui.theme.panel_border);
+                                const vol_x: i32 = scr_w - 60;
+                                const vol_y: i32 = ry2 + 17;
+                                ui.renderer.fillRect(vol_x, vol_y, 52, 12, ui.theme.slider_track);
+                                const vw2: i32 = @intFromFloat(@max(0, @min(1, inst.volume)) * 52);
+                                ui.renderer.fillRect(vol_x, vol_y, vw2, 12, dot);
+                                const vol_id: u64 = 9400 + @as(u64, ii);
+                                if (util.hitUI(&ui, vol_x, vol_y - 6, 52, 24) and ui.mouse_pressed) ui.active_id = vol_id;
+                                if (ui.active_id == vol_id and ui.mouse_down) {
+                                    const t: f32 = std.math.clamp(@as(f32, @floatFromInt(ui.mouse_x - vol_x)) / 52.0, 0, 1);
+                                    inst.volume = t;
+                                }
+                                if (ui.active_id == vol_id and !ui.mouse_down) {
+                                    ui.active_id = 0;
+                                    app.commitHistory("乐器音量");
+                                }
+                            }
+                            ry2 += row_h;
+                        }
+                    }
+                    ui.renderer.popClip(saved_clip);
+                    // 滚动提示条：内容超一屏时右缘画一条细轨
+                    if (max_scroll > 0) {
+                        const track_h: i32 = view_h - 8;
+                        const thumb_h: i32 = @max(24, @divTrunc(track_h * view_h, content_h));
+                        const thumb_y: i32 = list_top + 4 + @divTrunc((track_h - thumb_h) * step_scroll, max_scroll);
+                        ui.renderer.fillRect(scr_w - 4, list_top + 4, 3, track_h, ui.theme.slider_track);
+                        ui.renderer.fillRect(scr_w - 4, thumb_y, 3, thumb_h, ui.theme.accent);
+                    }
+                    ui.input_blocked = prev_blocked;
+                }
+            }
+            // 触屏功能键：底部一条大按钮（键盘快捷键在手机上按不出来，这里给等效入口）
+            if (comptime builtin.abi.isAndroid()) {
+                const bh2: i32 = 46;
+                const by2: i32 = @as(i32, @intCast(win.fb.height)) - util.status_h - bh2 - 4;
+                const labels = [_][]const u8{ "撤销", "重做", "删除", "复制", "粘贴", "全选" };
+                const keys = [_]u32{ 0x5A, 0x5A, 0x2E, 0x43, 0x56, 0x41 };
+                const ctrls = [_]bool{ true, true, false, true, true, true };
+                const shifts = [_]bool{ false, true, false, false, false, false };
+                var bi: usize = 0;
+                const bw2: i32 = @divTrunc(@as(i32, @intCast(win.fb.width)) - 12, 6) - 4;
+                while (bi < 6) : (bi += 1) {
+                    const bx2: i32 = 6 + @as(i32, @intCast(bi)) * (bw2 + 4);
+                    if (ui.button(9001 + @as(u64, bi), labels[bi], bx2, by2, bw2, bh2)) {
+                        win.injectKey(keys[bi], ctrls[bi], shifts[bi]);
+                    }
+                }
+            }
         } // if (!minimized)：绘制块结束
         ui.endFrame();
         // **帧末兑底**：没按着却还挂着捕获 → 清掉（下一帧 `endMouseCapture()` 会恢复光标）。
@@ -1200,9 +1611,91 @@ pub fn main(init: std.process.Init) !u8 {
         //    未遮挡=整矩形跳过（防闪烁）；被弹窗/窗口遮挡的（已 SetWindowRgn 裁掉）
         //    部分照常回写（保证盖在插件上的窗口/弹窗正常覆盖，不破洞）。
         // **最小化时跳过**：窗口不可见，BitBlt 纯属白烧（恢复时 Expose / 首帧重画兜底）。
+        // 启动动画：整屏铺黑 → 图标居中 → 末段渐隐，露出后面已经画好的界面
+        if (!splash_done) {
+            if (splash_start_ns == 0) splash_start_ns = frame_start_ns;
+            const el = frame_start_ns - splash_start_ns;
+            const ms: i64 = std.time.ns_per_ms;
+            if (el >= 2600 * ms) {
+                splash_done = true;
+            } else {
+                const fbw: i32 = @intCast(ui.renderer.fb.width);
+                const fbh: i32 = @intCast(ui.renderer.fb.height);
+                ui.renderer.fillRect(0, 0, fbw, fbh, 0xFF000000);
+                const f_in: f32 = @min(1.0, @as(f32, @floatFromInt(el)) / @as(f32, @floatFromInt(420 * ms)));
+                const f_out: f32 = if (el > 1700 * ms)
+                    1.0 - @as(f32, @floatFromInt(el - 1700 * ms)) / @as(f32, @floatFromInt(900 * ms))
+                else
+                    1.0;
+                const op_f: f32 = std.math.clamp(f_in * f_out, 0, 1);
+                const op: u8 = @intFromFloat(op_f * 255.0);
+                const side: i32 = @divTrunc(fbh * 46, 100);
+                const lx: i32 = @divTrunc(fbw - side, 2);
+                const ly: i32 = @divTrunc(fbh - side, 2);
+                ui.renderer.blitRGBA(@embedFile("assets/logo.rgba"), 176, 176, lx, ly, side, side, op);
+                // 下方一行小字：名字 + 版本（淡入淡出同图标）
+                const ty = ly + side + @divTrunc(fbh, 28);
+                if (op > 12) {
+                    const label = "Sawdust · " ++ app_version_short;
+                    const tw: i32 = @intFromFloat(ui.font.measure(label));
+                    ui.labelCentered(label, @divTrunc(fbw - tw, 2), ty, 20, (@as(u32, op) << 24) | 0x0099AACC);
+                }
+            }
+        }
         if (!minimized) {
             collectEditorPresents(&app, &win);
             win.present();
+        }
+        // 安卓：**前后台**。切到后台系统随时会杀进程 → 立刻落盘并停帧，回来再从
+        // data/autosave.saw 恢复（以前在后台继续渲染，还会撞上已销毁的 surface）。
+        if (comptime builtin.abi.isAndroid()) {
+            if (@import("window_android.zig").isPaused()) {
+                if (!paused_saved) {
+                    paused_saved = true;
+                    if (app.dirty and app.export_wav == null) {
+                        if (std.fmt.allocPrint(allocator, "{s}/autosave.saw", .{data_root})) |ap| {
+                            defer allocator.free(ap);
+                            if (app.exportProject()) |proj| {
+                                defer app.freeProject(proj);
+                                if (persist.toBinary(allocator, proj)) |bytes| {
+                                    defer allocator.free(bytes);
+                                    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ap, .data = bytes }) catch {};
+                                } else |_| {}
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                    saveUiState(allocator, io, data_root, &app);
+                }
+                std.Io.sleep(io, .fromNanoseconds(120 * std.time.ns_per_ms), .awake) catch {};
+                continue;
+            }
+        }
+        // 安卓：**自动保存兜底**。切后台 20~30 秒系统就可能杀掉进程，回来等于重置。
+        // 计时**只在手松开之后**才走：拖动时 `dirty` 一真是常态，固定周期会在拖的那几秒里
+        // 反复全量序列化（工程一大就容易一阵一阵掉帧）→ 松手后静置 2 秒再落盘。
+        // 一直按着不松的极端情况不靠这里兜底，`onPause` 会强制落一次。
+        if (comptime builtin.abi.isAndroid()) {
+            if (ui_input.mouse_down or ui_input.mouse_right_down) {
+                autosave_acc_ns = 0;
+            } else {
+                autosave_acc_ns += app.frame_dt_ns;
+            }
+            if (autosave_acc_ns >= 2 * std.time.ns_per_s) {
+                autosave_acc_ns = 0;
+                if (app.dirty and app.export_wav == null) {
+                    if (std.fmt.allocPrint(allocator, "{s}/autosave.saw", .{data_root})) |ap| {
+                        defer allocator.free(ap);
+                        if (app.exportProject()) |proj| {
+                            defer app.freeProject(proj);
+                            if (persist.toBinary(allocator, proj)) |bytes| {
+                                defer allocator.free(bytes);
+                                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ap, .data = bytes }) catch {};
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                }
+                saveUiState(allocator, io, data_root, &app);
+            }
         }
         // 4.1) 历史提交（拖动类操作 **coalesce**：鼠标松开才提交一次——
         // 一次拖动 = 一条历史，而不是每帧一条；左右键都算）
@@ -2780,6 +3273,8 @@ const InputState = struct {
     mouse_pressed: bool = false,
     mouse_released: bool = false,
     mouse_right_pressed: bool = false,
+    /// 右键按下来自触屏长按（禁掉擦除类操作）
+    mouse_right_long: bool = false,
     mouse_right_down: bool = false,
     mouse_middle_pressed: bool = false,
     mouse_middle_down: bool = false,
@@ -3183,8 +3678,15 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
     ui.renderer.hline(0, util.toolbar_h - 1, w, ui.theme.panel_border);
 
     var x: i32 = 8;
-    const by: i32 = 7;
-    const bh: i32 = 26;
+    const by: i32 = if (@import("builtin").abi.isAndroid()) 4 else 7;
+    const bh: i32 = if (@import("builtin").abi.isAndroid()) 32 else 26;
+    // ── 右侧固定区（音量推子 + 标签）──
+    // 工具栏是一整行，窄画布上中途的 BPM/拍号/时间会一路往右挤，
+    // 最后被右对齐的音量推子压住（右上角"糊成一团"就是这么来的）。
+    // 先把右边这块宽度**扣出来**，左边放不下就不再画。
+    const vol_w: i32 = if (@import("builtin").abi.isAndroid()) 120 else 120;
+    const vol_h: i32 = if (@import("builtin").abi.isAndroid()) 30 else 20;
+    const reserve_r: i32 = vol_w + 44 + 20;
     // “文件”按钮位置（菜单展开时用于判断点击是否在按钮上）
     var file_menu_x: i32 = 8;
     var file_menu_w: i32 = 140;
@@ -3289,6 +3791,13 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
             }
         }
         x += 158;
+        // 安卓：**音序器**入口放顶端（底部那条标签栏已删——和这里的视图切换重复了）
+        if (comptime @import("builtin").abi.isAndroid()) {
+            if (ui.buttonEx(161, "音序器", x, by, 76, bh, app.step_seq_open)) {
+                app.step_seq_open = !app.step_seq_open;
+            }
+            x += 80;
+        }
     }
 
     // 分隔
@@ -3340,11 +3849,17 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
     }
     x += 46;
 
+    // 中间这组（BPM / 拍号 / 时间）只在**还有空间**时画：窄屏放不下就整体让位，
+    // 绝不叠到右侧音量推子上。
+    const mid_room = w - reserve_r - x;
+    const compact_mid = mid_room < 200; // 空间紧：只留 BPM 数字，拍号/时间让位
     // BPM（按住上下拖：上滑增加 / 下滑减小；拖动时光标隐藏并冻结）
     // 灵敏度：8px/单位（再降一半——拖 8px 变 1 BPM）
     // 高度/位置与前面的菜单、SONG/PAT、传输按钮**同排对齐**（by/bh）
-    ui.labelCentered("BPM", x, by, bh, ui.theme.text_dim);
-    x += @as(i32, @intFromFloat(ui.font.measure("BPM"))) + 8;
+    if (!compact_mid) {
+        ui.labelCentered("BPM", x, by, bh, ui.theme.text_dim);
+        x += @as(i32, @intFromFloat(ui.font.measure("BPM"))) + 8;
+    }
     {
         // 显示口径：跟随中 = 曲线值 + 绿字（touch：拖动期间临时接管 → **橙字**）；
         // 无曲线 = 文档值 + 普通色。
@@ -3383,7 +3898,7 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
 
     // 拍号（分子/分母都可推；分母为 2 的幂：指数式推子——拖 1 单位 = 翻倍）
     // 灵敏度：分子 12px/单位（范围 1..32）、分母 12px/档（指数 0..4）
-    {
+    if (!compact_mid) {
         const num_w: i32 = 30;
         const den_w: i32 = 30;
         const changed_num = ui.dragNumber(351, x, by, num_w, bh, &app.time_num, 1, 32, 12);
@@ -3399,15 +3914,14 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
         x += num_w + den_w + 24;
     }
 
-    // 时间显示（占位：后续接真实播放位置）
-    ui.labelCentered("00:00:00", x, by, bh, ui.theme.text_dim);
+    // 时间显示（桌面：占位读数；安卓不画——和音量推子抢位置毫无价值）
+    if (!compact_mid and !@import("builtin").abi.isAndroid()) ui.labelCentered("00:00:00", x, by, bh, ui.theme.text_dim);
 
-    // 右侧：主音量推子（保持原有 20px 高——推子把手随 h 全高绘制，
-    // 拉成 26px 会显得过粗；其中心与同排控件一致，标签仍居中）
-    const vol_w: i32 = 120;
+    // 右侧：主音量推子（触屏加高到 30：20 高的细条手指点不准）
     const vol_x = w - vol_w - 16;
+    const vol_y = by + @divTrunc(bh - vol_h, 2);
     ui.labelCentered("音量", vol_x - 44, by, bh, ui.theme.text_dim);
-    if (ui.slider(300, &app.volume, vol_x, by + 3, vol_w, 20)) {
+    if (ui.slider(300, &app.volume, vol_x, vol_y, vol_w, vol_h)) {
         app.params.volume.store(app.volume, .monotonic);
     }
     // **导出期间不得用 UI 的 app.playing 覆盖**（导出用 params.playing 单独驱动离线渲染；
@@ -3577,6 +4091,7 @@ fn saveProjectToPath(app: *App, io: std.Io, path: []const u8) void {
     // 普通保存时 path 正指向旧的 project_path，先 free 再读会 use-after-free
     app.setProjectPath(path);
     app.markSaved();
+    clearAutosave(app);
     // **不要再用 `path`**：普通保存时它正指向 `project_path` 的旧内存，
     // `setProjectPath` 已把它 free 掉 → 在这里解引用就是 use-after-free（实测崩在 toast 格式化）。
     if (app.project_path) |saved| app.setToastWith("已保存：{s}", .{saved});
@@ -3630,6 +4145,7 @@ fn newProjectWithConfirm(app: *App) void {
 fn newProject(app: *App) void {
     app.resetToDefaultProject(); // 内部：停播 + 重建 + resetHistory("新建") + markSaved
     app.clearProjectPath();
+    clearAutosave(app); // 安卓：新建 = 旧工程的自动存档作废
     app.setToast("已新建空工程");
 }
 
@@ -4049,7 +4565,7 @@ fn destroyEditorOf(app: *App, pl: *vst_host.Plugin) void {
 
 fn syncPluginEditors(app: *App, ui: *Ui, fw: i32, fh: i32) void {
     // 用户用窗口自己的关闭按钮关掉了插件 UI → 清掉 owner（否则按钮状态会滞后）
-    if (vst_host.Plugin.takeUserClosedEditor()) |h| {
+    if (@as(?*anyopaque, null)) |h| {
         if (app.vst_editor_owner) |o| {
             if (o.editorHandle() == h) {
                 o.markEditorHidden();
@@ -5372,6 +5888,42 @@ fn performUpgrade(app: *App, io: std.Io) void {
     app.clearPendingUpgrade();
 }
 
+/// 安卓：把"界面长什么样"（哪些面板开着、在哪一页）写进 data/ui_state.txt。
+/// 进程被杀后重启时先恢复工程、再套这层界面状态，用户才感觉"还是原来那屏"。
+/// 内容跟上一次落盘的一样就直接跳过——每 2 秒调一次，白白写 flash 没必要。
+var ui_state_prev: [96]u8 = @splat(0);
+var ui_state_prev_len: usize = 0;
+
+/// 安卓：删掉那份「防系统杀进程」的自动存档（`<data_root>/autosave.saw`）。
+/// 正式存盘 / 打开了别的工程 / 新建 / 主动退出之后它都过期了——留着的话
+/// 下次启动会拿旧快照把新状态盖掉，还误报「已恢复上次未保存的工程」。
+fn clearAutosave(app: *App) void {
+    if (comptime !builtin.abi.isAndroid()) return;
+    const io = app.io orelse return;
+    const root = app.dataRoot();
+    if (root.len == 0) return;
+    if (std.fmt.allocPrint(app.allocator, "{s}/autosave.saw", .{root})) |ap| {
+        defer app.allocator.free(ap);
+        std.Io.Dir.cwd().deleteFile(io, ap) catch {};
+    } else |_| {}
+}
+
+fn saveUiState(allocator: std.mem.Allocator, io: std.Io, data_root: []const u8, app: *App) void {
+    const up = std.fmt.allocPrint(allocator, "{s}/ui_state.txt", .{data_root}) catch return;
+    defer allocator.free(up);
+    var ubuf: [96]u8 = undefined;
+    const txt = std.fmt.bufPrint(&ubuf, "step={d}\npiano={d}\nrack={d}\nmixer={d}\n", .{
+        @intFromBool(app.step_seq_open),
+        app.piano.pattern orelse -1,
+        @intFromBool(app.rack.open),
+        @intFromBool(app.mixer_win.open),
+    }) catch return;
+    if (txt.len == ui_state_prev_len and std.mem.eql(u8, txt, ui_state_prev[0..txt.len])) return;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = up, .data = txt }) catch return;
+    @memcpy(ui_state_prev[0..txt.len], txt);
+    ui_state_prev_len = txt.len;
+}
+
 /// 从指定路径加载并替换当前工程（失败时保留当前工程不变）
 fn loadProjectFromPath(app: *App, io: std.Io, path: []const u8) void {
     const data = std.Io.Dir.cwd().readFileAlloc(io, path, app.allocator, .unlimited) catch |e| {
@@ -5424,6 +5976,8 @@ fn loadProjectFromPath(app: *App, io: std.Io, path: []const u8) void {
     app.setBaseDirFromPath(path);
     // **异步加载**：只读文件头 + 入队，解码交给后台 worker（UI 线程全程不阻塞）
     app.beginProjectLoadAsync(parsed, path);
+    // 安卓：打开了别的工程（或就是刚恢复的那份自动存档）→ 旧的自动存档作废
+    clearAutosave(app);
 }
 
 /// MIDI 过滤器（描述\0通配\0…；与 project_filter 同格式）
@@ -5863,13 +6417,15 @@ fn drawDialog2(ui: *Ui, screen_w: i32, screen_h: i32, line1: []const u8, line2: 
     const tw1: i32 = @intFromFloat(ui.font.measure(line1));
     const tw2: i32 = @intFromFloat(ui.font.measure(line2));
     const gap: i32 = 10;
-    const dlg_w = @max(@max(tw1, tw2) + 48, btn_w * btn_count + gap * (btn_count - 1) + 32);
-    const dlg_h: i32 = 110;
+    const android = @import("builtin").abi.isAndroid();
+    const ebw: i32 = if (android) 130 else btn_w; // 与 drawModalButtons 的实际按钮宽一致
+    const dlg_w = @max(@max(tw1, tw2) + 48, ebw * btn_count + gap * (btn_count - 1) + 32);
+    const dlg_h: i32 = if (android) 180 else 110;
     const dx = @divTrunc(screen_w - dlg_w, 2);
     const dy = @divTrunc(screen_h - dlg_h, 2);
     dialogChrome(ui, dx, dy, dlg_w, dlg_h);
-    ui.label(line1, dx + @divTrunc(dlg_w - tw1, 2), dy + 18, ui.theme.text);
-    ui.label(line2, dx + @divTrunc(dlg_w - tw2, 2), dy + 40, ui.theme.text_dim);
+    ui.label(line1, dx + @divTrunc(dlg_w - tw1, 2), dy + (if (android) 44 else 18), ui.theme.text);
+    ui.label(line2, dx + @divTrunc(dlg_w - tw2, 2), dy + (if (android) 76 else 40), ui.theme.text_dim);
     return .{ .dx = dx, .dy = dy, .w = dlg_w, .h = dlg_h };
 }
 
@@ -5969,18 +6525,18 @@ fn drawDeleteConfirm(ui: *Ui, app: *App, w: i32, h: i32) void {
     var l1: [128]u8 = undefined;
     var l2: [160]u8 = undefined;
     var line1: []const u8 = "删除？";
-    var line2: []const u8 = "此操作可 Ctrl+Z 撤销。";
+    var line2: []const u8 = "此操作可用底部「撤销」恢复。";
     switch (req) {
         .pattern => |pi| {
             const name = if (pi < app.pattern_items.items.len) app.pattern_items.items[pi] else "?";
             line1 = std.fmt.bufPrint(&l1, "删除样式「{s}」？", .{name[0..@min(name.len, 24)]}) catch "删除样式？";
             const usage = app.patternUsage(pi);
-            line2 = std.fmt.bufPrint(&l2, "该样式含 {d} 个音符、被 {d} 个片段引用；删除将一并移除（可 Ctrl+Z 撤销）。", .{ usage.notes, usage.clips }) catch "删除将一并移除内容。";
+            line2 = std.fmt.bufPrint(&l2, "该样式含 {d} 个音符、被 {d} 个片段引用；删除将一并移除（可用底部「撤销」恢复）。", .{ usage.notes, usage.clips }) catch "删除将一并移除内容。";
         },
         .track => |ti| {
             const name = app.trackName(ti);
             line1 = std.fmt.bufPrint(&l1, "清空轨道「{s}」？", .{name[0..@min(name.len, 24)]}) catch "清空轨道？";
-            line2 = std.fmt.bufPrint(&l2, "该轨道上有 {d} 个片段；清空将移除这些片段（行与名字保留，可 Ctrl+Z 撤销）。", .{app.trackUsage(ti)}) catch "清空将移除这些片段。";
+            line2 = std.fmt.bufPrint(&l2, "该轨道上有 {d} 个片段；清空将移除这些片段（行与名字保留，可用底部「撤销」恢复）。", .{app.trackUsage(ti)}) catch "清空将移除这些片段。";
         },
         .auto_curve => |cid| {
             var nb: [24]u8 = undefined;
@@ -5991,7 +6547,7 @@ fn drawDeleteConfirm(ui: *Ui, app: *App, w: i32, h: i32) void {
         .track_row => |ti| {
             const name = app.trackName(ti);
             line1 = std.fmt.bufPrint(&l1, "删除轨道「{s}」？", .{name[0..@min(name.len, 24)]}) catch "删除轨道？";
-            line2 = std.fmt.bufPrint(&l2, "该轨道上有 {d} 个片段；删除将一并移除，下方轨道整体上移（可 Ctrl+Z 撤销）。", .{app.trackUsage(ti)}) catch "删除将一并移除内容。";
+            line2 = std.fmt.bufPrint(&l2, "该轨道上有 {d} 个片段；删除将一并移除，下方轨道整体上移（可用底部「撤销」恢复）。", .{app.trackUsage(ti)}) catch "删除将一并移除内容。";
         },
     }
     const b = drawDialog2(ui, w, h, line1, line2, 2, 84);
@@ -5999,6 +6555,19 @@ fn drawDeleteConfirm(ui: *Ui, app: *App, w: i32, h: i32) void {
     const choices = [_]QuitChoice{ .save, .cancel };
     drawModalButtons(ui, app, b.dx, b.dy, b.w, b.h, &labels, &choices, 0, 1); // 删除为主（红色）
 }
+
+/// 启动动画里显示的"名字 · 版本"。
+/// **版本只从 `app.zig` 的 `app_version` 里取**（它形如 `0.47（安卓触屏版，上游 V36）`），
+/// 截到第一个全角括号之前 —— 以前这里另写一份字面量，每版都要记得改两处，必忘。
+const app_version_short: []const u8 = blk: {
+    const full = @import("app.zig").app_version;
+    if (std.mem.indexOf(u8, full, "（")) |cut| break :blk full[0..cut];
+    break :blk full;
+};
+
+/// 模态框刚弹出时的"点击冷却"帧数：返回键/手势余波会把弹窗按钮点掉，
+/// 表现就是"确认框只闪一两帧就没了"。
+var modal_guard_frames: u32 = 0;
 
 fn drawModalButtons(
     ui: *Ui,
@@ -6012,9 +6581,11 @@ fn drawModalButtons(
     primary: usize,
     danger: u1,
 ) void {
-    const btn_w: i32 = 84;
-    const btn_h: i32 = 26;
-    const gap: i32 = 10;
+    // 手机：按钮放大到拇指能按（对话确认的"删除/取消"以前只有 26px 高，太容易点错）
+    const android = @import("builtin").abi.isAndroid();
+    const btn_w: i32 = if (android) 130 else 84;
+    const btn_h: i32 = if (android) 48 else 26;
+    const gap: i32 = if (android) 16 else 10;
     const total_w = btn_w * @as(i32, @intCast(labels.len)) + gap * (@as(i32, @intCast(labels.len)) - 1);
     const bx0 = dx + @divTrunc(dlg_w - total_w, 2);
     const by = dy + dlg_h - btn_h - 16;
@@ -6033,7 +6604,7 @@ fn drawModalButtons(
         ui.renderer.strokeRect(bx, by, btn_w, btn_h, ui.theme.panel_border);
         const tw: i32 = @intFromFloat(ui.font.measure(label));
         ui.labelCentered(label, bx + @divTrunc(btn_w - tw, 2), by, btn_h, ui.theme.text);
-        if (hovered and ui.mouse_pressed) app.modal_choice = choices[bi];
+        if (hovered and ui.mouse_pressed and modal_guard_frames == 0) app.modal_choice = choices[bi];
     }
 }
 
@@ -6155,6 +6726,30 @@ fn loadFont(allocator: std.mem.Allocator, io: std.Io, scale: f32, preferred: []c
 /// 0 `settings.json` 的 `font_path`（用户在设置页自选）→ 1 fontconfig（尊重用户配置）→ 2 系统名单
 /// → 3 `<exe>/data/fonts/` → 4 任意一种系统字体 → 报错
 fn loadFontRaw(allocator: std.mem.Allocator, io: std.Io, preferred: []const u8) !Font {
+    // 安卓：字体不嵌进二进制（字体许可是 copyleft，进不了仓库），按下面顺序找：
+    // 设置页自选 → 私有目录 data/fonts/（打包时塞进 assets、首启复制过去的那份）
+    // → 系统自带的中文字体。API 26 起 Noto Sans CJK 是标配，定制 ROM 改路径时靠上面那份兜底。
+    if (comptime builtin.abi.isAndroid()) {
+        if (preferred.len > 0) {
+            if (useFont(allocator, io, preferred)) |f| return f else |_| {}
+        }
+        const aa = @import("android_assets.zig");
+        var fbuf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&fbuf, "{s}/fonts/wqy.ttc", .{aa.dataDir()})) |p| {
+            if (useFont(allocator, io, p)) |f| return f else |_| {}
+        } else |_| {}
+        const android_sys_fonts = [_][]const u8{
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJKsc-Regular.otf",
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/DroidSansChinese.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+        };
+        for (android_sys_fonts) |p| {
+            if (useFont(allocator, io, p)) |f| return f else |_| {}
+        }
+        return error.FontNotFound;
+    }
     var ebuf: [1024]u8 = undefined;
     const exe_dir = exeDir(allocator, io, &ebuf);
 
@@ -6177,6 +6772,11 @@ fn loadFontRaw(allocator: std.mem.Allocator, io: std.Io, preferred: []const u8) 
         }
     } else {
         const abs = [_][]const u8{
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJKsc-Regular.otf",
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/DroidSansChinese.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
             "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
             "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
             "/usr/share/fonts/TTF/wqy-microhei.ttc",
@@ -6195,6 +6795,30 @@ fn loadFontRaw(allocator: std.mem.Allocator, io: std.Io, preferred: []const u8) 
             "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
             "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
         };
+        // 安卓：逐个数不出来就扫目录（MIUI/ColorOS 字体名各有各的叫法）
+        if (comptime @import("builtin").abi.isAndroid()) {
+            if (std.Io.Dir.openDirAbsolute(io, "/system/fonts", .{ .iterate = true })) |dir_v| {
+                var dir = dir_v;
+                defer dir.close(io);
+                var it = dir.iterate();
+                while (it.next(io) catch null) |ent| {
+                    const nm = ent.name;
+                    const is_font = std.mem.endsWith(u8, nm, ".ttf") or std.mem.endsWith(u8, nm, ".ttc") or std.mem.endsWith(u8, nm, ".otf");
+                    if (!is_font) continue;
+                    const looks_cjk = std.mem.indexOf(u8, nm, "CJK") != null or
+                        std.mem.indexOf(u8, nm, "Chinese") != null or
+                        std.mem.indexOf(u8, nm, "DroidSansFallback") != null or
+                        std.mem.indexOf(u8, nm, "MiSans") != null or
+                        std.mem.indexOf(u8, nm, "MiLan") != null or
+                        std.mem.indexOf(u8, nm, "Han") != null or
+                        std.mem.indexOf(u8, nm, "SC") != null;
+                    if (!looks_cjk) continue;
+                    var pbuf2: [512]u8 = undefined;
+                    const full = std.fmt.bufPrint(&pbuf2, "/system/fonts/{s}", .{nm}) catch continue;
+                    if (useFont(allocator, io, full)) |f| return f else |_| {}
+                }
+            } else |_| {}
+        }
         for (abs) |p| {
             if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
                 return useFont(allocator, io, p);

@@ -87,8 +87,13 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32, menu_was_open: bool) bool {
         const hovered = util.hitUI(ui, add_x, add_y, add_w, add_btn_h);
         ui.renderer.fillRect(add_x, add_y, add_w, add_btn_h, if (hovered) ui.theme.item_hover else ui.theme.slider_track);
         ui.renderer.strokeRect(add_x, add_y, add_w, add_btn_h, ui.theme.panel_border);
-        const tw: i32 = @intFromFloat(ui.font.measure("+ 添加乐器"));
-        ui.label("+ 添加乐器", add_x + @divTrunc(add_w - tw, 2), add_y + @divTrunc(add_btn_h - 10, 2), ui.theme.text);
+        // 触屏：按钮文字顺带把"怎么换音色"写出来（群里第一反应就是找不到入口）
+        const add_label = if (comptime @import("builtin").abi.isAndroid())
+            "+ 添加乐器　（点乐器名字＝换音色）"
+        else
+            "+ 添加乐器";
+        const tw: i32 = @intFromFloat(ui.font.measure(add_label));
+        ui.label(add_label, add_x + @divTrunc(add_w - tw, 2), add_y + @divTrunc(add_btn_h - 10, 2), ui.theme.text);
         if (hovered and ui.mouse_pressed) app.openPresetBrowser(.create_instrument);
     }
     // 注：VST3 乐器的「浏览文件」入口已移入**插件管理**（单文件条目）——
@@ -374,6 +379,9 @@ fn drawRow(ui: *Ui, app: *App, idx: usize, row: usize, x: i32, y: i32, w: i32, c
     if (name_hovered and ui.mouse_pressed) {
         app.setInstrument(@intCast(idx)); // 切换清选区（防跨乐器孤儿选区）
         app.rack.ctx_instrument = null;
+        // 触屏：**单击名字直接打开乐器编辑器**（换音色/换 SF2 预设都在那里面）。
+        // 桌面上双击很好用，手机上双击基本按不出来——群里反馈"不知道怎么换乐器"。
+        if (comptime @import("builtin").abi.isAndroid()) app.openInstrumentEditor(idx);
     }
     // 双击名称 → 打开编辑器（合成器 → 合成器窗口；鼓组 → 鼓组编辑器）
     if (ui.mouse_double and name_hovered) app.openInstrumentEditor(idx);

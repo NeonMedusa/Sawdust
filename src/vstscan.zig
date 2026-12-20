@@ -10,9 +10,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const host = @import("vst_host.zig");
+const host = (if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 const vst_scan = @import("vst_scan.zig");
-const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
+const ivstevents = if (@import("builtin").os.tag == .linux and @import("builtin").abi.isAndroid()) @import("vst_stub.zig").pluginterfaces.vst.ivstevents else @import("zig_vst3").pluginterfaces.vst.ivstevents;
 
 // 消息泵（--editor 冒烟用）
 const POINT = extern struct { x: i32, y: i32 };
