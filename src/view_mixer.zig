@@ -491,7 +491,8 @@ fn drawEffectPanel(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
 const capture_row_h: i32 = 22;
 
 /// 右区「输入源」行：`输入源 ▸ <设备 · 输入 N>  [听]`。
-/// 点击左侧条 → 展开下拉；右侧小方框 = **监听开关**（默认开；只有武装才会真正打开设备）。
+/// 点击左侧条 → 展开下拉；右侧小方框 = **监听开关**（默认关：选源+武装直接录、不外放；
+/// 耳返由用户点开——开着且武装时输入进通道送扬声器，外放会啸叫。只有武装才会真正打开设备）。
 fn drawCaptureRow(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32) void {
     const mc = &app.mixer_channels_state.items[ci];
     const bh = capture_row_h - 4;
@@ -537,6 +538,7 @@ fn drawCaptureRow(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32) void {
         ui.label("听", mx + 3, my + 1, if (on) ui.theme.text else ui.theme.text_dim);
         if (hov and ui.mouse_pressed) {
             mc.capture.monitor = !mc.capture.monitor;
+            if (mc.capture.monitor) app.setToast("监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响");
             app.commitHistory("切换输入监听");
         }
     }

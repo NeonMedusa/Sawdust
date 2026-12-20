@@ -483,8 +483,8 @@ pub const SavedCapture = struct {
     port: u8 = 0,
     /// false = 单声道（只取 `port`）；true = 立体声对（`port` + `port+1`）
     stereo: bool = false,
-    /// 监听开关（默认开）
-    monitor: bool = true,
+    /// 监听开关（**默认关**：直接录不外放；耳返由用户点 `[听]` 自己开）
+    monitor: bool = false,
 };
 
 pub const Project = struct {
@@ -583,6 +583,10 @@ pub const Settings = struct {
     audio_backend: i32 = 0,
     /// 音频输出设备名（"" = 系统默认）
     audio_device: []const u8 = "",
+    /// 请求 WASAPI 独占模式（仅 Windows；打开失败引擎自动回退共享，见 `audio.ExclusiveFallback`）
+    audio_exclusive: bool = false,
+    /// 请求每周期帧数（0 = 设备/后端默认；合法范围见 `audio_pref.sanitizeBuffer`）
+    audio_buffer_frames: i32 = 0,
     /// 自选字体文件路径（"" = 自动探测：fontconfig → 系统名单 → data/fonts/）
     font_path: []const u8 = "",
     /// **节拍器开关**（§11.48.5：监听信号；不进工程存档，只存这里）
@@ -625,6 +629,8 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
         .ui_scale = 1.5,
         .audio_backend = 2,
         .audio_device = "USB Audio",
+        .audio_exclusive = true,
+        .audio_buffer_frames = 256,
         .font_path = "C:\\Fonts\\mi.ttf",
     });
     defer allocator.free(json);
@@ -638,6 +644,8 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
     try std.testing.expectEqual(@as(f32, 1.5), parsed.value.ui_scale);
     try std.testing.expectEqual(@as(i32, 2), parsed.value.audio_backend);
     try std.testing.expectEqualStrings("USB Audio", parsed.value.audio_device);
+    try std.testing.expect(parsed.value.audio_exclusive);
+    try std.testing.expectEqual(@as(i32, 256), parsed.value.audio_buffer_frames);
     try std.testing.expectEqualStrings("C:\\Fonts\\mi.ttf", parsed.value.font_path);
 
     // 未知字段忽略；缺字段 → 默认值（老 settings.json 照旧能读）
@@ -647,6 +655,8 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
     try std.testing.expect(parsed2.value.ui_scale_auto);
     try std.testing.expectEqual(@as(f32, 1.0), parsed2.value.ui_scale);
     try std.testing.expectEqual(@as(i32, 0), parsed2.value.audio_backend);
+    try std.testing.expect(!parsed2.value.audio_exclusive); // 老 settings.json 没有的字段 → 默认共享
+    try std.testing.expectEqual(@as(i32, 0), parsed2.value.audio_buffer_frames);
     try std.testing.expectEqualStrings("", parsed2.value.font_path);
     try std.testing.expect(!parsed2.value.open_last);
     try std.testing.expectEqualStrings("", parsed2.value.last_project);
@@ -1928,17 +1938,17 @@ test "persist: v13 新增通道录音字段清单——introducedVersion 必须�
             try std.testing.expectEqualStrings("capture", fname);
         }
     }
-    // 旧档（< v13）不读 capture → 默认空 = 无输入源，监听默认开
+    // 旧档（< v13）不读 capture → 默认空 = 无输入源，监听默认关（不外放）
     const d = SavedCapture{};
     try std.testing.expectEqual(@as(usize, 0), d.device.len);
     try std.testing.expectEqual(@as(u8, 0), d.port);
     try std.testing.expect(!d.stereo);
-    try std.testing.expect(d.monitor);
+    try std.testing.expect(!d.monitor);
 }
 
 test "persist: 通道录音输入源——二进制往返（设备名/端口/单双声道/监听）" {
     const a = std.testing.allocator;
-    var cap = SavedCapture{ .device = "麦克风 (Realtek)", .port = 1, .stereo = true, .monitor = false };
+    var cap = SavedCapture{ .device = "麦克风 (Realtek)", .port = 1, .stereo = true, .monitor = true };
     var mix = [_]SavedMixerChannel{.{ .volume = 0.75, .capture = cap }};
     const project = Project{ .mixer = &mix };
     const bytes = try toBinary(a, project);
@@ -1950,7 +1960,7 @@ test "persist: 通道录音输入源——二进制往返（设备名/端口/单
     try std.testing.expectEqualStrings("麦克风 (Realtek)", got.device);
     try std.testing.expectEqual(@as(u8, 1), got.port);
     try std.testing.expect(got.stereo);
-    try std.testing.expect(!got.monitor);
+    try std.testing.expect(got.monitor);
     cap.device = ""; // 旌旗：改局部不影响断言（防编译器告警未使用）
 }
 

@@ -1847,8 +1847,10 @@ pub const CaptureSource = struct {
     port: u8 = 0,
     /// false = 单声道（只取 `port`）；true = 立体声对（`port` + `port+1`）
     stereo: bool = false,
-    /// 监听开关（默认开；**只有武装的通道**才真正打开设备，见 `docs/recording.md` §2）
-    monitor: bool = true,
+    /// 监听开关（**默认关**：不戴耳机也能直接录，选源+武装不会外放啸叫；
+    /// 耳返/电吉他实时监听由用户自己点 `[听]` 打开。开着且真武装时输入会混进通道送到
+    /// 扬声器，外放会声学啸叫，见 `docs/recording.md` §2）
+    monitor: bool = false,
 
     pub fn isSet(self: *const CaptureSource) bool {
         return self.device_len > 0;
@@ -2213,6 +2215,10 @@ pub const SettingsDraft = struct {
     audio_backend: audio_pref.Backend = .auto,
     audio_device: [audio_pref.device_name_cap]u8 = @splat(0),
     audio_device_len: usize = 0,
+    /// 低延迟：请求独占模式（Windows WASAPI；失败引擎自动回退共享）
+    audio_exclusive: bool = false,
+    /// 低延迟：请求每周期帧数（0 = 设备/后端默认）
+    audio_buffer_frames: u32 = 0,
 
     pub fn audioDevice(self: *const SettingsDraft) []const u8 {
         return self.audio_device[0..self.audio_device_len];
@@ -14268,9 +14274,29 @@ pub const App = struct {
         return "";
     }
 
+    /// 把各通道的监听开关发布到音频参数（`docs/recording.md` §1 监听门）：
+    /// 只有**真武装**且 `capture.monitor` 打开的通道才监听自己的输入端口（0 起），其余 -1（关）。
+    /// 每帧末由 `pollCaptureDevice` 调用；未真武装的通道不会打开设备，自然也无从监听。
+    pub fn syncMonitorRoutes(self: *App) void {
+        for (0..audio.mixer_channels) |ci| {
+            var port: i16 = -1;
+            var stereo = false;
+            if (ci < self.mixer_channels_state.items.len and self.recordChannelArmed(ci)) {
+                const mc = &self.mixer_channels_state.items[ci];
+                if (mc.capture.monitor) {
+                    port = @intCast(mc.capture.port);
+                    stereo = mc.capture.stereo;
+                }
+            }
+            self.params.monitor_port[ci].store(port, .monotonic);
+            self.params.monitor_stereo[ci].store(stereo, .monotonic);
+        }
+    }
+
     /// 把引擎的采集配置同步到「当前武装状态」。**帧末调用**（会重建 `ma_device`，不能每帧做）。
     /// 失败时退回仅播放并置 `capture_unavailable`（工具栏据此拒绝点亮 ●）。
     pub fn pollCaptureDevice(self: *App) void {
+        self.syncMonitorRoutes();
         if (!self.engine.initialized) return;
         var buf: [256]u8 = undefined;
         const want = self.desiredCaptureDevice(&buf);
@@ -14361,14 +14387,17 @@ pub const App = struct {
         return @intFromFloat(@max(1.0, @round(steps)));
     }
 
-    /// 录音目标轨道：从当前选中轨向下找**第一个在该点为空的轨道**（轨道是无限的，不需要新建）。
-    fn pickRecordTrack(self: *const App, start: i32) i32 {
-        var t: i32 = @max(0, self.sel.track);
+    /// 录音目标轨道：**从上到下**找第一条「录音起点（播放游标）右侧没有任何片段」的轨道——
+    /// 即该轨所有片段都结束于起点或更早（`start + len <= 起点`）；起点之后还有内容的轨
+    /// （含跨过起点的片段）都算占用。`below` = 上一条通道已分到的轨道（-1 = 从头找）：
+    /// 多通道按通道号从小到大依次调用，靠上的轨给通道号小的（`docs/recording.md` §5）。
+    fn pickRecordTrack(self: *const App, start: i32, below: i32) i32 {
+        var t: i32 = @max(0, below + 1);
         while (t < 4096) : (t += 1) {
             var busy = false;
             for (self.clips.items) |c| {
                 if (c.track != t) continue;
-                if (c.start <= start and start < c.start + c.len) {
+                if (c.start + c.len > start) {
                     busy = true;
                     break;
                 }
@@ -14452,10 +14481,13 @@ pub const App = struct {
             for (pending.items) |p| deleteFile(io, p.path);
         }
 
-        // ③ 样式 + 片段 + take 记录（**每个 take 一条自己的空轨**）
+        // ③ 样式 + 片段 + take 记录（**每个 take 一条自己的空轨**；`pending` 按通道号升序 →
+        // 通道号小的拿靠上的轨，通道号大的依次往下，`docs/recording.md` §5）
+        var below: i32 = -1;
         for (pending.items) |*p| {
             const style_i = self.audioStyleAppend(p.name, p.path, -1, @intCast(p.ch), 1.0, 1.0, 0, .{}, true) orelse return error.OutOfMemory;
-            const track = self.pickRecordTrack(self.record_start_step);
+            const track = self.pickRecordTrack(self.record_start_step, below);
+            below = track;
             try self.clips.append(a, .{
                 .track = track,
                 .start = self.record_start_step,
@@ -14479,9 +14511,16 @@ pub const App = struct {
         }
     }
 
-    /// 帧末：录音中把**每条**临时片段的长度拉长到“已录帧数对应的步数”。
+    /// 帧末：录音中把**每条**临时片段的长度拉长到“已录帧数对应的步数”；
+    /// 非录音态（武装待录 / 实时监听）把采集环排空——没人落盘，环满后写不下的帧会被计成
+    /// “丢帧”（状态栏红字误报）；录音中由 `record.Recorder` 线程消费，这里不能碰（`docs/recording.md` §5.5）。
     pub fn pollRecording(self: *App) void {
-        if (self.record_takes.items.len == 0) return;
+        if (self.record_takes.items.len == 0) {
+            if (!self.recorder.active()) {
+                if (self.engine.capture_ring) |*r| r.discard();
+            }
+            return;
+        }
         const frames = self.recorder.framesWritten();
         for (self.record_takes.items) |t| {
             if (t.clip < 0) continue;
@@ -26053,6 +26092,162 @@ test "app: 输入源——CaptureSource 截断/清空；清空后自动退武装
     app.setCaptureDevice(1, "");
     try std.testing.expect(!app.mixer_channels_state.items[1].record_armed);
     try std.testing.expectEqual(@as(usize, 0), app.armedRecordChannelCount());
+}
+
+test "app: 录音目标轨道——从上到下找第一条起点右侧为空的轨（忽略选中轨）" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(4);
+
+    // 空工程：选中轨是 2 也照样从最上面（轨 0）开始找
+    app.sel.track = 2;
+    try std.testing.expectEqual(@as(i32, 0), app.pickRecordTrack(100, -1));
+
+    // 轨 0：片段 [0,200)
+    try app.clips.append(alloc, .{ .track = 0, .start = 0, .len = 200, .pattern = 0 });
+    // 起点在片段中间 / 起点 = 片段开头 → 轨 0 的右侧仍有内容 → 被占
+    try std.testing.expectEqual(@as(i32, 1), app.pickRecordTrack(100, -1));
+    try std.testing.expectEqual(@as(i32, 1), app.pickRecordTrack(0, -1));
+    // 起点 = 片段末尾（200）→ 右侧为空 → 仍可用
+    try std.testing.expectEqual(@as(i32, 0), app.pickRecordTrack(200, -1));
+
+    // 轨 1：片段 [150,250) 整个在起点 100 的右侧 → 占用；轨 2 可用
+    try app.clips.append(alloc, .{ .track = 1, .start = 150, .len = 100, .pattern = 0 });
+    try std.testing.expectEqual(@as(i32, 2), app.pickRecordTrack(100, -1));
+    try std.testing.expectEqual(@as(i32, 2), app.pickRecordTrack(50, -1));
+    // 起点 300：两段都结束于起点或更早 → 从最上面（轨 0）就可用
+    try std.testing.expectEqual(@as(i32, 0), app.pickRecordTrack(300, -1));
+
+    // 轨 2：片段 [50,150) 跨过起点 100 → 占用；轨 3 可用
+    try app.clips.append(alloc, .{ .track = 2, .start = 50, .len = 100, .pattern = 0 });
+    try std.testing.expectEqual(@as(i32, 3), app.pickRecordTrack(100, -1));
+
+    // below = 上一通道已分到的轨：只从它下面开始找（多通道依次往下）
+    try std.testing.expectEqual(@as(i32, 3), app.pickRecordTrack(100, 0)); // 轨 1 右侧被占、轨 2 跨起点 → 轨 3
+    try std.testing.expectEqual(@as(i32, 4), app.pickRecordTrack(100, 3));
+    try std.testing.expectEqual(@as(i32, 4), app.pickRecordTrack(300, 3)); // 即使轨 0 空也不回头往上
+}
+
+test "app: 多通道录音轨道顺序——通道号小的在靠上的轨；被占的轨跳过" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(4);
+    app.sel.song_mode = true;
+    app.playback.song_step = 96;
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+    app.setCapture(1, "麦克风", 0, false);
+    app.setCapture(3, "麦克风", 1, false);
+    // 轨 0：片段跨过起点 96；轨 1：片段在起点右侧 → 两条都算占用
+    try app.clips.append(alloc, .{ .track = 0, .start = 0, .len = 480, .pattern = 0 });
+    try app.clips.append(alloc, .{ .track = 1, .start = 240, .len = 100, .pattern = 0 });
+    app.sel.track = 0; // 选中轨不参与决策
+    _ = app.toggleRecordArm(1);
+    _ = app.toggleRecordArm(3);
+    app.record_armed = true;
+    app.togglePlayback();
+    try std.testing.expectEqual(RecordSession.recording, app.record_session);
+    try std.testing.expectEqual(@as(usize, 2), app.record_takes.items.len);
+    // pending 按通道号升序：通道 1 拿轨 2，通道 3 拿轨 3（通道号小的在靠上的轨）
+    try std.testing.expectEqual(@as(usize, 1), app.record_takes.items[0].channel);
+    try std.testing.expectEqual(@as(usize, 3), app.record_takes.items[1].channel);
+    try std.testing.expectEqual(@as(i32, 2), app.record_takes.items[0].track);
+    try std.testing.expectEqual(@as(i32, 3), app.record_takes.items[1].track);
+    // 对应临时片段也落在同一轨
+    try std.testing.expectEqual(@as(i32, 2), app.clips.items[@intCast(app.record_takes.items[0].clip)].track);
+    try std.testing.expectEqual(@as(i32, 3), app.clips.items[@intCast(app.record_takes.items[1].clip)].track);
+    app.togglePlayback(); // 暂停：没喂数据 → 太短整批丢弃（临时片段/样式/文件一并清掉）
+    try std.testing.expectEqual(@as(usize, 0), app.record_takes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.audio_styles.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.clips.items.len); // 预先放的两段还在
+}
+
+test "app: 监听路由发布——只有真武装且开着监听开关的通道才发布端口" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(4);
+
+    // 默认：全部 -1（关）
+    app.syncMonitorRoutes();
+    for (0..audio.mixer_channels) |ci| try std.testing.expectEqual(@as(i16, -1), app.params.monitor_port[ci].load(.monotonic));
+
+    // 选了输入源但未武装 → 不监听（没开设备）
+    app.setCapture(1, "接口", 1, true);
+    app.syncMonitorRoutes();
+    try std.testing.expectEqual(@as(i16, -1), app.params.monitor_port[1].load(.monotonic));
+
+    // 武装：监听**默认关** → 不外放（直接录不啸叫）
+    try std.testing.expect(!app.mixer_channels_state.items[1].capture.monitor);
+    _ = app.toggleRecordArm(1);
+    app.syncMonitorRoutes();
+    try std.testing.expectEqual(@as(i16, -1), app.params.monitor_port[1].load(.monotonic));
+
+    // 用户自己点开 [听] → 发布端口与单双声道
+    app.mixer_channels_state.items[1].capture.monitor = true;
+    app.syncMonitorRoutes();
+    try std.testing.expectEqual(@as(i16, 1), app.params.monitor_port[1].load(.monotonic));
+    try std.testing.expect(app.params.monitor_stereo[1].load(.monotonic));
+
+    // 再关监听开关 → -1
+    app.mixer_channels_state.items[1].capture.monitor = false;
+    app.syncMonitorRoutes();
+    try std.testing.expectEqual(@as(i16, -1), app.params.monitor_port[1].load(.monotonic));
+    try std.testing.expect(!app.params.monitor_stereo[1].load(.monotonic));
+
+    // 再开；第二条通道武装（同一设备另一端口）→ 两条各自发布，互不干扰
+    app.mixer_channels_state.items[1].capture.monitor = true;
+    app.setCapture(2, "接口", 3, false);
+    app.mixer_channels_state.items[2].capture.monitor = true;
+    _ = app.toggleRecordArm(2);
+    app.syncMonitorRoutes();
+    try std.testing.expectEqual(@as(i16, 1), app.params.monitor_port[1].load(.monotonic));
+    try std.testing.expectEqual(@as(i16, 3), app.params.monitor_port[2].load(.monotonic));
+    try std.testing.expect(!app.params.monitor_stereo[2].load(.monotonic));
+
+    // 退武装 → 关
+    app.mixer_channels_state.items[2].record_armed = false;
+    app.syncMonitorRoutes();
+    try std.testing.expectEqual(@as(i16, -1), app.params.monitor_port[2].load(.monotonic));
+}
+
+test "app: 非录音态 pollRecording 排空采集环——监听/武装待录不累计丢帧" {
+    const alloc = std.testing.allocator;
+    var app = App{ .allocator = alloc };
+    defer app.clips.deinit(alloc);
+    defer app.notes.deinit(alloc);
+    defer app.deinitAll();
+    app.resetPatterns(1);
+    app.resetMixerChannels(default_mixer_channels);
+    try testRecordSetup(&app, alloc);
+    defer if (app.engine.capture_ring) |*r| r.deinit(alloc);
+
+    const ring = &app.engine.capture_ring.?;
+    var chunk: [4800 * 2]f32 = @splat(0.25);
+    // 监听态：设备在往环里写、没人落盘 → 帧末排空（可读归零、不触发溢出的“丢帧”计数）
+    ring.write(&chunk);
+    try std.testing.expectEqual(@as(u64, 4800), ring.available());
+    app.pollRecording();
+    try std.testing.expectEqual(@as(u64, 0), ring.available());
+    try std.testing.expectEqual(@as(u64, 0), ring.dropped.load(.monotonic));
+    // 连写多帧也不累计（每次帧末都排空）
+    for (0..5) |_| {
+        ring.write(&chunk);
+        app.pollRecording();
+    }
+    try std.testing.expectEqual(@as(u64, 0), ring.available());
+    try std.testing.expectEqual(@as(u64, 0), ring.dropped.load(.monotonic));
 }
 
 test "app: tempo 自动化——文档 BPM 不被污染 / 极点平滑 / 导出时长按曲线积分" {

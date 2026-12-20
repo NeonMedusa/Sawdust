@@ -1,6 +1,6 @@
 # 录音（输入源 → 监听 → 录制）——设计文档
 
-> 状态：**设计定稿**（2026-12）。实现分 Step 1 / 2 / 3，分支 `feat/recording`（从 `main` 的 `f090a7e` 开）。
+> 状态：**Step 1–7 已落地**（2026-12），分支 `feat/recording`（已 rebase 到 `main` `154116e`）。
 > 相关：[`audio-output-export.md`](audio-output-export.md)（输出后端与设备）、
 > [`save-format.md`](save-format.md)（字段登记纪律）、[`automation.md`](automation.md)（参数/自动化）、
 > [`pitfalls.md`](pitfalls.md)（音频线程纪律）。
@@ -58,7 +58,29 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
 - 默认 `无`。**选择随工程保存**（§8）。
 - 设备缺失（换机、拔掉）→ 显示 `输入源 ▸ 设备缺失（Realtek(R) Audio）`，
   并**禁止武装**（点 R 只弹 Toast，不点亮）。
-- **监听开关**放在这一行右侧：`[✓监听]`，默认开；只有武装的通道才会真正打开设备（隐私与资源）。
+- **监听开关**放在这一行右侧（`[听]` 16×16 小方框，开着 = 主题高亮），**默认关**：
+  不戴耳机也能选源 → 武装 → 直接录，不会外放啸叫；耳返/电吉他实时监听由用户自己点 `[听]`。
+  只有武装的通道才会真正打开设备（隐私与资源）。
+  - **外放啸叫（声学正反馈，不是 bug）**：`[听]` 开着且武装时，输入以增益 1.0 混进通道
+    （`audio.mixMonitorInto`）→ FX / 推子 → 主通道 → 扬声器 → 又被麦克风收进去。
+    默认推子 0.75 = 0 dB（增益 1.0）、主音量也接近 1.0 → 环路增益在某频点 ≥ 1 就自激，
+    听起来是又尖又刺耳的单一音调。所以默认关、点开时 Toast 提示
+    「监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响」。
+    关 `[听]` 不影响录音（录制 tap 在监听门之前，不变量 1）；切独占模式只降延迟，不会消除啸叫。
+  - **实现（Step 7）**：UI 只改 `MixerChannel.capture.monitor`；每帧末 `App.syncMonitorRoutes`
+    把「真武装 **且** `monitor == true`」的通道发布到音频参数 `Params.monitor_port[ch]`（采集端口号；
+    -1 = 关）/ `monitor_stereo[ch]`。未真武装 → 不发布（设备都没开，自然不监听）。
+  - 音频线程在 `renderSegment` 的 **step 2.7** 读路由：把本块回调输入（`Engine.live_input`，
+    仅 `onSinkBlock` 渲染期间有效）按端口混进该通道缓冲，与乐器/片段相加后照常走
+    **通道 FX 链 → 推子/声像 → 主通道**（= 不变量 3 的"湿声监听、零额外延迟"）。
+  - 取端口语义与录制一致（`audio.mixMonitorInto` / `record.mixTake`）：单声道复制到左右，
+    立体声取 `(port, port+1)`，越界钳到最后一（两）路。
+  - 停止态也监听（`renderBlock` 的 `!playing` 分支同样走 `renderSegment`）——练琴/耳返不需要
+    在播；导出中不混（`export_render`），离线导出本来也没有 `live_input`。
+  - 通道静音 / 推子拉小 → 监听听不到（监听走推子/静音），**但录制文件照样有内容**
+    （录制 tap 在监听门之前、推子/静音之前——不变量 1、2）。
+  - 武装待录 / 监听时设备一直在采（写环由 `pollRecording` 每帧排空，§5.5）→ 状态栏只显示
+    `输入 <设备名> · 采 N.Ns`，不会出现「丢」；点 `●` 起录自然落在新的临时片段里。
 
 ## 3. 通道条：`[on/off][S]` → `[on/off][R]`
 
@@ -113,8 +135,14 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
 - **不对齐小节**：音频素材保留精确长度（与现有音频片段一致）。
 - 落地片段：`Clip{ track, start = 录制起点, len = 折算步, audio_style = idx, audio_style >= 0 }`；
   音频片段的 `edges_trimmed` 恒 `false`，且**不参与** `pollClipAutoGrow` 的自动加长。
-- **目标轨道**：从当前选中轨往下找**第一个在该区间为空的轨道**；都不空 → 新建轨道
-  （沿用既有 `track_headroom` 自动生长）。
+- **目标轨道**（用户拍板 2026-12，维护者方案）：**从上到下**（轨 0 起，与当前选中轨无关）
+  找第一条「播放游标（录音起点）的右侧没有任何其他片段」的轨道——即该轨所有片段都结束于起点
+  或更早（`c.start + c.len <= 起点` 才算空）；起点之后还有内容的轨（含跨过起点的片段、
+  起点右侧的片段）都算占用。都不空 → 落到最下面一条之后的新轨（沿用既有 `track_headroom`
+  自动生长）。实现：`App.pickRecordTrack(start, below)`。
+- **多通道轨序**（用户拍板 2026-12）：通道号小的在靠上的轨，通道号大的依次往下——
+  `beginRecordTake` 按通道号升序逐条调用 `pickRecordTrack(start, below)`，`below` = 上一条
+  通道分到的轨（-1 = 从头找），后一条只从上一条的下方开始找 → 轨道严格递增且各自合格。
 - 已知性质（**不是本轮 bug**）：改 BPM 或加 BPM 自动化后，音频片段按时间播放、音符按步进播放
   → 两者会错位。文档里写明，不修。
 
@@ -133,10 +161,41 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
   状态栏报 `采 N.Ns` 用 `seen`，`丢 N.Ns` 用 `dropped`——两个数分开才不会“录了 8 秒就卡住”。
 - **溢出不改 `tail`**（那是消费者独占的，改它就是竞态）→ 写不下的帧计入 `capture_dropped`，
   状态栏会把它标红；`>0` 就是“落盘跟不上”，Step 4 必须提示而不是默默断带。
+- **非录音态排空（Step 7 起）**：武装待录 / 实时监听时设备开着，但没有落盘线程来取环 →
+  UI 帧末 `App.pollRecording` 调 `CaptureRing.discard()`（消费者侧把 `tail` 追到 `head`，
+  不拷贝）。不排空的话 8 秒环满后写不下的帧会被计成“丢帧”，练琴监听时状态栏常驻红字
+  「丢 N.Ns」纯属误报。录音中环的消费者是 `record.Recorder` 线程，此时**不能** discard；
+  起录时 `Recorder.start` 会 `ring.reset()`，排空/丢弃的数据不会混进 take。
 - **采集开关会重建 `ma_device`**（playback ↔ duplex）：只能在帧末做（`App.pollCaptureDevice`），
   失败时**退回仅播放**（不能把播放一起废掉）。换输出设备时保留采集（`currentCaptureIndex`）。
 - **状态栏常显**：`输入 <设备名> · 采 N.Ns`（开着采集才显示）——这是“duplex 到底建没建起来”的唯一可见证据，
   实机验证先看它。
+
+## 5.6 低延迟与往返延迟实测（Step 6 前置 + Step 6）
+
+- **`AudioSink`**（`src/audio_sink.zig`）：`Engine` 只通过这一层碰设备——`init / start / stop / sampleRate /
+  framesPlayed / state / info / deinit`。`MiniaudioSink`（`audio.zig`）是现有实现；`FakeSink` 契约测试不碰声卡。
+  音频回调 `onSinkBlock`：采集 → `renderBlock` → 延迟测量（空闲时只是一次原子读）。
+- **独占模式**（Windows WASAPI；`audio_pref.exclusive_supported`）：`config.playback.shareMode = exclusive`，
+  只作用于**输出**（采集保持共享——很多麦克风驱动不支持独占）。miniaudio **不会**自己回退共享 →
+  引擎 `startDeviceOn` 独占失败后自动用共享重开：`ACCESS_DENIED / BUSY → denied`、
+  `SHARE_MODE_NOT_SUPPORTED → unsupported`、其余 → `failed`，原因存 `Engine.exclusiveFallback()`；
+  设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
+- **每周期帧数**：`audio_pref.buffer_options = {0(默认), 64, 128, 256, 512, 1024}`（手改 settings.json 上限 4096），
+  作为 `ma_device_config.periodSizeInFrames` 传入。共享模式下周期受引擎混音周期限制，**实际值**以 `DeviceInfo` 为准。
+- **实际延迟显示**：`Engine.outputInfo()` = `{ sample_rate, period_frames(= internalPeriodSizeInFrames),
+  periods(= internalPeriods), exclusive(= playback.shareMode == exclusive) }`；缓冲 = `period_frames × periods` 帧，
+  毫秒 = `audio_sink.bufferLatencyMs(frames, sr)`。请求周期与设备实际不相等时设置页给一行说明。
+- **往返延迟实测**（`src/latency_ping.zig`，`LatencyPing`）：先空一个间隔量输入底噪，再发 6 个 7 帧三角脉冲
+  （`{0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25}`，中心是时间基准；间隔 `max(4096, sr×0.3)` 帧，约 2 秒），
+  输入端口 0 在每个间隔里找最响点；门限 `max(0.004, 6×底噪)`。各次延迟排序取中位数（偶数个取中间两个平均），
+  `spread = max − min`；`found < max(2, ⌈sent/2⌉) → clicks_missing`、`spread > 8 → unstable`、没听到回波 → `no_signal`。
+  实时线程只做逐采样比较 + 叠脉冲；开始 / 取消 / 收结果是无锁状态机（`phase: idle / armed / running / finished`）。
+  设置页「测量往返延迟」需先开输入源（duplex）；重开设备 / 换采集时测量作废。
+- **设置与生效**：`settings.json` 的 `audio_exclusive` / `audio_buffer_frames`；同后端内改设备 / 独占 / 缓冲帧数
+  **立即生效**（`Engine.switchPlaybackDevice(name, exclusive, buffer_frames)` 重开设备；失败连同原独占/缓冲请求回滚）；
+  改后端仍需重启。
+- **仍不做**：WDM-KS / ASIO 后端；按实测值自动补偿录音偏移（§0 已列）；插件延迟补偿（PDC）。
 
 ## 6. 文件与命名
 
@@ -165,7 +224,8 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
   每个 take 在 `record.Recorder` 里抽自己的端口（单声道复制到 L/R）。
 - **一个写入线程管所有 take**（环是单消费者）：读一次 → 按端口分发到 N 个文件。
   “每 take 一个线程”会抢同一个环，是错的。
-- 多通道录音的 **take 必须落在不同轨道**（`pickRecordTrack` 每条现找空轨）。
+- 多通道录音的 **take 必须落在不同轨道**，且**通道号小的在靠上的轨**（`pickRecordTrack(start, below)`
+  从上到下现找，后一条只看上一条下面；见 §5）。
 - 通道删除 / 改选 / 换工程 → 释放。
 - 同一设备的不同端口（输入 1 / 输入 2）可以分给不同通道——**一个设备、一条采集流、多个端口**，
   这样时钟天然一致（不搞"每通道一个设备"）。
@@ -179,7 +239,7 @@ pub const SavedCapture = struct {
     device: []const u8 = "",  // 设备名（与设置页同一套 label）；空 = 无输入源
     port: u8 = 0,             // 端口序号（0 起）
     stereo: bool = false,     // false = 单声道（输入 N）；true = 输入 N+1 立体声对
-    monitor: bool = true,     // 监听开关
+    monitor: bool = false,    // 监听开关（默认关：直接录；耳返自己开）
 };
 ```
 
@@ -198,6 +258,7 @@ pub const SavedCapture = struct {
 | 录音中保存工程 | 允许；take 尚未落地 → 存档里没有它（落地后再存一次） |
 | 录音中关程序 | 停录 + 尽力落盘（`deinit` 最终化） |
 | 共享模式下开监听 | 允许，但提示「监听延迟较高（共享模式），练琴建议用独占/KS」 |
+| 外放扬声器 + 开 `[听]` | 物理声学啸叫（麦克风又收到扬声器，环路自激）→ `[听]` **默认关**；点开时 Toast 提示戴耳机/不用耳返关掉；关 `[听]` 照样录 |
 | 声卡有硬件直通监听 | 文档建议：硬件监听 + 关掉 Sawdust 监听（零延迟、无双重声音） |
 | 采样率被设备改 | 现有 `SampleRateMismatch` 路径：停录 + 提示 |
 | 多通道同时录 | 各自独立 take / 文件 / FX，互不影响 |
@@ -211,8 +272,9 @@ pub const SavedCapture = struct {
 | **Step 3** ✅ | `ma_device` 改 duplex（playback ↔ duplex）+ `CaptureRing`（SPSC 环，8 秒）+ `params.capture_head/capture_dropped` + `pollCaptureDevice` + 状态栏采集指示 | 状态栏“输入 X · 采 N.Ns”随说话增长 |
 | **Step 4** ✅ | 干声录制落盘：`record.Recorder`（写入线程）+ `timefmt`（本地时间戳）+ `beginRecordTake/finishRecordTake/pollRecording` + 播放列表红框增长片段 + `<0.3 s` 丢弃 + 2 条回归测试 | 录一段 → 样式栏出现 take、片段可回放 |
 | **Step 5** ✅ | 多通道同时录（每通道一条 take / 文件 / 片段，各自端口）；环改 **N 声道**（= 设备端口数）；下拉可选 `输入 1 / 输入 2 / 输入 1+2`；武装时拒绝端口重叠与不同设备；存档字段 `SavedCapture` + 守门测试 | 两通道并行 + 存档往返 |
-| **Step 6**（另开分支） | 低延迟：`独占模式` / `缓冲帧数` / 实测延迟显示 + 失败回退；之后才是 WDM-KS | 实测往返延迟曲线 |
-| **Step 6 前置** | `Engine` 抽一层 `AudioSink`（`init / start / stop / sampleRate / framesPlayed`）——现在 `Engine` 直接摸 `ma_device` 字段，不抽这层换不了后端 | 编译期即可验证 |
+| **Step 6 前置** ✅ | `Engine` 抽一层 `AudioSink`（`audio_sink.zig`：`init / start / stop / sampleRate / framesPlayed / state / info / deinit`；`MiniaudioSink` 实现 + `FakeSink` 契约测试）——`Engine` 不再直接摸 `ma_device` 字段 | `zig build test`（audio_sink 契约测试） |
+| **Step 6** ✅ | 低延迟：`独占模式`（WASAPI，失败自动回退共享 + 原因提示）/ `缓冲帧数`（预设档）/ `实际延迟显示`（`DeviceInfo`）/ `实测往返延迟`（`latency_ping.zig`）+ 设置持久化（见 §5.6） | 设置页改独占/缓冲 → “实际…”行随 `DeviceInfo` 变；接回环点「测量往返延迟」→ 显示中位数 ms（无回环 → `no_signal` 文案）。之后才是 WDM-KS |
+| **Step 7** ✅ | **实时监听**（`monitor_port/monitor_stereo` + `renderSegment` step 2.7 + `audio.mixMonitorInto` + `App.syncMonitorRoutes`，湿声走完整 FX 链）+ **目标轨道规则**（从上到下找起点右侧无片段的轨）+ **多通道轨序**（通道号小的在上）+ 回归测试（`audio`：`mixMonitorInto` / 实时监听走推子/声像/静音/导出不混；`app`：目标轨道 / 多通道轨序 / 监听路由发布） | 武装 + 开监听 → 说话/弹琴即时从输出听到（停止态也响）；关监听 → 听不到但文件仍有内容；多通道录音片段按通道号自上而下落轨 |
 
 ## 11. 手工回归清单（每步完成都要过一遍）
 
@@ -220,9 +282,9 @@ pub const SavedCapture = struct {
 2. 暂停 → 停录；再播放 → **不**自动续录。
 3. 点时间轴跳转 → 停录。
 4. 循环播放中录音 → **不回跳、不自动停**（用户拍板）；手动跳转才停。
-5. 监听关 → 录音仍有内容（歌手场景）。
-6. 通道静音 → 录音仍有内容。
-7. 推子拉到最小 → 文件电平不变（干声 pre-fader）。
+5. 选源 + 武装后 `[听]` **默认关**、不外放，状态栏只有 `输入 … · 采 N.Ns`（无红字「丢」），直接按 `●` + `▶` 就能录；用户点开 `[听]`（戴耳机）→ 弹 Toast 提示外放会啸叫，说话/弹琴即时从输出听到（停止态也响）；再关 → 听不到，但录音仍有内容（外放/歌手场景）。
+6. 通道静音 / 推子拉到最小 → 监听听不到（或变小）；录音仍有内容，文件电平不变（干声 pre-fader / pre-mute）。
+7. 轨道上已有片段时起录 → 新片段落在**从上往下第一条起点右侧没有片段的轨**；多通道同时录 → 通道号小的在上、大的在下。
 8. 两个通道同时录 → 两个文件、两段片段、各自通道 FX。
 9. 拔掉设备 → 停录 + 红色 Toast，程序不崩。
 10. 录音中切工程 → 停录并落盘；打开该工程 → 样式与片段都在。

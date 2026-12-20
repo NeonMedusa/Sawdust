@@ -11,6 +11,8 @@ const App = app_mod.App;
 const util = @import("view_util.zig");
 const font_info = @import("font_info.zig");
 const audio_pref = @import("audio_pref.zig");
+const audio_sink = @import("audio_sink.zig");
+const latency_ping = @import("latency_ping.zig");
 const persist = @import("persist.zig");
 
 /// 设置项的**默认值**的 i32 形态（唯一来源 = `persist.grid_min_px_default`；
@@ -23,10 +25,29 @@ const title_h: i32 = 22;
 const min_w: i32 = 300;
 const min_h: i32 = 240;
 
+/// 音频段小节标题：左侧 3px 强调竖条 + 主标题（正文色）+ 灰色说明（超宽自动省略）。
+fn audioHead(ui: *Ui, x: i32, y: i32, max_w: i32, title: []const u8, hint: []const u8) void {
+    ui.renderer.fillRect(x, y + 3, 3, 11, ui.theme.accent);
+    const tw: i32 = @intFromFloat(ui.font.measure(title));
+    ui.label(title, x + 9, y, ui.theme.text);
+    if (hint.len > 0) ui.labelClipped(hint, x + 9 + tw + 8, y, max_w - 9 - tw - 8, ui.theme.text_dim);
+}
+
+/// 小胶囊角标（底色 + 文字，行高 16）：返回占用宽度。用于「系统默认」「使用中」「共享」等状态。
+fn pill(ui: *Ui, x: i32, y: i32, text: []const u8, bg: r_mod.Color, fg: r_mod.Color) i32 {
+    const tw: i32 = @intFromFloat(ui.font.measure(text));
+    const w = tw + 12;
+    ui.renderer.fillRect(x, y, w, 16, bg);
+    ui.label(text, x + 6, y + 1, fg);
+    return w;
+}
+
 /// 返回 true = 鼠标被窗口消费
 pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     const sw = &app.settings_win;
     if (!sw.open) return false;
+    // 音频线程测完往返延迟 → 收下结果（设置页“实测”行读 `latencyPingResult()`）
+    app.engine.pollLatencyPing();
     sw.w = std.math.clamp(sw.w, min_w, @max(min_w, w - 20));
     sw.h = std.math.clamp(sw.h, min_h, @max(min_h, h - 20));
     sw.x = std.math.clamp(sw.x, 0, @max(0, w - sw.w));
@@ -64,6 +85,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             .ui_scale_auto = app.ui_scale_auto,
             .ui_scale = if (app.ui_scale_auto) app.ui_scale_detected else app.ui_scale,
             .audio_backend = audio_pref.current.backend,
+            .audio_exclusive = audio_pref.current.exclusive,
+            .audio_buffer_frames = audio_pref.current.buffer_frames,
         };
         app.settings_draft.?.setAudioDevice(audio_pref.current.deviceName());
     }
@@ -78,7 +101,9 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         d.ui_scale_auto != app.ui_scale_auto or
         (!d.ui_scale_auto and @abs(d.ui_scale - app.ui_scale) > 0.001) or
         d.audio_backend != audio_pref.current.backend or
-        !std.mem.eql(u8, d.audioDevice(), audio_pref.current.deviceName());
+        !std.mem.eql(u8, d.audioDevice(), audio_pref.current.deviceName()) or
+        d.audio_exclusive != audio_pref.current.exclusive or
+        d.audio_buffer_frames != audio_pref.current.buffer_frames;
 
     // ── 内容区（可滚动；底部按钮条不随之滚动）──
     // 页面总高写死在这里：加/删段时同步调（不然滚不到底）。
@@ -258,7 +283,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     // ── 音频输出（改完重启生效）──
     // 分段控件：选中段用强调色（同设置页“打开上次工程/新建工程”与工具栏标签的观感）
-    ui.label("音频后端（重启生效）", x + 14, yy, ui.theme.text_dim);
+    audioHead(ui, x + 14, yy, ww - 28, "音频后端", "重启生效");
     {
         const seg_w: i32 = 96;
         const seg_h: i32 = 24;
@@ -287,7 +312,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     // ── 输出设备：当前后端的播放设备列表（含“系统默认”）──
     // 设备切换**立即生效**（同一后端内）；只有切换后端才需要重启
-    ui.label("输出设备（立即生效；切换时声音会中断一瞬）", x + 14, yy, ui.theme.text_dim);
+    audioHead(ui, x + 14, yy, ww - 28, "输出设备", "立即生效 · 切换时声音会中断一瞬");
     const list_x = x + 14;
     const list_y = yy + 16;
     const list_w = ww - 28;
@@ -308,22 +333,59 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     {
         const saved = ui.renderer.pushClip(list_x + 1, list_y + 1, list_w - 2 - sb_w, list_h - 2);
         defer ui.renderer.popClip(saved);
+        // 实际在用的那一行（来自引擎真实状态，不是草案）：activeDevice() 空 = 系统默认
+        const active_name = app.engine.activeDevice();
+        const out_info = app.engine.outputInfo();
         var row: usize = 0;
         while (row < devices.len + 1) : (row += 1) {
             const ry = list_y + @as(i32, @intCast(row)) * row_h - sw.audio_device_scroll;
             if (ry + row_h <= list_y or ry >= list_y + list_h) continue;
-            const device_name: []const u8 = if (row == 0) "系统默认（由后端决定）" else devices[row - 1].label();
-            const selected = std.mem.eql(u8, d.audioDevice(), if (row == 0) "" else device_name);
+            const dev = if (row == 0) null else devices[row - 1];
+            const device_name: []const u8 = if (dev) |dv| dv.label() else "系统默认（由后端决定）";
+            const selected = std.mem.eql(u8, d.audioDevice(), if (dev == null) "" else device_name);
             const hovered = util.hitUI(ui, list_x + 1, ry, list_w - 2 - sb_w, row_h);
             const bg = if (selected) ui.theme.accent else if (hovered) ui.theme.item_hover else ui.theme.bg;
             ui.renderer.fillRect(list_x + 1, ry, list_w - 2 - sb_w, row_h, bg);
-            var label_buf: [320]u8 = undefined;
-            const label = if (row > 0 and devices[row - 1].is_default)
-                std.fmt.bufPrint(&label_buf, "{s}（系统默认）", .{device_name}) catch device_name
-            else
-                device_name;
-            ui.labelClipped(label, list_x + 8, ry + 4, list_w - 16 - sb_w, if (selected) r_mod.rgb(240, 244, 250) else ui.theme.text);
-            if (hovered and ui.mouse_pressed) d.setAudioDevice(if (row == 0) "" else device_name);
+            const main_col: r_mod.Color = if (selected) r_mod.rgb(240, 244, 250) else ui.theme.text;
+            const dim_col: r_mod.Color = if (selected) r_mod.rgba(240, 244, 250, 200) else ui.theme.text_dim;
+            // 右侧胶囊：真正在用的设备及模式（独占失败回退后只显示「使用中」）
+            var text_r: i32 = list_x + list_w - 10 - sb_w;
+            const is_active = out_info.sample_rate > 0 and
+                (if (dev) |dv| std.mem.eql(u8, active_name, dv.label()) else active_name.len == 0);
+            if (is_active) {
+                const badge: []const u8 = if (out_info.exclusive) "使用中 · 独占" else "使用中";
+                const badge_w: i32 = @as(i32, @intFromFloat(ui.font.measure(badge))) + 12;
+                const badge_x = text_r - badge_w;
+                _ = pill(ui, badge_x, ry + 3, badge, if (selected) r_mod.rgb(240, 244, 250) else r_mod.rgba(90, 170, 255, 48), if (selected) r_mod.rgb(32, 92, 160) else ui.theme.accent);
+                text_r = badge_x - 8;
+            }
+            // 左起：设备名（主色）→「系统默认」胶囊 → 能力摘要（灰）；放不下时截断
+            const text_l = list_x + 10;
+            var cx: i32 = text_l;
+            const name_w: i32 = @intFromFloat(ui.font.measure(device_name));
+            if (cx + name_w <= text_r) {
+                ui.label(device_name, cx, ry + 4, main_col);
+                cx += name_w + 8;
+            } else {
+                ui.labelClipped(device_name, cx, ry + 4, @max(0, text_r - cx), main_col);
+                cx = text_r;
+            }
+            if (dev) |dv| {
+                if (dv.is_default and cx < text_r) {
+                    const tag = "系统默认";
+                    const tag_w: i32 = @as(i32, @intFromFloat(ui.font.measure(tag))) + 12;
+                    if (cx + tag_w <= text_r) {
+                        _ = pill(ui, cx, ry + 3, tag, if (selected) r_mod.rgba(240, 244, 250, 52) else r_mod.rgba(255, 255, 255, 18), dim_col);
+                        cx += tag_w + 8;
+                    }
+                }
+                var caps_buf: [48]u8 = undefined;
+                const caps = dv.capsText(&caps_buf);
+                if (caps.len > 0 and cx + 28 < text_r) {
+                    ui.labelClipped(caps, cx, ry + 4, text_r - cx, dim_col);
+                }
+            }
+            if (hovered and ui.mouse_pressed) d.setAudioDevice(if (dev == null) "" else device_name);
         }
     }
     if (has_scroll) _ = ui.scrollbarV(9529, list_x + list_w - sb_w, list_y, sb_w, list_h, &sw.audio_device_scroll, content_h, list_h);
@@ -344,6 +406,125 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         ui.label(std.fmt.bufPrint(&cb, "当前：{s} · {s}", .{ audio_pref.label(selection.backend), device }) catch "", x + 14, yy, ui.theme.text_dim);
     }
     yy += 16;
+
+    // ── 低延迟（独占模式 / 每周期帧数；同后端内立即生效——改完点“应用”重开设备）──
+    // 独占只对 Windows 的 WASAPI 输出有意义（采集仍共享）；失败由引擎自动回退共享。
+    audioHead(ui, x + 14, yy + 4, ww - 28, "低延迟", "立即生效 · 重开设备时声音会中断一瞬");
+    yy += 22;
+    const sr_now: u32 = if (app.engine.sample_rate != 0) app.engine.sample_rate else 48000;
+    if (audio_pref.exclusive_supported) {
+        if (ui.toggleSquare(d.audio_exclusive, x + 14, yy + 2, 16)) d.audio_exclusive = !d.audio_exclusive;
+        ui.label("独占模式（WASAPI）", x + 36, yy + 1, if (d.audio_exclusive) ui.theme.accent else ui.theme.text);
+        const ew: i32 = @intFromFloat(ui.font.measure("独占模式（WASAPI）"));
+        ui.labelClipped("声卡只给 Sawdust 用，其他程序会静音", x + 36 + ew + 8, yy + 1, x + ww - 14 - (x + 36 + ew + 8), ui.theme.text_dim);
+        ui.label("独占失败自动回退共享（不会没声音）", x + 36, yy + 16, ui.theme.text_dim);
+        yy += 36;
+    } else {
+        ui.label("独占模式仅 Windows（WASAPI）可用；当前平台用共享模式", x + 14, yy, ui.theme.text_dim);
+        yy += 18;
+    }
+    // 每周期帧数：预设档位（默认 = 设备/后端自定）。“每周期帧数”= 一个回调块的长度
+    ui.label("每周期帧数（越短延迟越低，也越容易爆音）", x + 14, yy, ui.theme.text_dim);
+    yy += 18;
+    {
+        const bw: i32 = 40;
+        const gap: i32 = 4;
+        for (audio_pref.buffer_options, 0..) |frames, bi| {
+            const bx = x + 14 + @as(i32, @intCast(bi)) * (bw + gap);
+            var nb: [16]u8 = undefined;
+            const txt = if (frames == 0) "默认" else (std.fmt.bufPrint(&nb, "{d}", .{frames}) catch "?");
+            if (ui.buttonEx(9550 + @as(u64, bi), txt, bx, yy, bw, 22, d.audio_buffer_frames == frames)) {
+                d.audio_buffer_frames = frames;
+            }
+        }
+    }
+    yy += 28;
+    {
+        // 当前设备实际运行值（来自 sink.info()：周期帧数 × 周期数 = 设备缓冲）
+        const info = app.engine.outputInfo();
+        if (info.sample_rate > 0 and info.period_frames > 0) {
+            const ms = audio_sink.bufferLatencyMs(info.bufferFrames(), info.sample_rate);
+            var ax: i32 = x + 14;
+            ui.label("实际", ax, yy, ui.theme.text_dim);
+            ax += @as(i32, @intFromFloat(ui.font.measure("实际"))) + 6;
+            ax += pill(ui, ax, yy, if (info.exclusive) "独占" else "共享", if (info.exclusive) r_mod.rgba(96, 210, 140, 46) else r_mod.rgba(90, 170, 255, 46), if (info.exclusive) ui.theme.auto_active else ui.theme.accent) + 8;
+            var ab: [128]u8 = undefined;
+            const seg1 = std.fmt.bufPrint(&ab, "{d} 帧/周期 × {d} 周期 = {d} 帧", .{ info.period_frames, info.periods, info.bufferFrames() }) catch "";
+            ui.label(seg1, ax, yy, ui.theme.text);
+            ax += @as(i32, @intFromFloat(ui.font.measure(seg1)));
+            var mb: [48]u8 = undefined;
+            const seg2 = std.fmt.bufPrint(&mb, " ≈ {d:.2} ms", .{ms}) catch "";
+            ui.label(seg2, ax, yy, ui.theme.accent);
+            ax += @as(i32, @intFromFloat(ui.font.measure(seg2)));
+            var sb: [32]u8 = undefined;
+            const seg3 = std.fmt.bufPrint(&sb, " @ {d} Hz", .{info.sample_rate}) catch "";
+            ui.label(seg3, ax, yy, ui.theme.text_dim);
+            yy += 16;
+            if (audio_pref.current.buffer_frames > 0 and info.period_frames != audio_pref.current.buffer_frames) {
+                ui.label("实际周期与请求不同（设备/后端自行对齐；共享下受引擎周期限制）", x + 14, yy, ui.theme.text_dim);
+                yy += 16;
+            }
+        } else {
+            ui.label("音频设备未运行（实际延迟不可用）", x + 14, yy, ui.theme.text_dim);
+            yy += 16;
+        }
+        if (app.engine.exclusiveFallback() != .none) {
+            var fb: [200]u8 = undefined;
+            ui.label(std.fmt.bufPrint(&fb, "独占不可用（{s}）→ 已回退共享", .{app.engine.exclusiveFallbackText()}) catch "", x + 14, yy, ui.theme.auto_takeover);
+            yy += 16;
+        }
+    }
+    // 一键复位音频段的全部选择（只改草案，点“应用”生效）
+    if (ui.button(9544, "恢复默认音频设置", x + 14, yy + 2, 140, 22)) {
+        d.audio_backend = .auto;
+        d.setAudioDevice("");
+        d.audio_exclusive = false;
+        d.audio_buffer_frames = 0;
+        app.setToast("已恢复默认音频设置（点“应用”生效）");
+    }
+    ui.label("后端自动 · 系统默认设备 · 独占关 · 缓冲默认", x + 162, yy + 6, ui.theme.text_dim);
+    yy += 30;
+
+    // ── 往返延迟实测（输出打 6 个短脉冲，输入找回，取中位数）──
+    audioHead(ui, x + 14, yy + 4, ww - 28, "往返延迟实测", "输出 → 输入回环：接线或开内录/虚拟声卡");
+    yy += 22;
+    const ping_active = app.engine.latencyPingActive();
+    if (ping_active) {
+        if (ui.button(9543, "取消测量", x + 14, yy, 84, 22)) app.engine.cancelLatencyPing();
+        ui.label("测量中…（约 2 秒，会听到 6 下 click 声）", x + 106, yy + 4, ui.theme.text);
+        yy += 28;
+    } else {
+        if (ui.button(9542, "测量往返延迟", x + 14, yy, 104, 22)) {
+            app.engine.startLatencyPing() catch |e| switch (e) {
+                error.NoCapture => app.setToast("先开一个输入源（混音台“输入源”行）再测"),
+                error.NotInitialized => app.setToast("音频设备未运行，无法测量"),
+                error.Busy => {},
+            };
+        }
+        ui.label("约 2 秒，会响 6 下 click", x + 126, yy + 4, ui.theme.text_dim);
+        yy += 28;
+        if (app.engine.latencyPingResult()) |r| {
+            var rb: [220]u8 = undefined;
+            if (r.ok) {
+                var rx = x + 14;
+                ui.label("实测往返：", rx, yy, ui.theme.text_dim);
+                rx += @as(i32, @intFromFloat(ui.font.measure("实测往返：")));
+                var mb: [64]u8 = undefined;
+                const main = std.fmt.bufPrint(&mb, "{d} 帧 ≈ {d:.2} ms", .{ r.frames, r.ms(sr_now) }) catch "";
+                ui.label(main, rx, yy, ui.theme.accent);
+                rx += @as(i32, @intFromFloat(ui.font.measure(main)));
+                var tb: [80]u8 = undefined;
+                const tail = std.fmt.bufPrint(&tb, "（找到 {d}/{d}，波动 {d} 帧）", .{ r.found, r.sent, r.spread }) catch "";
+                ui.labelClipped(tail, rx, yy, @max(0, x + ww - 14 - rx), ui.theme.text_dim);
+            } else {
+                ui.label(std.fmt.bufPrint(&rb, "测量失败：{s}（找回 {d}/{d}）", .{ latency_ping.problemText(r.problem), r.found, r.sent }) catch "", x + 14, yy, ui.theme.auto_takeover);
+            }
+            yy += 16;
+        } else {
+            ui.label("需要已开输入源（双工）——先在混音台“输入源”行选设备", x + 14, yy, ui.theme.text_dim);
+            yy += 16;
+        }
+    }
     // 回写内容总高：**必须与 scroll 无关**（yy 已经被 scroll 偏移过，加回来才不变），
     // 否则：滚到底 → content_h 变小 → 滚动上限变少 → 又被夹回去 → “自动回退两行”跳一下。
     // 末尾只留 ~8px 氧：值太大会出现“滚到底还多一行空白”（用户实测反馈）。
@@ -366,13 +547,22 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         const scale_want = if (auto_want) app.ui_scale_detected else d.ui_scale;
         const be_want = d.audio_backend;
         const dev_want = d.audioDevice();
-        // 音频：后端变了 = 重启生效；只改设备 = 引擎立即切换（由 main 帧末执行）。
+        const excl_want = d.audio_exclusive;
+        const buf_want = d.audio_buffer_frames;
+        // 音频：后端变了 = 重启生效；同一后端内改设备 / 独占 / 缓冲帧数 = 引擎立即重开（由 main 帧末执行）。
         // 注：必须在清空草案**之前**把 `d` 里的值用完（`request*` 自己会拷贝，不会悬垂）。
         if (be_want != audio_pref.current.backend) {
             audio_pref.requestBackend(be_want);
             if (dev_want.len > 0) audio_pref.requestDevice(dev_want);
-        } else if (!std.mem.eql(u8, dev_want, audio_pref.current.deviceName())) {
+            audio_pref.requestExclusive(excl_want);
+            audio_pref.requestBufferFrames(buf_want);
+        } else if (!std.mem.eql(u8, dev_want, audio_pref.current.deviceName()) or
+            excl_want != audio_pref.current.exclusive or
+            buf_want != audio_pref.current.buffer_frames)
+        {
             audio_pref.requestDevice(dev_want);
+            audio_pref.requestExclusive(excl_want);
+            audio_pref.requestBufferFrames(buf_want);
         }
         app.settings_open_last = open_last;
         app.fps_limit = fps_want;
