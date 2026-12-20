@@ -19,7 +19,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const host = @import("vst_host.zig");
+const host = (if (@import("builtin").abi.isAndroid()) @import("vst_stub.zig") else @import("vst_host.zig"));
 
 /// 本平台的可加载模块扩展名（VST3 规范：Linux `.so`、Windows `.vst3`/`.dll`、
 /// macOS 的 VST3 bundle 是目录，模块在 `Contents/MacOS/` 下通常无扩展名）。

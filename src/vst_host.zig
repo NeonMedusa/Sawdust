@@ -25,7 +25,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const win_cc = @import("win_abi.zig").win_cc;
-const vst3 = @import("zig_vst3");
+const vst3 = if (builtin.abi.isAndroid())
+    @import("vst_stub.zig")
+else
+    @import("zig_vst3");
 /// 编辑器后端：Windows 用本文件里的 Win32 实现；Linux 用 X11；macOS 首版用空实现占位
 /// （插件加载/参数/状态/音频可用，原生插件 UI 待 NSView 后端补齐）。
 const editor_x11 = if (builtin.os.tag == .windows)

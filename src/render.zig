@@ -326,6 +326,54 @@ pub const Renderer = struct {
         self.fb.pixels[idx] = blend(self.fb.pixels[idx], color);
     }
 
+    /// blit 一张 32 位 RGBA 图并缩放到目标矩形（最近邻 + 全局不透明度）。
+    /// 启动动画用：图标按画布比例缩放，末段整体渐隐。
+    pub fn blitRGBA(
+        self: Renderer,
+        src: []const u8, // RGBA8，逐像素 4 字节
+        sw: u32,
+        sh: u32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        opacity: u8,
+    ) void {
+        if (dst_w <= 0 or dst_h <= 0 or sw == 0 or sh == 0 or opacity == 0) return;
+        const x0 = self.px(dst_x);
+        const y0 = self.px(dst_y);
+        const x1 = self.px(dst_x + dst_w);
+        const y1 = self.px(dst_y + dst_h);
+        const span_x = @max(x1 - x0, 1);
+        const span_y = @max(y1 - y0, 1);
+        const fb_w: i32 = @intCast(self.fb.width);
+        const fb_h: i32 = @intCast(self.fb.height);
+        var dy: i32 = y0;
+        while (dy < y1) : (dy += 1) {
+            if (dy < 0 or dy >= fb_h) continue;
+            if (dy < self.clip.y or dy >= self.clip.y + self.clip.h) continue;
+            const sy: u32 = @intCast(@divTrunc((dy - y0) * @as(i32, @intCast(sh)), span_y));
+            var dx: i32 = x0;
+            while (dx < x1) : (dx += 1) {
+                if (dx < 0 or dx >= fb_w) continue;
+                if (dx < self.clip.x or dx >= self.clip.x + self.clip.w) continue;
+                const sx: u32 = @intCast(@divTrunc((dx - x0) * @as(i32, @intCast(sw)), span_x));
+                const si = (@as(usize, sy) * sw + sx) * 4;
+                const a0 = src[si + 3];
+                if (a0 == 0) continue;
+                const a = (@as(u32, a0) * @as(u32, opacity)) / 255;
+                if (a == 0) continue;
+                const cr = src[si];
+                const cg = src[si + 1];
+                const cb = src[si + 2];
+                const src_c: Color = (@as(u32, @intCast(a)) << 24) |
+                    (@as(u32, cr) << 16) | (@as(u32, cg) << 8) | @as(u32, cb);
+                const idx = @as(usize, @intCast(dy)) * self.fb.width + @as(usize, @intCast(dx));
+                self.fb.pixels[idx] = blend(self.fb.pixels[idx], src_c);
+            }
+        }
+    }
+
     /// blit 一块 8 位 alpha 位图（图标）：`dst_x`/`dst_y` 是**逻辑像素**（内部乘 scale）。
     pub fn blitAlphaMask(
         self: Renderer,

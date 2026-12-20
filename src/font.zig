@@ -12,6 +12,9 @@
 
 const std = @import("std");
 // 0.17：`@cImport` 已移除——改用 `zig translate-c` 预生成的绑定（免网络、免构建期翻译）
+const builtin = @import("builtin");
+// 中文界面字典：只在安卓端启用（桌面端保持上游原版英文界面，行为不变）
+const zh = @import("zh.zig");
 const stb = @import("c/stb_truetype.zig");
 const Renderer = @import("render.zig").Renderer;
 const Color = @import("render.zig").Color;
@@ -184,7 +187,7 @@ pub const Font = struct {
     /// 字符串宽度（**逻辑像素**）
     pub fn measure(self: *Font, text: []const u8) f32 {
         var width: f32 = 0;
-        var iter = Utf8Iter{ .s = text };
+        var iter = Utf8Iter{ .s = if (comptime builtin.abi.isAndroid()) zh.tr(text) else text };
         while (iter.next()) |cp| {
             width += self.advanceLogical(cp);
         }
@@ -196,7 +199,7 @@ pub const Font = struct {
         const s = self.px_scale;
         var pen_x = x * s;
         const base_y = y * s;
-        var iter = Utf8Iter{ .s = text };
+        var iter = Utf8Iter{ .s = if (comptime builtin.abi.isAndroid()) zh.tr(text) else text };
         while (iter.next()) |cp| {
             const g = self.getGlyph(cp) orelse continue;
             if (g.w > 0 and g.h > 0) {

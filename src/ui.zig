@@ -124,6 +124,9 @@ pub const Ui = struct {
     font_big: ?*Font = null,
     theme: Theme = .{},
 
+    /// 触屏模式：滑块"点哪跳哪"、按钮命中放宽（桌面保持原有手感）
+    touch_mode: bool = false,
+
     /// 本帧登记的“遮罩”矩形（菜单/弹层；插件子窗口遮挡判定，见 `noteOverlayRect`）
     overlay_rects: [16]UiRect = undefined,
     overlay_n: usize = 0,
@@ -135,6 +138,8 @@ pub const Ui = struct {
     mouse_pressed: bool = false, // 本帧按下
     mouse_released: bool = false, // 本帧抬起
     mouse_right_pressed: bool = false, // 本帧右键按下
+    /// 本帧的右键按下来自**触屏长按**（桌面右键擦除/删除一律不响应，防止误删）
+    mouse_right_long: bool = false,
     mouse_right_down: bool = false, // 右键按住（拖动擦除用）
     mouse_middle_pressed: bool = false, // 本帧中键按下（视口平移用）
     mouse_middle_down: bool = false, // 中键按住
@@ -323,6 +328,7 @@ pub const Ui = struct {
         self.mouse_pressed = false;
         self.mouse_released = false;
         self.mouse_right_pressed = false;
+        self.mouse_right_long = false;
         self.mouse_middle_pressed = false;
         self.mouse_double = false;
         self.wheel = 0;
@@ -639,7 +645,8 @@ pub const Ui = struct {
         const track_y = y + @divTrunc(h, 2) - 3;
         self.renderer.fillRect(x, track_y, w, 6, self.theme.slider_track);
         // 已填充部分
-        const fill_w: i32 = @intFromFloat(value.* * @as(f32, @floatFromInt(w)));
+        const vv = std.math.clamp(if (std.math.isNan(value.*)) 0 else value.*, 0, 1);
+        const fill_w: i32 = @intFromFloat(vv * @as(f32, @floatFromInt(w)));
         self.renderer.fillRect(x, track_y, fill_w, 6, fill_tint orelse self.theme.slider_fill);
         // 把手
         const knob_x = x + fill_w - half;
@@ -659,7 +666,8 @@ pub const Ui = struct {
 
         const track_x = x + @divTrunc(w, 2) - 3;
         self.renderer.fillRect(track_x, y, 6, h, self.theme.slider_track);
-        const fill_h: i32 = @intFromFloat(value.* * @as(f32, @floatFromInt(h)));
+        const vv2 = std.math.clamp(if (std.math.isNan(value.*)) 0 else value.*, 0, 1);
+        const fill_h: i32 = @intFromFloat(vv2 * @as(f32, @floatFromInt(h)));
         self.renderer.fillRect(track_x, y + h - fill_h, 6, fill_h, self.theme.slider_fill);
         const knob_y = y + h - fill_h - half;
         self.renderer.fillRect(x, knob_y, w, slider_knob_h, if (hovered or self.active_id == id) self.theme.accent else r_mod.rgb(180, 186, 196));
@@ -2154,9 +2162,22 @@ pub const Ui = struct {
     }
 
     fn draggable(self: *Ui, id: u64, hovered: bool, x: i32, w: i32, value: *f32) bool {
+        if (w <= 0) return false;
+        if (std.math.isNan(value.*)) value.* = 0;
         if (hovered and self.mouse_pressed) {
             self.active_id = id;
-            self.drag_anchor = @as(f32, @floatFromInt(self.mouse_x - x)) / @as(f32, @floatFromInt(w)) - value.*;
+            // 触屏：**点到哪就跳到哪**（手指点一下滑块不动 = 用户眼里的"没反应"；
+            // 桌面 FL 式"按下只锚定、拖动才改"在手机上完全没法用）
+            if (self.touch_mode) {
+                const rel = std.math.clamp(@as(f32, @floatFromInt(self.mouse_x - x)) / @as(f32, @floatFromInt(w)), 0, 1);
+                self.drag_anchor = 0;
+                if (rel != value.*) {
+                    value.* = rel;
+                    return true;
+                }
+            } else {
+                self.drag_anchor = @as(f32, @floatFromInt(self.mouse_x - x)) / @as(f32, @floatFromInt(w)) - value.*;
+            }
         }
         if (self.active_id == id) {
             if (!self.mouse_down) {
@@ -2174,10 +2195,21 @@ pub const Ui = struct {
     }
 
     fn draggableV(self: *Ui, id: u64, hovered: bool, y: i32, h: i32, value: *f32) bool {
+        if (h <= 0) return false;
+        if (std.math.isNan(value.*)) value.* = 0;
         if (hovered and self.mouse_pressed) {
             self.active_id = id;
             const rel = 1.0 - @as(f32, @floatFromInt(self.mouse_y - y)) / @as(f32, @floatFromInt(h));
-            self.drag_anchor = rel - value.*;
+            if (self.touch_mode) {
+                self.drag_anchor = 0;
+                const nv = std.math.clamp(rel, 0, 1);
+                if (nv != value.*) {
+                    value.* = nv;
+                    return true;
+                }
+            } else {
+                self.drag_anchor = rel - value.*;
+            }
         }
         if (self.active_id == id) {
             if (!self.mouse_down) {
