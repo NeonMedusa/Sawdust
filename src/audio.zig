@@ -47,6 +47,15 @@ const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @
 const audio_pref = @import("audio_pref.zig");
 const audio_sink = @import("audio_sink.zig");
 const latency_ping = @import("latency_ping.zig");
+const monitor_fifo_mod = @import("monitor_fifo.zig");
+const port_io = @import("port_io.zig");
+
+/// 采集流声道上限（CaptureRing / MonitorFifo / 混音端口都按这个上限分配）
+pub const max_capture_channels: u8 = 8;
+/// 同时工作的采集设备上限（多设备录制 / 监听）
+pub const max_capture_streams: usize = 4;
+/// renderSegment 一次从监听 FIFO 取数据的最大帧数（与 4096 渲染块上限一致）
+const monitor_block_frames: usize = 4096;
 
 /// 每乐器每个分段发送给 VSTi 的事件上限（超出的丢弃；宁可丢事件也不分配）
 pub const vsti_batch_max = 256;
@@ -1053,8 +1062,10 @@ pub const Params = struct {
     /// 通道静音（增益已在 UI 侧合并——但保留独立标志以便 UI 同步）
     channel_muted: []std.atomic.Value(bool) = &.{},
     /// **实时监听路由**（UI 发布、音频线程读；`docs/recording.md` §1 监听门）：
+    /// `monitor_stream[ch]` = 该通道监听的采集流下标（当前单流：0 或 -1 关）；
     /// `monitor_port[ch]` = 该通道监听的采集端口（0 起；-1 = 关）；
     /// `monitor_stereo[ch]` = true 时取相邻两路成对（与录制取端口同语义）。
+    monitor_stream: [mixer_channels]std.atomic.Value(i16) = @splat(std.atomic.Value(i16).init(-1)),
     monitor_port: [mixer_channels]std.atomic.Value(i16) = @splat(std.atomic.Value(i16).init(-1)),
     monitor_stereo: [mixer_channels]std.atomic.Value(bool) = @splat(std.atomic.Value(bool).init(false)),
     /// 通道 EQ 段参数（**效果器链的第 0 槽 = EQ**；频率/增益/Q——
@@ -1603,6 +1614,136 @@ pub const MiniaudioSink = struct {
     }
 };
 
+/// 采集流（capture-only ma_device）：与 playback sink 完全独立，只写 CaptureRing / MonitorFifo。
+/// 不参与播放缓冲，也不调用 renderBlock；因此独占输出不会被采集回调的周期/抖动拖累。
+pub const MiniaudioCapture = struct {
+    dev: ma.ma_device = undefined,
+    open: bool = false,
+    ctx: ?*ma.ma_context = null,
+    on_data: ?*const fn (userdata: ?*anyopaque, input: [*]const f32, frames: u32, sample_rate: u32) callconv(.c) void = null,
+    userdata: ?*anyopaque = null,
+    channels: u8 = 2,
+
+    pub fn openStream(
+        self: *MiniaudioCapture,
+        ctx: ?*ma.ma_context,
+        device_id: ?*const anyopaque,
+        sample_rate: u32,
+        channels: u8,
+        on_data: *const fn (userdata: ?*anyopaque, input: [*]const f32, frames: u32, sample_rate: u32) callconv(.c) void,
+        userdata: ?*anyopaque,
+    ) audio_sink.OpenError!void {
+        var config = ma.ma_device_config_init(ma.ma_device_type_capture);
+        config.capture.format = ma.ma_format_f32;
+        config.capture.channels = channels;
+        config.sampleRate = sample_rate;
+        if (device_id) |p| {
+            const id: *const ma.ma_device_id = @ptrCast(@alignCast(p));
+            config.capture.pDeviceID = id;
+        }
+        config.dataCallback = maOnData;
+        config.pUserData = self;
+        self.ctx = ctx;
+        self.on_data = on_data;
+        self.userdata = userdata;
+        self.channels = channels;
+        self.open = false;
+        const r = ma.ma_device_init(ctx, &config, &self.dev);
+        if (r != ma.MA_SUCCESS) {
+            return switch (r) {
+                ma.MA_ACCESS_DENIED, ma.MA_BUSY => error.Denied,
+                ma.MA_SHARE_MODE_NOT_SUPPORTED => error.ExclusiveUnsupported,
+                else => error.OpenFailed,
+            };
+        }
+        self.open = true;
+    }
+
+    pub fn start(self: *MiniaudioCapture) bool {
+        if (!self.open) return false;
+        return ma.ma_device_start(&self.dev) == ma.MA_SUCCESS;
+    }
+
+    pub fn stop(self: *MiniaudioCapture) void {
+        if (self.open) _ = ma.ma_device_stop(&self.dev);
+    }
+
+    pub fn deinit(self: *MiniaudioCapture) void {
+        if (self.open) {
+            _ = ma.ma_device_stop(&self.dev);
+            ma.ma_device_uninit(&self.dev);
+            self.open = false;
+        }
+    }
+
+    fn maOnData(device: [*c]ma.ma_device, output: ?*anyopaque, input: ?*const anyopaque, frame_count: ma.ma_uint32) callconv(.c) void {
+        _ = output;
+        const self: *MiniaudioCapture = @ptrCast(@alignCast(device.*.pUserData.?));
+        const cb = self.on_data orelse return;
+        const inp: ?[*]const f32 = if (input) |i| @ptrCast(@alignCast(i)) else null;
+        if (inp) |p| cb(self.userdata, p, frame_count, device.*.sampleRate);
+    }
+};
+
+/// 一条采集流（一台采集设备）：capture-only sink + dry CaptureRing + 监听 MonitorFifo。
+/// 回调只碰自己的 ring/fifo；播放端在 renderSegment 里按流下标读 FIFO 混入。
+pub const CaptureStream = struct {
+    sink: MiniaudioCapture = .{},
+    ring: ?CaptureRing = null,
+    fifo: monitor_fifo_mod.MonitorFifo = .{},
+    name: [256]u8 = @splat(0),
+    name_len: usize = 0,
+    channels: u8 = 2,
+    active: bool = false,
+    monitor_enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 往返延迟实测：本流是否喂采集回调（只有被选中的那一条流为 true）
+    ping: ?*latency_ping.LatencyPing = null,
+    feed_ping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    params: *Params = undefined,
+
+    pub fn deviceName(self: *const CaptureStream) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    pub fn setDeviceName(self: *CaptureStream, nm: []const u8) void {
+        self.name_len = @min(nm.len, self.name.len);
+        @memcpy(self.name[0..self.name_len], nm[0..self.name_len]);
+    }
+
+    pub fn clearName(self: *CaptureStream) void {
+        self.name_len = 0;
+    }
+
+    /// 采集回调（capture-only 实时线程）：写监听 FIFO（仅监听开时）+ dry ring + 往返实测输入。
+    fn onBlock(self: *CaptureStream, input: [*]const f32, frames: u32) void {
+        if (!self.active or frames == 0) return;
+        if (self.feed_ping.load(.acquire)) {
+            if (self.ping) |p| {
+                if (p.isRunning()) p.processCapture(input, self.channels, frames, port_io.nowNs());
+                if (!p.isRunning()) self.feed_ping.store(false, .release);
+            } else {
+                self.feed_ping.store(false, .release);
+            }
+        }
+        const ch: usize = self.channels;
+        const n: usize = @as(usize, frames) * ch;
+        if (self.monitor_enabled.load(.monotonic)) self.fifo.write(input[0..n], frames);
+        const ring = if (self.ring) |*r| r else return;
+        _ = self.params.capture_seen.fetchAdd(frames, .monotonic);
+        const dropped_before = ring.dropped.load(.monotonic);
+        ring.write(input[0..n]);
+        const dropped_after = ring.dropped.load(.monotonic);
+        if (dropped_after > dropped_before) _ = self.params.capture_dropped.fetchAdd(dropped_after - dropped_before, .monotonic);
+        self.params.capture_head.store(ring.head.load(.monotonic), .monotonic);
+    }
+};
+
+fn onCaptureStreamBlock(userdata: ?*anyopaque, input: [*]const f32, frames: u32, sample_rate: u32) callconv(.c) void {
+    _ = sample_rate;
+    const st: *CaptureStream = @ptrCast(@alignCast(userdata.?));
+    st.onBlock(input, frames);
+}
+
 pub const Engine = struct {
     /// 设备后端接口（Engine 只通过这一层碰设备；见 `audio_sink.zig`）
     sink: audio_sink.AudioSink = .{},
@@ -1634,19 +1775,10 @@ pub const Engine = struct {
     /// 当前后端枚举到的**采集**设备（混音台「输入源」行读；打开下拉时刷新）
     capture_devices: [capture_device_cap]CaptureDevice = @splat(.{}),
     capture_device_n: usize = 0,
-    /// 采集环形缓冲（null = 未开启过采集）；开启时按 8 秒分配，关闭不释放
-    capture_ring: ?CaptureRing = null,
-    /// 当前打开的采集设备名（空 = 仅播放）
-    capture_device: [256]u8 = @splat(0),
-    capture_device_len: usize = 0,
-    /// 采集真正在跑（duplex 建成功）
-    capture_active: bool = false,
-    /// 采集设备的**端口数**（= 环里的声道数；1..8）
-    capture_channels: u8 = 2,
-    /// 本块的回调输入（**仅音频回调期间有效**：`onSinkBlock` 渲染前置位、渲染后清空）。
-    /// 实时监听在 `renderSegment` 里从这里取输入混进通道；离线导出/测试直接调 `renderBlock` 时为 null。
-    live_input: ?[*]const f32 = null,
-    live_input_frames: u32 = 0,
+    /// 采集流数组（capture-only；与 playback sink 完全独立）；slot 稳定，按名字复用/关闭
+    capture_streams: [max_capture_streams]CaptureStream = @splat(.{}),
+    /// renderSegment 从各流 monitor FIFO 取数据的共用暂存（容量 = monitor_block_frames * max_capture_channels）
+    monitor_scratch: []f32 = &.{},
     /// 每乐器一个声部池（**仅音频线程访问**；堆分配——32 池 × 256 声部体积可观）
     synths: []synth.Synth = &.{},
     /// **乐器级增益/声像的块率平滑值**（仅音频线程读写）：
@@ -1829,6 +1961,7 @@ pub const Engine = struct {
         self.ma_sink = .{ .ctx = ctx_ptr };
         self.sink = self.ma_sink.asSink();
         self.latency_ping.cancel();
+        self.clearPingFeed();
         self.ping_result = null;
         var device_i: ?usize = null;
         if (ctx_ptr) |_| {
@@ -1840,7 +1973,7 @@ pub const Engine = struct {
             }
         }
         // 启动时 `sample_rate = 0` ＝ 用设备默认；之后热切换会锁定它（见 switchPlaybackDevice）
-        self.startDeviceOn(device_i, 0, null) catch |e| {
+        self.startDeviceOn(device_i, 0) catch |e| {
             if (self.ctx_ok) {
                 _ = ma.ma_context_uninit(&self.ctx);
                 self.ctx_ok = false;
@@ -1849,6 +1982,15 @@ pub const Engine = struct {
         };
         self.sample_rate = self.sink.sampleRate();
         params.sample_rate = self.sink.sampleRate(); // UI 读取用（帧 → 步换算）
+        self.ensureMonitorBuffers() catch |e| {
+            self.sink.deinit();
+            self.initialized = false;
+            if (self.ctx_ok) {
+                _ = ma.ma_context_uninit(&self.ctx);
+                self.ctx_ok = false;
+            }
+            return e;
+        };
     }
 
     /// 返回设置页可展示的播放设备快照（**打开设置页时刷新**：运行中新插的设备也能出现）。
@@ -1954,15 +2096,13 @@ pub const Engine = struct {
         return null;
     }
 
-    /// 构造 sink 打开配置（三条路径共用：`init` / 播放设备热切换 / **采集开关**）。
-    /// `capture != null` → **duplex**（一次回调里既出又入，**同一时钟**——录音对齐的前提）。
+    /// 构造 playback sink 打开配置（`init` / 播放设备热切换共用）。
+    /// 采集已拆成独立的 capture-only 流（见 `setCaptureDevice`），这里永远 playback-only。
     /// `sample_rate = 0` → 用设备默认（仅首次启动）；热切换传当前值以**锁定采样率**。
-    fn sinkConfig(self: *Engine, device: ?usize, sample_rate: u32, capture: ?usize, exclusive: bool) audio_sink.OpenConfig {
+    fn sinkConfig(self: *Engine, device: ?usize, sample_rate: u32, exclusive: bool) audio_sink.OpenConfig {
         return .{
             .playback_device = if (device) |i| @as(?*const anyopaque, @ptrCast(&self.playback_devices[i].id)) else null,
-            .capture_device = if (capture) |i| @as(?*const anyopaque, @ptrCast(&self.capture_devices[i].id)) else null,
             .sample_rate = sample_rate,
-            .capture_channels = self.capture_channels,
             .period_frames = self.req_period_frames,
             .exclusive = exclusive,
             .on_data = onSinkBlock,
@@ -1970,10 +2110,10 @@ pub const Engine = struct {
         };
     }
 
-    /// 按指定模式打开并启动一次 sink（失败时把设备资源清干净）。
+    /// 按指定模式打开并启动一次 playback sink（失败时把设备资源清干净）。
     /// 错误：sink 的 OpenError（OpenFailed / Denied / ExclusiveUnsupported）+ SampleRateMismatch / AudioStartFailed。
-    fn tryOpen(self: *Engine, device: ?usize, sample_rate: u32, capture: ?usize, exclusive: bool) !void {
-        self.sink.init(self.sinkConfig(device, sample_rate, capture, exclusive)) catch |e| {
+    fn tryOpen(self: *Engine, device: ?usize, sample_rate: u32, exclusive: bool) !void {
+        self.sink.init(self.sinkConfig(device, sample_rate, exclusive)) catch |e| {
             self.sink.deinit();
             return e;
         };
@@ -1988,16 +2128,17 @@ pub const Engine = struct {
         }
     }
 
-    /// 在指定设备上初始化并启动 sink。
+    /// 在指定设备上初始化并启动 playback sink。
     /// 独占模式（Windows WASAPI；`req_exclusive`）：打开失败**自动回退共享模式**并把原因记在
     /// `exclusive_fallback`（设置页/提示显示“独占不可用 → 已回退共享”）；共享也失败才抛错。
-    fn startDeviceOn(self: *Engine, device: ?usize, sample_rate: u32, capture: ?usize) !void {
+    fn startDeviceOn(self: *Engine, device: ?usize, sample_rate: u32) !void {
         self.exclusive_fallback = .none;
-        // 重开设备（换设备 / 采集开关）：针对旧设备的往返延迟测量作废
+        // 重开播放设备：针对旧设备的往返延迟测量作废
         self.latency_ping.cancel();
+        self.clearPingFeed();
         self.ping_result = null;
         if (builtin.os.tag == .windows and self.req_exclusive) {
-            if (self.tryOpen(device, sample_rate, capture, true)) |_| {
+            if (self.tryOpen(device, sample_rate, true)) |_| {
                 self.finishStart(device);
                 return;
             } else |e| {
@@ -2009,7 +2150,7 @@ pub const Engine = struct {
                 std.debug.print("[audio] 独占模式失败（{s}）→ 回退共享模式\n", .{@errorName(e)});
             }
         }
-        self.tryOpen(device, sample_rate, capture, false) catch |e| {
+        self.tryOpen(device, sample_rate, false) catch |e| {
             // 映射回原来的错误名（调用方/toast 的文案沿用）：一般打开失败 = AudioInitFailed
             return switch (e) {
                 error.SampleRateMismatch => error.SampleRateMismatch,
@@ -2048,20 +2189,36 @@ pub const Engine = struct {
 
     // ── 往返延迟实测（设置页「测量往返延迟」；算法见 latency_ping.zig）──
 
-    /// 请求开始测量：需要设备在跑且开着采集（duplex）。
-    /// 错误：`NotInitialized` / `NoCapture`（先武装一个输入源）/ `Busy`（正在测）。
+    /// 请求开始测量（拆流）：输出回调打 click，第一条活动采集流按时间戳找回回声。
+    /// 错误：`NotInitialized` / `NoCapture` / `Busy`（已经在测）。
     pub fn startLatencyPing(self: *Engine) !void {
         if (!self.initialized) return error.NotInitialized;
-        if (!self.capture_active) return error.NoCapture;
+        var stream_idx: ?usize = null;
+        for (&self.capture_streams, 0..) |*st, i| {
+            if (st.active) {
+                stream_idx = i;
+                break;
+            }
+        }
+        if (stream_idx == null) return error.NoCapture;
         const sr: u32 = if (self.sample_rate != 0) self.sample_rate else 48000;
-        // 每次听 0.3 秒（≥ 4096 帧）：6 个探测脉冲 ≈ 2 秒
-        const gap: u32 = @max(4096, sr * 3 / 10);
-        if (!self.latency_ping.start(latency_ping.default_probes, gap, 0.5)) return error.Busy;
-        self.ping_result = null;
+        const gap: u32 = @max(@as(u32, 4096), sr * 3 / 10);
+        // 预热进程级单调时钟（port_io 首次初始化不要在实时回调里做）
+        _ = port_io.nowNs();
+        if (!self.latency_ping.startTimed(latency_ping.default_probes, gap, 0.5, sr)) return error.Busy;
+        self.clearPingFeed();
+        const st = &self.capture_streams[stream_idx.?];
+        st.ping = &self.latency_ping;
+        st.feed_ping.store(true, .release);
+    }
+
+    fn clearPingFeed(self: *Engine) void {
+        for (&self.capture_streams) |*st| st.feed_ping.store(false, .release);
     }
 
     pub fn cancelLatencyPing(self: *Engine) void {
         self.latency_ping.cancel();
+        self.clearPingFeed();
     }
 
     /// 测量进行中（请求已发出或音频线程正在打 click）
@@ -2071,7 +2228,10 @@ pub const Engine = struct {
 
     /// UI 每帧调：音频线程测完 → 收下结果（`latencyPingResult()` 可取）
     pub fn pollLatencyPing(self: *Engine) void {
-        if (self.latency_ping.takeResult()) |r| self.ping_result = r;
+        if (self.latency_ping.takeResult()) |r| {
+            self.ping_result = r;
+            self.clearPingFeed();
+        }
     }
 
     /// 最近一次测完的结果（null = 还没测过 / 已因重开设备清掉）
@@ -2093,81 +2253,180 @@ pub const Engine = struct {
         return self.active_device[0..self.active_device_len];
     }
 
-    /// 当前打开的采集设备名（空 = 仅播放）
+    /// 当前打开的采集设备名（空 = 仅播放；多流时返回第一个活动流名，仅用于状态栏/提示）
     pub fn captureDeviceName(self: *const Engine) []const u8 {
-        return self.capture_device[0..self.capture_device_len];
+        for (&self.capture_streams) |*st| {
+            if (st.active) return st.deviceName();
+        }
+        return "";
     }
 
-    fn setCaptureName(self: *Engine, name: []const u8) void {
-        self.capture_device_len = @min(name.len, self.capture_device.len);
-        @memcpy(self.capture_device[0..self.capture_device_len], name[0..self.capture_device_len]);
-    }
-
-    /// 采集真正在跑（duplex 建成功）
+    /// 至少有一条采集流在跑
     pub fn captureActive(self: *const Engine) bool {
-        return self.capture_active;
+        return self.captureActiveCount() > 0;
     }
 
-    /// 当前打开的采集设备下标（未开采集 → null）——换输出设备时用来保留采集
-    fn currentCaptureIndex(self: *Engine) ?usize {
-        if (!self.capture_active) return null;
-        return self.findCaptureDevice(self.captureDeviceName());
+    pub fn captureActiveCount(self: *const Engine) usize {
+        var n: usize = 0;
+        for (&self.capture_streams) |*st| {
+            if (st.active) n += 1;
+        }
+        return n;
     }
 
-    /// **打开/关闭采集**（会重建 `ma_device`：playback ↔ duplex）。
-    /// 调用方负责选时机（武装状态变化后、帧末）——回调里绝不能干这个。
-    /// 采集建不起来时**退回仅播放**（不能把播放一起废掉）并返回错误。
-    pub fn setCaptureDevice(self: *Engine, name: []const u8) !void {
+    /// 按设备名找活动采集流下标（slot）；没有 → null
+    pub fn findCaptureStreamIndex(self: *const Engine, name: []const u8) ?usize {
+        if (name.len == 0) return null;
+        for (&self.capture_streams, 0..) |*st, i| {
+            if (st.active and std.mem.eql(u8, st.deviceName(), name)) return i;
+        }
+        return null;
+    }
+
+    /// 按 slot 取 dry 采集环（未活动 → null）
+    pub fn captureStreamRing(self: *Engine, index: usize) ?*CaptureRing {
+        if (index >= max_capture_streams) return null;
+        const st = &self.capture_streams[index];
+        if (!st.active) return null;
+        return if (st.ring) |*r| r else null;
+    }
+
+    pub fn captureStreamChannels(self: *const Engine, index: usize) u8 {
+        if (index >= max_capture_streams) return 2;
+        return self.capture_streams[index].channels;
+    }
+
+    /// UI 发布：某条采集流是否需要写监听 FIFO。
+    pub fn setMonitorEnabled(self: *Engine, stream_index: usize, on: bool) void {
+        if (stream_index >= max_capture_streams) return;
+        self.capture_streams[stream_index].monitor_enabled.store(on, .release);
+    }
+
+    /// 监听暂存缓冲（各流共用同一块 scratch；render 线程串行按流使用）。
+    fn ensureMonitorBuffers(self: *Engine) !void {
+        if (self.monitor_scratch.len == 0) {
+            const n: usize = monitor_block_frames * @as(usize, max_capture_channels);
+            self.monitor_scratch = try self.allocator.alloc(f32, n);
+            @memset(self.monitor_scratch, 0);
+        }
+    }
+
+    fn clearCaptureCounters(self: *Engine) void {
+        self.params.capture_head.store(0, .monotonic);
+        self.params.capture_seen.store(0, .monotonic);
+        self.params.capture_dropped.store(0, .monotonic);
+    }
+
+    fn stopCaptureSlot(self: *Engine, index: usize) void {
+        if (index >= max_capture_streams) return;
+        self.cancelLatencyPing();
+        const st = &self.capture_streams[index];
+        st.active = false; // 回调入口先短路，再停设备 join
+        st.sink.deinit();
+        st.monitor_enabled.store(false, .release);
+        st.feed_ping.store(false, .release);
+        st.ping = null;
+        st.clearName();
+    }
+
+    fn openCaptureSlot(self: *Engine, slot: usize, name: []const u8) !void {
+        if (slot >= max_capture_streams) return error.TooManyCaptureStreams;
         if (!self.initialized or !self.ctx_ok) return error.NotInitialized;
-        if (std.mem.eql(u8, name, self.captureDeviceName())) return; // 配置没变
-        const sr = self.sink.sampleRate();
-        const prev_play = self.findPlaybackDevice(self.activeDevice());
+        // 采集拓扑变了：正在进行的往返实测作废（输入流可能被换/关）
+        self.cancelLatencyPing();
+        self.refreshCaptureDevices();
+        const cap_i = self.findCaptureDevice(name) orelse return error.CaptureDeviceNotFound;
+        const dev = self.capture_devices[cap_i];
+        const sr: u32 = if (self.sample_rate != 0) self.sample_rate else 48000;
+        const channels: u8 = @max(1, @min(dev.portCount(), max_capture_channels));
+        const st = &self.capture_streams[slot];
+        st.active = false;
+        st.sink.deinit(); // 安全幂等
+        st.params = self.params;
+        st.channels = channels;
+        st.monitor_enabled.store(false, .release);
+        st.feed_ping.store(false, .release);
+        st.ping = &self.latency_ping;
+        st.setDeviceName(name);
 
-        var cap_i: ?usize = null;
-        if (name.len > 0) {
-            self.refreshCaptureDevices();
-            cap_i = self.findCaptureDevice(name) orelse return error.CaptureDeviceNotFound;
+        // dry 采集环：8 秒 @ sr（声道数变化时才重建）
+        const need: usize = @as(usize, sr) * 8;
+        const have_ok = if (st.ring) |*r| (r.cap >= need and r.channels == channels) else false;
+        if (!have_ok) {
+            if (st.ring) |*r| r.deinit(self.allocator);
+            st.ring = try CaptureRing.init(self.allocator, need, channels);
         }
-        if (cap_i != null) {
-            // 端口数取自设备报告（1..8）；环只在首次开启时分配（8 秒 @ 当前采样率）
-            const dev = self.capture_devices[cap_i.?];
-            self.capture_channels = @max(1, @min(dev.portCount(), 8));
-            const need = @as(usize, sr) * 8;
-            const have_ok = if (self.capture_ring) |*r| (r.cap >= need and r.channels == self.capture_channels) else false;
-            if (!have_ok) {
-                if (self.capture_ring) |*r| r.deinit(self.allocator);
-                self.capture_ring = try CaptureRing.init(self.allocator, need, self.capture_channels);
-            }
-            if (self.capture_ring) |*r| r.reset();
-            self.params.capture_head.store(0, .monotonic);
-            self.params.capture_seen.store(0, .monotonic);
-            self.params.capture_dropped.store(0, .monotonic);
+        if (st.ring) |*r| r.reset();
+
+        // 监听 FIFO：首次分配后只 configure（不重分配，避免与 render 线程争 buffer）
+        if (st.fifo.buf.len == 0) {
+            const cap: usize = @max(@as(usize, 4096), @as(usize, sr) / 4);
+            st.fifo = try monitor_fifo_mod.MonitorFifo.init(self.allocator, cap, max_capture_channels);
         }
+        const target: usize = @min(@max(@as(usize, sr) / 33, 1024), st.fifo.cap_frames);
+        const high: usize = @min(target * 2, st.fifo.cap_frames);
+        st.fifo.configure(channels, target, high);
+        st.fifo.reset();
 
-        // 停旧设备（回调退出后才返回）
-        self.sink.deinit();
-        self.initialized = false;
-        self.capture_active = false;
-        self.setCaptureName(if (cap_i == null) "" else name);
+        if (self.captureActiveCount() == 0) self.clearCaptureCounters();
 
-        self.startDeviceOn(prev_play, sr, cap_i) catch |e| {
-            self.setCaptureName("");
-            self.startDeviceOn(prev_play, sr, null) catch return error.AudioInitFailed;
+        st.sink.openStream(
+            &self.ctx,
+            @as(?*const anyopaque, @ptrCast(&self.capture_devices[cap_i].id)),
+            sr,
+            channels,
+            onCaptureStreamBlock,
+            st,
+        ) catch |e| {
+            st.clearName();
             return e;
         };
-        self.capture_active = cap_i != null;
+        if (!st.sink.start()) {
+            st.sink.deinit();
+            st.clearName();
+            return error.AudioStartFailed;
+        }
+        st.active = true;
     }
 
-    /// 音频线程：把这一块的采集写入环（只在 duplex 且 `pInput` 非空时调）。
-    /// **不做端口选择**：环里就是设备的全部端口，抽哪一路由 `record.Recorder` 决定。
-    fn writeCapture(self: *Engine, input: [*]const f32, frames: u32) void {
-        if (!self.capture_active or frames == 0) return;
-        const ring = if (self.capture_ring) |*r| r else return;
-        _ = self.params.capture_seen.fetchAdd(frames, .monotonic);
-        const ch: usize = self.capture_channels;
-        ring.write(input[0 .. @as(usize, frames) * ch]);
-        self.params.capture_head.store(ring.head.load(.monotonic), .monotonic);
-        self.params.capture_dropped.store(ring.dropped.load(.monotonic), .monotonic);
+    /// 同步所需采集设备集合（按名字）：保留已开的、关闭不需要的、打开新增的；
+    /// 只动 capture-only 流，**完全不碰 playback sink**。空列表 = 关闭全部采集。
+    pub fn syncCaptureStreams(self: *Engine, names: []const []const u8) !void {
+        if (!self.initialized or !self.ctx_ok) return error.NotInitialized;
+        for (&self.capture_streams, 0..) |*st, i| {
+            if (!st.active) continue;
+            var keep = false;
+            for (names) |nm| {
+                if (nm.len > 0 and std.mem.eql(u8, nm, st.deviceName())) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) self.stopCaptureSlot(i);
+        }
+        for (names) |nm| {
+            if (nm.len == 0) continue;
+            if (self.findCaptureStreamIndex(nm) != null) continue;
+            var slot: ?usize = null;
+            for (&self.capture_streams, 0..) |*st, i| {
+                if (!st.active) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == null) return error.TooManyCaptureStreams;
+            self.openCaptureSlot(slot.?, nm) catch |e| return e;
+        }
+    }
+
+    /// 兼容旧单流调用：空 `name` 关闭全部采集。
+    pub fn setCaptureDevice(self: *Engine, name: []const u8) !void {
+        if (name.len == 0) {
+            self.syncCaptureStreams(&.{}) catch {};
+            return;
+        }
+        const arr = [_][]const u8{name};
+        return self.syncCaptureStreams(&arr);
     }
 
     /// **热切换输出设备**（同一后端内）：锁定当前采样率重建 sink，
@@ -2190,18 +2449,16 @@ pub const Engine = struct {
         self.req_exclusive = builtin.os.tag == .windows and exclusive;
         self.req_period_frames = if (buffer_frames > audio_pref.buffer_max) 0 else buffer_frames;
 
-        // 停旧设备（回调退出后才返回——`pauseDevice/resumeDevice` 已在导出路径验证）
+        // 停旧播放设备（采集是独立 capture-only 流，不受影响）
         self.sink.deinit();
         self.initialized = false;
 
-        // 换输出时**保留正在跑的采集**（否则改个输出就把录音弄断了）
-        const cap_now = self.currentCaptureIndex();
-        self.startDeviceOn(target, self.sample_rate, cap_now) catch |e| {
+        self.startDeviceOn(target, self.sample_rate) catch |e| {
             // 回滚到原设备（同一个锁定采样率，原独占/缓冲请求）
             self.req_exclusive = prev_exclusive;
             self.req_period_frames = prev_period;
             const back = self.findPlaybackDevice(prev[0..prev_len]);
-            self.startDeviceOn(back, self.sample_rate, cap_now) catch {
+            self.startDeviceOn(back, self.sample_rate) catch {
                 std.debug.print("[audio] 切换设备失败（{s}）且回滚失败：将静音直至重启\n", .{@errorName(e)});
                 return error.AudioInitFailed;
             };
@@ -2211,18 +2468,27 @@ pub const Engine = struct {
     }
 
     /// 暂停/恢复音频设备（离线导出用：期间实时回调完全停走，渲染由导出循环独占）。
-    /// 未初始化（单测 / 无声卡）→ 无操作。
+    /// 播放和所有活动采集流一起停/恢复；未初始化（单测 / 无声卡）→ 无操作。
     pub fn pauseDevice(self: *Engine) void {
         if (self.initialized) self.sink.stop();
+        for (&self.capture_streams) |*st| {
+            if (st.active) st.sink.stop();
+        }
     }
 
     pub fn resumeDevice(self: *Engine) void {
         if (!self.initialized) return;
-        if (self.sink.state() == ma.ma_device_state_started) return;
-        _ = self.sink.start();
+        if (self.sink.state() != ma.ma_device_state_started) _ = self.sink.start();
+        for (&self.capture_streams) |*st| {
+            if (st.active and st.sink.open) _ = st.sink.start();
+        }
     }
 
     pub fn deinit(self: *Engine) void {
+        for (&self.capture_streams) |*st| {
+            st.active = false;
+            st.sink.deinit();
+        }
         if (self.initialized) {
             self.sink.deinit();
             self.initialized = false;
@@ -2237,12 +2503,25 @@ pub const Engine = struct {
     /// 释放全部堆缓冲/容量数组（**不含设备**）。`deinit` 与 `init` 复用同一 Engine 前
     /// 都调它；全部按 `len > 0` 守卫，所以对全新的 `Engine{}`（allocator=undefined）安全。
     fn freeStorage(self: *Engine) void {
-        if (self.capture_ring) |*r| {
-            r.deinit(self.allocator);
-            self.capture_ring = null;
+        for (&self.capture_streams) |*st| {
+            if (st.ring) |*r| {
+                r.deinit(self.allocator);
+                st.ring = null;
+            }
+            if (st.fifo.buf.len > 0) {
+                st.fifo.deinit(self.allocator);
+                st.fifo = .{};
+            }
+            st.active = false;
+            st.name_len = 0;
+            st.monitor_enabled.store(false, .release);
+            st.feed_ping.store(false, .release);
+            st.ping = null;
         }
-        self.capture_active = false;
-        self.capture_device_len = 0;
+        if (self.monitor_scratch.len > 0) {
+            self.allocator.free(self.monitor_scratch);
+            self.monitor_scratch = &.{};
+        }
         if (self.synths.len > 0) {
             self.allocator.free(self.synths);
             self.synths = &.{};
@@ -4230,26 +4509,44 @@ pub fn renderSegment(engine: *Engine, params: *Params, out: [*]f32, frames: u32,
             }
         }
     }
-    // 2.7) **实时监听**（`docs/recording.md` §1 监听门）：把回调输入混进被监听的通道缓冲——
-    // 与乐器/片段相加后走该通道**完整的 FX 链** → 推子/声像 → 主通道（湿声监听、零额外延迟；
-    // 干声已在 `onSinkBlock` 里先写进录制环，不受监听开关/推子/静音影响）。
-    // 导出中不监听（监听信号不进产物）；离线导出/测试没有回调输入 → `live_input == null` 自然跳过。
-    if (engine.live_input) |inp| {
-        if (!params.export_render.load(.monotonic)) {
-            const in_frames: usize = engine.live_input_frames;
-            // 本段在整块里的起点：事件切段时 `seg_abs0` 领先 `blk_abs0`
-            const seg_off: usize = @min(@as(usize, @intCast(engine.seg_abs0 -| engine.blk_abs0)), in_frames);
-            const avail: usize = @min(@as(usize, frames), in_frames - seg_off);
-            if (avail > 0) {
-                const src_ch: usize = @max(1, @as(usize, engine.capture_channels));
-                const src: []const f32 = inp[seg_off * src_ch .. in_frames * src_ch];
-                const mch_n: usize = @min(n_ch, mixer_channels);
-                for (0..mch_n) |mch| {
-                    const port = params.monitor_port[mch].load(.monotonic);
-                    if (port < 0) continue;
-                    const cb = engine.chan_bufs[mch * buf_stride ..][0 .. avail * 2];
-                    mixMonitorInto(cb, src, avail, src_ch, @intCast(port), params.monitor_stereo[mch].load(.monotonic));
+    // 2.7) **实时监听**（`docs/recording.md` §1 监听门）：按采集流从各自 MonitorFifo 取输入，
+    // 混进被监听通道缓冲——与乐器/片段相加后走该通道**完整的 FX 链** → 推子/声像 → 主通道。
+    // 干声早已在 capture 回调里写进 CaptureRing（录音与监听分离）；导出/无路由流不读并 discard。
+    {
+        const mch_n: usize = @min(n_ch, mixer_channels);
+        var stream_mask: u32 = 0;
+        for (0..mch_n) |mch| {
+            const sid = params.monitor_stream[mch].load(.monotonic);
+            if (sid >= 0 and sid < @as(i16, @intCast(max_capture_streams)) and
+                params.monitor_port[mch].load(.monotonic) >= 0)
+            {
+                stream_mask |= @as(u32, 1) << @intCast(sid);
+            }
+        }
+        const export_now = params.export_render.load(.monotonic);
+        for (0..max_capture_streams) |sid| {
+            const st = &engine.capture_streams[sid];
+            const want_stream = (stream_mask & (@as(u32, 1) << @intCast(sid))) != 0;
+            if (!export_now and want_stream and st.active and st.monitor_enabled.load(.acquire)) {
+                const src_ch: usize = @max(1, @as(usize, st.channels));
+                const scratch_frames = engine.monitor_scratch.len / src_ch;
+                var done: usize = 0;
+                while (done < frames and scratch_frames > 0) {
+                    const chunk_frames = @min(@as(usize, frames) - done, scratch_frames);
+                    const got = st.fifo.read(engine.monitor_scratch[0 .. chunk_frames * src_ch], chunk_frames);
+                    if (got == 0) break;
+                    for (0..mch_n) |mch| {
+                        if (params.monitor_stream[mch].load(.monotonic) != @as(i16, @intCast(sid))) continue;
+                        const port = params.monitor_port[mch].load(.monotonic);
+                        if (port < 0) continue;
+                        const cb = engine.chan_bufs[mch * buf_stride + done * 2 ..][0 .. got * 2];
+                        mixMonitorInto(cb, engine.monitor_scratch[0 .. got * src_ch], got, src_ch, @intCast(port), params.monitor_stereo[mch].load(.monotonic));
+                    }
+                    done += got;
+                    if (got < chunk_frames) break; // 欠载：本段剩余监听保持静音
                 }
+            } else if (!export_now) {
+                st.fifo.discard(); // 监听关/无路由流：丢弃旧数据，下次重新预填
             }
         }
     }
@@ -6840,21 +7137,19 @@ test "audio: 真实音源渲染冒烟（`SAWDUST_SF2_SMOKE=<path>`）——电�
     }
 }
 
-/// 音频回调（实时线程；经 `AudioSink` / `MiniaudioSink` 进来）：采集 → `renderBlock` → 往返延迟测量。
+/// 播放回调（实时线程；经 `AudioSink` / `MiniaudioSink` 进来）：只负责 renderBlock。
+/// 采集走独立的 capture-only `ma_device` 回调（`onCaptureBlock`）——播放回调不再等采集，
+/// 因此 WASAPI 独占播放不会因为共享采集的周期/抖动而欠载爆音。
 /// 严格约束：无分配、无锁、无阻塞。
 fn onSinkBlock(userdata: ?*anyopaque, output: ?[*]f32, input: ?[*]const f32, frames: u32, sample_rate: u32) callconv(.c) void {
+    _ = input;
     const engine: *Engine = @ptrCast(@alignCast(userdata.?));
-    // duplex：先把这一块采集写进环（写入只碰环与原子量，不分配、不阻塞）
-    if (input) |inp| engine.writeCapture(inp, frames);
     if (output) |out| {
-        // 实时监听（`docs/recording.md` §1 监听门）：输入只在这一块的渲染期间可见
-        engine.live_input = input;
-        engine.live_input_frames = if (input != null) frames else 0;
+        // 往返实测的时间戳必须在 renderBlock 之前取（render 本身耗时不应算进输出延迟）
+        const ping_on = engine.latency_ping.isRunning();
+        const ping_now_ns: i64 = if (ping_on) port_io.nowNs() else 0;
         renderBlock(engine, engine.params, out, frames, @floatFromInt(sample_rate));
-        engine.live_input = null;
-        engine.live_input_frames = 0;
-        // 往返延迟实测（空闲时只是一次原子读）：渲染之后再叠 click，不被主音量/效果影响
-        engine.latency_ping.process(input, if (input != null) engine.capture_channels else 0, out, 2, frames);
+        if (ping_on) engine.latency_ping.processOutput(out, 2, frames, ping_now_ns);
     }
 }
 
@@ -9204,7 +9499,58 @@ test "audio: mixMonitorInto —— 单声道复制到 L/R、立体声成对、�
     try std.testing.expectApproxEqAbs(@as(f32, -0.25), dst3[3], 1e-6);
 }
 
-test "audio: 实时监听——回调输入经监听门混进通道，走推子/声像/静音，导出不混" {
+test "audio: 多采集流监听——两条流的 MonitorFifo 各自混入不同通道" {
+    const alloc = std.testing.allocator;
+    var params = Params{};
+    try params.initCapacity(alloc, 1, 3, 1);
+    defer params.deinit(alloc);
+    params.sample_rate = 48_000;
+    var engine = Engine{ .params = &params, .allocator = alloc };
+    try engine.setCapacity(1, 3, 1);
+    defer engine.deinit();
+    engine.monitor_scratch = try alloc.alloc(f32, 256 * 8);
+    for (0..2) |si| {
+        const st = &engine.capture_streams[si];
+        st.params = &params;
+        st.channels = 2;
+        st.active = true;
+        st.fifo = try monitor_fifo_mod.MonitorFifo.init(alloc, 256, 8);
+        st.fifo.configure(2, 1, 128);
+        st.monitor_enabled.store(true, .monotonic);
+    }
+
+    params.channel_count.store(3, .monotonic);
+    params.volume.store(fader_unity_pos, .monotonic);
+    for (0..3) |ci| {
+        params.channel_gain[ci].store(fader_unity_pos, .monotonic);
+        params.channel_pan[ci].store(0.5, .monotonic);
+    }
+    params.monitor_stream[1].store(0, .monotonic);
+    params.monitor_port[1].store(0, .monotonic);
+    params.monitor_stream[2].store(1, .monotonic);
+    params.monitor_port[2].store(0, .monotonic);
+
+    const F = 64;
+    var in0: [F * 2]f32 = undefined;
+    var in1: [F * 2]f32 = undefined;
+    for (0..F) |i| {
+        in0[i * 2] = 0.5;
+        in0[i * 2 + 1] = -0.5;
+        in1[i * 2] = 0.25;
+        in1[i * 2 + 1] = 0.75;
+    }
+    engine.capture_streams[0].fifo.write(&in0, F);
+    engine.capture_streams[1].fifo.write(&in1, F);
+    var out: [F * 2]f32 = undefined;
+    @memset(&out, 0);
+    renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
+    for (0..F) |i| {
+        try std.testing.expectApproxEqAbs(@as(f32, 0.75), out[i * 2], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.75), out[i * 2 + 1], 1e-4);
+    }
+}
+
+test "audio: 实时监听——MonitorFifo 输入经监听门混进通道，走推子/声像/静音，导出不混" {
     const alloc = std.testing.allocator;
     var params = Params{};
     try params.initCapacity(alloc, 1, 2, 1);
@@ -9213,6 +9559,13 @@ test "audio: 实时监听——回调输入经监听门混进通道，走推子/
     var engine = Engine{ .params = &params, .allocator = alloc };
     try engine.setCapacity(1, 2, 1);
     defer engine.deinit();
+    engine.capture_streams[0].params = &params;
+    engine.capture_streams[0].channels = 2;
+    engine.capture_streams[0].active = true;
+    engine.capture_streams[0].fifo = try monitor_fifo_mod.MonitorFifo.init(alloc, 512, 8);
+    engine.capture_streams[0].fifo.configure(2, 1, 256);
+    engine.capture_streams[0].monitor_enabled.store(true, .monotonic);
+    engine.monitor_scratch = try alloc.alloc(f32, 256 * 8);
 
     params.channel_count.store(2, .monotonic);
     params.volume.store(fader_unity_pos, .monotonic);
@@ -9228,19 +9581,16 @@ test "audio: 实时监听——回调输入经监听门混进通道，走推子/
         in_buf[i * 2] = 1.0;
         in_buf[i * 2 + 1] = -0.5;
     }
-    engine.live_input = &in_buf;
-    engine.live_input_frames = F;
-    engine.capture_channels = 2;
-    engine.blk_abs0 = 0;
-    engine.seg_abs0 = 0;
 
-    // ① 未发布监听路由（全 -1）→ 无监听信号
+    // ① 未发布监听路由（全 -1）→ 无监听信号；FIFO 被 discard 清空
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
 
-    // ② 通道 1 监听端口 0（单声道）→ L/R 都等于输入 L（通道/主通道 unity、居中）
+    // ② 通道 1 监听流0端口0（单声道）→ L/R 都等于输入 L
+    params.monitor_stream[1].store(0, .monotonic);
     params.monitor_port[1].store(0, .monotonic);
+    engine.capture_streams[0].fifo.write(&in_buf, F);
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     for (0..F) |i| {
@@ -9250,11 +9600,13 @@ test "audio: 实时监听——回调输入经监听门混进通道，走推子/
 
     // ③ 立体声对：端口 0 → (L=1.0, R=-0.5)；端口 1 立体声越界 → 两路都取 R
     params.monitor_stereo[1].store(true, .monotonic);
+    engine.capture_streams[0].fifo.write(&in_buf, F);
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, -0.5), out[1], 1e-4);
     params.monitor_port[1].store(1, .monotonic);
+    engine.capture_streams[0].fifo.write(&in_buf, F);
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     try std.testing.expectApproxEqAbs(@as(f32, -0.5), out[0], 1e-4);
@@ -9262,30 +9614,21 @@ test "audio: 实时监听——回调输入经监听门混进通道，走推子/
     params.monitor_port[1].store(0, .monotonic);
     params.monitor_stereo[1].store(false, .monotonic);
 
-    // ④ 段偏移：前 32 帧输入置 0、段从块内偏移 32 开始 → 仍读到 1.0（读的是输入的后半段）
-    for (0..32) |i| {
-        in_buf[i * 2] = 0.0;
-        in_buf[i * 2 + 1] = 0.0;
-    }
-    engine.blk_abs0 = 100;
-    engine.seg_abs0 = 132;
-    @memset(&out, 0);
-    renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-4);
-    // 段偏移超出本块输入 → 不监听（全 0）
-    engine.seg_abs0 = 100 + F;
+    // ④ 两段连续 render：FIFO 按消费顺序读，第二段拿到的是后 F 帧
+    var two: [F * 4]f32 = undefined;
+    @memset(two[0 .. F * 2], 0);
+    @memcpy(two[F * 2 ..], &in_buf);
+    engine.capture_streams[0].fifo.write(&two, F * 2);
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
-    engine.blk_abs0 = 0;
-    engine.seg_abs0 = 0;
-    for (0..32) |i| {
-        in_buf[i * 2] = 1.0;
-        in_buf[i * 2 + 1] = -0.5;
-    }
+    @memset(&out, 0);
+    renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-4);
 
-    // ⑤ 通道静音 → 听不到（监听走推子/静音；干声文件不受影响——那是录制 tap 的事）
+    // ⑤ 通道静音 → 听不到（监听走推子/静音）
     params.channel_muted[1].store(true, .monotonic);
+    engine.capture_streams[0].fifo.write(&in_buf, F);
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
@@ -9297,20 +9640,22 @@ test "audio: 实时监听——回调输入经监听门混进通道，走推子/
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
     params.export_render.store(false, .monotonic);
+    engine.capture_streams[0].fifo.discard();
 
-    // ⑦ 主通道（0）同样可监听；没有回调输入时（离线/测试）不监听
-    params.monitor_port[1].store(-1, .monotonic);
+    // ⑦ 主通道（0）同样可监听；FIFO 空时（预填未满）保持静音
+    params.monitor_stream[1].store(-1, .monotonic);
+    params.monitor_stream[0].store(0, .monotonic);
     params.monitor_port[0].store(0, .monotonic);
+    engine.capture_streams[0].fifo.write(&in_buf, F);
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-4);
-    engine.live_input = null;
     @memset(&out, 0);
     renderSegment(&engine, &params, &out, F, 48000, fader_unity_pos);
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
 }
 
-test "audio: 回调实时监听——onSinkBlock 把 duplex 输入混进被监听通道（停止态也响）" {
+test "audio: 采集回调→MonitorFifo→播放回调（停止态也响），与 dry CaptureRing 分离" {
     const alloc = std.testing.allocator;
     var q = synth.EventQueue{};
     var params = Params{};
@@ -9321,7 +9666,14 @@ test "audio: 回调实时监听——onSinkBlock 把 duplex 输入混进被监�
     var engine = Engine{ .params = &params, .allocator = alloc };
     try engine.setCapacity(1, 2, 1);
     defer engine.deinit();
-    // 不真开设备：`capture_active == false` → `writeCapture` 直接返回，只验回调胶水与监听混入
+    engine.capture_streams[0].params = &params;
+    engine.capture_streams[0].channels = 2;
+    engine.capture_streams[0].ring = try CaptureRing.init(alloc, 1024, 2);
+    engine.capture_streams[0].active = true;
+    engine.capture_streams[0].fifo = try monitor_fifo_mod.MonitorFifo.init(alloc, 256, 8);
+    engine.capture_streams[0].fifo.configure(2, 1, 128);
+    engine.capture_streams[0].monitor_enabled.store(true, .monotonic);
+    engine.monitor_scratch = try alloc.alloc(f32, 256 * 8);
 
     params.channel_count.store(2, .monotonic);
     params.volume.store(fader_unity_pos, .monotonic);
@@ -9331,7 +9683,7 @@ test "audio: 回调实时监听——onSinkBlock 把 duplex 输入混进被监�
     params.channel_pan[1].store(0.5, .monotonic);
     params.playing.store(false, .monotonic);
 
-    const F = 128;
+    const F = 64;
     var inp: [F * 2]f32 = undefined;
     for (0..F) |i| {
         inp[i * 2] = 0.5;
@@ -9339,21 +9691,43 @@ test "audio: 回调实时监听——onSinkBlock 把 duplex 输入混进被监�
     }
     var out: [F * 2]f32 = undefined;
 
-    // ① 没有监听路由 → 回调输出静音；回调结束后临时输入指针必须清掉（不留悬空）
-    onSinkBlock(&engine, &out, &inp, F, 48_000);
-    for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
-    try std.testing.expect(engine.live_input == null);
-    try std.testing.expectEqual(@as(u32, 0), engine.live_input_frames);
-
-    // ② 通道 1 监听端口 0（单声道）→ 输入 L=0.5 出现在输出左右（停止态也响）
-    params.monitor_port[1].store(0, .monotonic);
-    onSinkBlock(&engine, &out, &inp, F, 48_000);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[0], 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[1], 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[(F - 1) * 2], 1e-4);
-    try std.testing.expect(engine.live_input == null);
-
-    // ③ 只有输出、没有输入（纯播放设备）→ 不监听、不崩
+    // ① 没有监听路由 → 播放回调输出静音
     onSinkBlock(&engine, &out, null, F, 48_000);
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
+
+    // ② 通道 1 监听流0端口0（单声道）→ 采集回调写 FIFO / dry ring，播放回调混出 0.5
+    params.monitor_stream[1].store(0, .monotonic);
+    params.monitor_port[1].store(0, .monotonic);
+    onCaptureStreamBlock(&engine.capture_streams[0], &inp, F, 48_000);
+    try std.testing.expectEqual(@as(u64, F), engine.capture_streams[0].ring.?.available());
+    onSinkBlock(&engine, &out, null, F, 48_000);
+    for (0..F) |i| {
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[i * 2], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[i * 2 + 1], 1e-4);
+    }
+
+    // ③ 没有采集输入（FIFO 空/未预填）→ 播放回调不监听、不崩
+    engine.capture_streams[0].fifo.discard();
+    onSinkBlock(&engine, &out, null, F, 48_000);
+    for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
+}
+
+test "audio: 往返实测——选第一条活动采集流、设置/清理 feed，忙碌时拒绝重入" {
+    const testing = std.testing;
+    var params: Params = .{};
+    var engine = Engine{ .params = &params, .initialized = true, .sample_rate = 48000 };
+    try testing.expectError(error.NoCapture, engine.startLatencyPing());
+    engine.capture_streams[0].active = true;
+    engine.capture_streams[1].active = true;
+    try engine.startLatencyPing();
+    try testing.expect(engine.latencyPingActive());
+    try testing.expect(engine.capture_streams[0].feed_ping.load(.monotonic));
+    try testing.expect(!engine.capture_streams[1].feed_ping.load(.monotonic));
+    try testing.expect(engine.capture_streams[0].ping == &engine.latency_ping);
+    try testing.expectError(error.Busy, engine.startLatencyPing());
+    engine.cancelLatencyPing();
+    try testing.expect(!engine.latencyPingActive());
+    try testing.expect(!engine.capture_streams[0].feed_ping.load(.monotonic));
+    engine.capture_streams[0].active = false;
+    engine.capture_streams[1].active = false;
 }

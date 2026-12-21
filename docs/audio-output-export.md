@@ -7,9 +7,10 @@
 
 ### 输出设备
 
-`audio_pref.zig` 保存后端（自动 / PulseAudio / ALSA / JACK）、播放设备名称、
-是否请求 WASAPI 独占（`audio_exclusive`）与每周期帧数（`audio_buffer_frames`，
-0 = 设备/后端默认，上限 4096）。
+`audio_pref.zig` 保存后端（设置页下拉：Windows 仅 `自动（WASAPI）`；Linux 为
+自动 / PulseAudio / ALSA / JACK）、播放设备名称、是否请求 WASAPI 独占（`audio_exclusive`）
+与每周期帧数（`audio_buffer_frames`，0 = 设备/后端默认，上限 4096）。
+切换后端会清空已选设备并强制关闭独占（不同后端设备名不通用）。
 名称而非 `ma_device_id` 是持久化键：后者是后端私有二进制联合体，驱动更新、重插设备
 和重启后都不保证稳定。
 
@@ -29,24 +30,29 @@
 **后端切换仍需重启**：换后端 = 重建 `ma_context`，影响面比设备大得多，暂不做热切换。
 设备列表在**打开设置页时重新枚举**（运行中新插的设备能立刻看到）。
 
-### 低延迟（AudioSink / 独占 / 缓冲帧数 / 往返延迟实测）
+### 低延迟（播放/采集拆流 / 独占 / 缓冲帧数 / 监听 FIFO）
 
-- **`AudioSink`**（`src/audio_sink.zig`）：`Engine` 只通过这一层碰设备
-  （`init / start / stop / sampleRate / framesPlayed / state / info / deinit`），
-  `MiniaudioSink`（`audio.zig`）是现有实现，`FakeSink` 契约测试不碰声卡。
-  将来换 WDM-KS / ASIO 只改设备层。
-- **独占模式**（仅 Windows WASAPI；`audio_pref.exclusive_supported`）：`config.playback.shareMode =
-  exclusive`，只作用于输出（采集保持共享）。miniaudio 独占失败**不会自己回退**，由引擎
-  `startDeviceOn` 用共享模式重开并把原因记在 `Engine.exclusiveFallback()`
-  （`denied` = 被占用/无权，`unsupported` = 设备不支持独占，`failed` = 其他失败）；
-  设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
-- **每周期帧数**：`periodSizeInFrames`（预设 默认 / 64 / 128 / 256 / 512 / 1024）。
+- **播放/采集拆流**：`AudioSink`（`src/audio_sink.zig`）只包 playback-only `ma_device`；
+  `MiniaudioCapture`（`audio.zig`）是独立的 capture-only `ma_device`，支持最多 4 条
+  `CaptureStream`（每台设备一条：dry `CaptureRing` + 监听 `MonitorFifo`）。武装/改输入源只开关采集流，
+  **不重建 playback sink**；换输出设备也不触碰采集流。将来换 WDM-KS / ASIO 只改对应设备层。
+- **独占模式**（仅 WASAPI；`audio_pref.backendIsWasapi` / `supportsExclusive`）：设置页仅在 WASAPI 下显示开关，
+  `config.playback.shareMode = exclusive`，只作用于输出（capture-only 流保持共享）。独占不再和采集塞进同一 duplex——避免独占播放
+  被共享采集的周期/抖动拖慢欠载（爆音）。miniaudio 独占失败不会自己回退，由引擎 `startDeviceOn` 用共享
+  重开并把原因记在 `Engine.exclusiveFallback()`；设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
+- **监听缓冲**（`src/monitor_fifo.zig`，`MonitorFifo`）：每条采集流一个 FIFO；capture 回调写（仅监听开时）、
+  播放 render 回调读；预填目标 ~30ms、高水位 ~60ms 丢弃最旧帧，读不足补静音并计 underrun；监听关/无路由时
+  `discard()`。录音干声仍走各采集流的 `CaptureRing`，不经过监听 FIFO。
+- **每周期帧数**：`periodSizeInFrames`（预设 默认 / 64 / 128 / 256 / 512 / 1024；按
+  `audio_pref.supportsBufferFrames` 能力显示）。
   共享模式下客户端周期受引擎混音周期限制——设置页「实际（共享/独占）：N 帧/周期 × K 周期 =
   … ≈ X ms @ sr」直接读 `Engine.outputInfo()`（sink `info()`：`internalPeriodSizeInFrames` /
-  `internalPeriods` / `playback.shareMode`）；请求值与实际不同会给一行说明。
-- **往返延迟实测**（`src/latency_ping.zig`，`LatencyPing`）：输出打 6 下短脉冲，输入端口 0 找回，
-  取中位数并报波动（`spread`）；失败原因 `no_signal` / `clicks_missing` / `unstable`。
-  设置页「测量往返延迟」需要先开输入源（duplex）；实时线程只做无锁状态机 + 逐采样比较。
+  `internalPeriods` / `playback.shareMode`）；请求值与实际不同会给一行说明，WASAPI 共享模式
+  另提示实际周期可能被系统混音器对齐。
+- **往返延迟实测**（`src/latency_ping.zig`，`LatencyPing`）：拆流后按**帧游标 + 系统单调时钟原点**跨两条独立流对齐
+  （输出回调发 click 并发布脉冲中心游标，第一条活动采集流在对应采集游标窗口里找回峰值；两个帧游标的
+  原点用各自回调时间戳最小值校准以抑制唤醒抖动，中位数直接换算为帧；包含两端驱动缓冲）；
+  设置页「测量往返延迟」已恢复，需要至少一条活动采集流；`process()` 单回调模式保留供单测使用。
 
 ### 导出
 
@@ -117,7 +123,7 @@ WAV 渲染完成、只是最后的 FFmpeg 编码失败时：**保留整整渲好
 
 - `audio_pref`：设置值 ↔ 后端 / 设备名称 / 独占 / 缓冲帧数（含截断、非法缓冲值归 0）；
 - `audio_sink`：`DeviceInfo` 缓冲帧数/毫秒换算；`AudioSink` 接口契约（`FakeSink`）；
-- `latency_ping`：已知延迟回环 → 中位数 = 延迟、波动 0；块大小与周期大小无关；无信号 → `no_signal`；
+- `latency_ping`：已知延迟回环 → 中位数 = 延迟、波动 0；块大小与周期大小无关；拆流（`processOutput`/`processCapture` + 帧游标/时钟原点）已知延迟回环 → 中位数 = 延迟（含不同输出/采集块大小）；无信号 → `no_signal`；
   抖动 → `unstable`；运行中拒绝二次开始、取消无结果；
 - `persist`：`audio_exclusive` / `audio_buffer_frames` JSON 往返，老文件缺字段回默认；
 - `audio_export`：格式扩展名、扩展名替换；有 FFmpeg 时实际生成 MP3 / FLAC / OGG；

@@ -605,7 +605,7 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                                     ui.renderer.strokeRect(clip_x, ty, clip_w, track_h, ui.theme.record);
                                     if (clip_w >= 40) {
                                         const sr_f: f32 = @floatFromInt(@max(app.params.sample_rate, 1));
-                                        const secs: f32 = @as(f32, @floatFromInt(app.recorder.framesWritten())) / sr_f;
+                                        const secs: f32 = @as(f32, @floatFromInt(app.recordedFrames())) / sr_f;
                                         var rbuf: [48]u8 = undefined;
                                         const rtxt = std.fmt.bufPrint(&rbuf, "● 录音 {d:.1}s", .{secs}) catch "● 录音";
                                         const ly = if (label_h > 0) ty + 4 else ty + 3;

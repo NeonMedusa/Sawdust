@@ -6330,6 +6330,7 @@ test {
     _ = @import("record.zig"); // 录音落盘（WAV 写入线程）
     _ = @import("audio_sink.zig"); // 设备输出抽象层（AudioSink 接口契约）
     _ = @import("latency_ping.zig"); // 往返延迟实测（无锁状态机 + 回环测试）
+    _ = @import("monitor_fifo.zig"); // 跨线程监听缓冲（SPSC/预填/水位）
 }
 test "main: 编辑器遮挡矩形相交判定（插件子窗口隐藏用）" {
     try std.testing.expect(rectsOverlap(0, 0, 10, 10, 5, 5, 10, 10));

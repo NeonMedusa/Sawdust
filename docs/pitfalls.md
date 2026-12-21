@@ -1101,7 +1101,7 @@ FFT 幅度未归一化时，任意信号都不会恰好“满刻度”：大幅�
 
 ### 实时回调的约束
 
-`onSinkBlock`（原 `dataCallback`，经 `AudioSink` 进来）运行在**实时线程**：
+`onSinkBlock`（playback）与 `onCaptureBlock`（capture-only，经 `MiniaudioCapture` 进来）运行在**实时线程**：
 - ✗ 不能分配内存、不能加锁、不能阻塞；
 - ✓ 参数用 `std.atomic.Value` 传递；状态（播放位置）用原子变量回传。
 
@@ -1109,6 +1109,14 @@ FFT 幅度未归一化时，任意信号都不会恰好“满刻度”：大幅�
 
 Windows 上会打印大量 `SarMMDeviceEnumerator` / `mmwrapper.cpp` 日志——
 **这是音频驱动（不是 miniaudio）的输出**，属正常现象。
+
+### WASAPI 独占 + 共享采集不能塞进同一个 duplex（爆音根因）
+
+旧实现武装输入时把 playback-only sink 重建为 `ma_device_type_duplex`（playback exclusive + capture shared）。
+miniaudio 的 WASAPI duplex 线程先 `onDeviceRead`（阻塞等共享采集事件）再 `onDeviceWrite`（写独占播放）；
+独占播放缓冲小、对喂数时间敏感，采集周期/抖动／双设备时钟不一致会拖慢播放写入 → 欠载爆音
+（帧数调大/调小表现不同）。修复：**播放永远 playback-only，采集独立 capture-only `ma_device`**；
+监听走 `MonitorFifo`（capture 写/render 读）；录音干声各自走 `CaptureRing`。
 
 ### miniaudio：独占模式失败**不会**自动回退共享
 

@@ -240,14 +240,20 @@ pub fn drawStatusBar(ui: *Ui, app: *App, w: i32, h: i32) void {
     // “丢”只在环满/写不下时出现（Step 4 落盘线程就位后应该恒为 0）。
     if (app.engine.captureActive()) {
         var cbuf: [160]u8 = undefined;
+        var dbuf: [48]u8 = undefined;
         const sr: f32 = @floatFromInt(@max(app.params.sample_rate, 1));
         const seen_s: f32 = @as(f32, @floatFromInt(app.params.capture_seen.load(.monotonic))) / sr;
         const drop = app.params.capture_dropped.load(.monotonic);
         const drop_s: f32 = @as(f32, @floatFromInt(drop)) / sr;
-        const ctxt = if (drop > 0)
-            std.fmt.bufPrint(&cbuf, "输入 {s} · 采 {d:.1}s · 丢 {d:.1}s", .{ app.engine.captureDeviceName(), seen_s, drop_s }) catch ""
+        const n_dev = app.engine.captureActiveCount();
+        const dev_txt: []const u8 = if (n_dev > 1)
+            std.fmt.bufPrint(&dbuf, "{d} 台设备", .{n_dev}) catch "多设备"
         else
-            std.fmt.bufPrint(&cbuf, "输入 {s} · 采 {d:.1}s", .{ app.engine.captureDeviceName(), seen_s }) catch "";
+            app.engine.captureDeviceName();
+        const ctxt = if (drop > 0)
+            std.fmt.bufPrint(&cbuf, "输入 {s} · 采 {d:.1}s · 丢 {d:.1}s", .{ dev_txt, seen_s, drop_s }) catch ""
+        else
+            std.fmt.bufPrint(&cbuf, "输入 {s} · 采 {d:.1}s", .{ dev_txt, seen_s }) catch "";
         const left_w: i32 = @intFromFloat(ui.font.measure(left));
         ui.label(ctxt, 8 + left_w + 18, y + 4, if (drop > 0) ui.theme.danger else ui.theme.accent);
     }

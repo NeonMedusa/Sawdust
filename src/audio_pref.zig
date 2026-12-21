@@ -73,6 +73,33 @@ pub fn label(b: Backend) []const u8 {
     };
 }
 
+/// 设置页显示名（Windows 的 `.auto` 实际就是 WASAPI）。
+pub fn displayLabel(b: Backend) []const u8 {
+    return switch (b) {
+        .auto => if (builtin.os.tag == .windows) "自动（WASAPI）" else "自动",
+        .pulse => "PulseAudio",
+        .alsa => "ALSA",
+        .jack => "JACK",
+    };
+}
+
+/// 当前选的后端是否 WASAPI（目前 Windows 只有 `.auto` = 默认 WASAPI；将来加 WDM-KS/ASIO 时这里按枚举判断）。
+pub fn backendIsWasapi(b: Backend) bool {
+    return builtin.os.tag == .windows and b == .auto;
+}
+
+/// 独占模式只对 WASAPI 有意义。
+pub fn supportsExclusive(b: Backend) bool {
+    return backendIsWasapi(b);
+}
+
+/// 每周期帧数（`periodSizeInFrames`）按后端能力显示；当前 miniaudio 的四种后端都接受该 hint。
+pub fn supportsBufferFrames(b: Backend) bool {
+    return switch (b) {
+        .auto, .pulse, .alsa, .jack => true,
+    };
+}
+
 /// 可选后端（Windows 只有 WASAPI：miniaudio 的 wasapi 是默认且唯一推荐，其余是历史兜底）。
 pub const options: []const Backend = if (exclusive_supported)
     &.{.auto}
@@ -98,6 +125,7 @@ pub fn requestBackend(backend: Backend) void {
     next.backend = backend;
     // 换后端时旧设备 ID/name 没有可比性，明确回到新后端的系统默认。
     next.device_len = 0;
+    if (!supportsExclusive(backend)) next.exclusive = false;
     pending = next;
     saved = false;
 }
@@ -110,10 +138,10 @@ pub fn requestDevice(name: []const u8) void {
     saved = false;
 }
 
-/// 请求独占模式（Windows WASAPI；打开失败时引擎回退共享并在设置页/提示里说明）。
+/// 请求独占模式（仅 WASAPI；打开失败时引擎回退共享并在设置页/提示里说明）。
 pub fn requestExclusive(on: bool) void {
     var next = shown().*;
-    next.exclusive = exclusive_supported and on;
+    next.exclusive = supportsExclusive(next.backend) and on;
     pending = next;
     saved = false;
 }
@@ -128,9 +156,10 @@ pub fn requestBufferFrames(frames: u32) void {
 
 /// 从 `settings.json` 装填（启动时一次；`device` 空 = 系统默认）
 pub fn fromSettings(backend: i32, device: []const u8, exclusive: bool, buffer_frames: i32) void {
+    const b = backendFromInt(backend);
     var s = Selection{
-        .backend = backendFromInt(backend),
-        .exclusive = exclusive_supported and exclusive,
+        .backend = b,
+        .exclusive = supportsExclusive(b) and exclusive,
         .buffer_frames = sanitizeBuffer(buffer_frames),
     };
     s.setDevice(device);
@@ -163,7 +192,7 @@ test "音频偏好：设置值 ↔ 后端、设备名称、独占与缓冲帧数
     fromSettings(2, "USB Audio", true, 256);
     try testing.expectEqual(Backend.alsa, current.backend);
     try testing.expectEqualStrings("USB Audio", current.deviceName());
-    try testing.expectEqual(exclusive_supported, current.exclusive); // 非 Windows 不存独占
+    try testing.expectEqual(supportsExclusive(.alsa), current.exclusive); // 非 WASAPI 不存独占
     try testing.expectEqual(@as(u32, 256), current.buffer_frames);
     // 很长的设备名被截断，且换行不破坏存储
     var long_buf: [device_name_cap + 40]u8 = @splat('x');
@@ -191,6 +220,19 @@ test "音频偏好：设置值 ↔ 后端、设备名称、独占与缓冲帧数
     try testing.expectEqual(@as(u32, 0), pending.?.buffer_frames); // 超上限 → 0
 
     try testing.expectEqualStrings("JACK", label(.jack));
+    try testing.expectEqualStrings(if (builtin.os.tag == .windows) "自动（WASAPI）" else "自动", displayLabel(.auto));
+    try testing.expectEqual(builtin.os.tag == .windows, backendIsWasapi(.auto));
+    try testing.expectEqual(builtin.os.tag == .windows, supportsExclusive(.auto));
+    try testing.expect(supportsBufferFrames(.auto));
+    try testing.expectEqualStrings("PulseAudio", displayLabel(.pulse));
+    try testing.expect(!supportsExclusive(.pulse));
+    // 换后端：设备名清空，独占强制关闭（即使旧选择开着）
+    fromSettings(0, "Speakers", true, 128);
+    requestExclusive(true);
+    requestBackend(.pulse);
+    try testing.expectEqual(Backend.pulse, pending.?.backend);
+    try testing.expectEqual(@as(usize, 0), pending.?.deviceName().len);
+    try testing.expect(!pending.?.exclusive);
     try testing.expect(maBackend(.auto) == null);
     try testing.expectEqual(@as(c_uint, 9), maBackend(.jack).?);
     try testing.expect(options.len >= 1);
