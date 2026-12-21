@@ -2935,7 +2935,8 @@ fn drawApp(ui: *Ui, app: *App, w: i32, h: i32, frame_ns: i64) void {
             p.slot < app.mixer_channels_state.items[p.ch].effects.items.len and
             app.mixer_channels_state.items[p.ch].effects.items[p.slot].kind == .eq;
         if (is_eq) {
-            app.params.spec_target_ch.store(@intCast(@min(p.ch, audio.mixer_channels - 1)), .monotonic);
+            const ch_cap = @max(1, app.params.channels_cap);
+            app.params.spec_target_ch.store(@intCast(@min(p.ch, ch_cap - 1)), .monotonic);
             app.params.spec_target_slot.store(@intCast(@min(p.slot, @as(i32, @intCast(app.params.slots_cap)) - 1)), .monotonic);
         } else {
             app.params.spec_target_ch.store(-1, .monotonic);
@@ -3351,7 +3352,7 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
             _ = app.recordOnTransportBreak();
         } else if (app.armedRecordChannelCount() == 0) {
             app.setToast("没有武装的录音通道（先在混音台选「输入源」并点 [R]）");
-        } else if (app.capture_unavailable) {
+        } else if (app.recordReadyChannelCount() == 0) {
             app.setToast("输入设备打不开，无法录音（检查设备是否被其它程序占用）");
         } else {
             app.record_armed = true;

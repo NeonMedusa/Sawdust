@@ -69,9 +69,9 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
     「监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响」。
     关 `[听]` 不影响录音（录制 tap 在监听门之前，不变量 1）；切独占模式只降延迟，不会消除啸叫。
   - **实现（Step 7 / 拆流后）**：UI 只改 `MixerChannel.capture.monitor`；每帧末 `App.syncMonitorRoutes`
-    把「真武装 **且** `monitor == true`」的通道发布到音频参数 `Params.monitor_stream[ch]`（当前单流固定 0；
-    -1 = 关）/ `monitor_port[ch]`（采集端口号；-1 = 关）/ `monitor_stereo[ch]`，并把 `monitor_enabled`
-    发给引擎。未真武装 → 不发布（设备都没开，自然不监听）。
+    把「真武装 **且** `monitor == true`」的通道发布到音频参数 `Params.monitor_stream[ch]`（采集流 `StreamId`，
+    -1 = 关）/ `monitor_port[ch]`（采集端口号；-1 = 关）/ `monitor_stereo[ch]`，并把相应流的 `monitor_enabled`
+    发给引擎。路由数组随调音台通道容量动态增长（不再有固定 32 上限）。未真武装 → 不发布（设备都没开，自然不监听）。
   - 采集走**独立的 capture-only `ma_device`**（`MiniaudioCapture`），回调（`onCaptureBlock`）写
     dry `CaptureRing`；仅当 `monitor_enabled` 时同时写 `MonitorFifo`（见 §5.6）。
     播放回调在 `renderSegment` 的 **step 2.7** 从 FIFO 读本段帧，按端口混进通道缓冲（`mixMonitorInto`），
@@ -239,10 +239,11 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
 - 多通道录音的 **take 必须落在不同轨道**，且**通道号小的在靠上的轨**（`pickRecordTrack(start, below)`
   从上到下现找，后一条只看上一条下面；见 §5）。
 - 通道删除 / 改选 / 换工程 → 释放。
-- **多设备**：同一设备的不同端口（输入 1 / 输入 2）可以分给不同通道；不同设备也允许同时武装（最多
-  **4 台**），每台设备一条独立 capture-only 流（各 8 秒 `CaptureRing` + 监听 `MonitorFifo`）；同设备内仍拒绝
+- **多设备**：同一设备的不同端口（输入 1 / 输入 2）可以分给不同通道；不同设备也允许同时武装（**不设设备数上限**，
+  每条活跃设备一条独立 capture-only 流：各 8 秒 `CaptureRing` + 监听 `MonitorFifo`）；同设备内仍拒绝
   端口区间重叠。不同设备的硬件时钟独立：目前按引擎采样率重采样，短录音可用；**长时间多设备录音的时钟漂移
-  尚未自动补偿**（Phase 3 再做水位/重采样校正）。
+  尚未自动补偿**（Phase 3 再做水位/重采样校正）。流畅度/内存由用户承担；同时打开很多设备可能增加 CPU、回调线程、
+  内存和 USB/驱动压力，较多设备时可能爆音、卡顿或部分设备打不开（单设备失败会跳过，不影响其余设备）。
 
 ## 8. 存档字段
 
@@ -276,9 +277,10 @@ pub const SavedCapture = struct {
 | 声卡有硬件直通监听 | 文档建议：硬件监听 + 关掉 Sawdust 监听（零延迟、无双重声音） |
 | 采样率被设备改 | 现有 `SampleRateMismatch` 路径：停录 + 提示 |
 | 多通道同时录 | 各自独立 take / 文件 / FX，互不影响 |
-| 多设备同时录 | 每台设备一条 capture-only 流 + 各自 dry ring / 写入线程；take 按各自帧数定长、落不同轨；最多 4 台 |
+| 多设备同时录 | 每台设备一条 capture-only 流 + 各自 dry ring / 写入线程；take 按各自帧数定长、落不同轨；**不设固定设备上限**（动态流注册表 + 稳定 StreamId） |
 | 某台输入设备打不开 | `syncCaptureStreams` 报错 → `capture_unavailable` 拒绝点亮 ● 并 Toast；不影响播放 |
-| 多设备时钟漂移 | 暂不自动补偿（短录音可用）；监听靠 FIFO 水位，长时间对齐待 Phase 3 |
+| 多设备时钟漂移 | 暂不自动补偿（短录音可用）；监听靠 FIFO 水位，长时间对齐待后续 |
+| 设备数量很多 | 不设硬上限，用户自行承担 CPU/内存/爆音风险；单设备打不开只跳过该设备（不拖垮其余）；活跃流对象堆分配、快照按渲染 epoch 延迟回收 |
 | WASAPI 独占 + 武装输入 | 输出独占用 playback-only；采集独立 capture-only；不再因共享采集周期拖慢独占输出（修复爆音） |
 | 拆流模式往返延迟实测 | 已重做：输出回调打 click + 采集流按采集游标找回（帧游标用系统单调时钟原点对齐，包含两端驱动缓冲）；选第一条活动采集流 |
 
@@ -294,7 +296,7 @@ pub const SavedCapture = struct {
 | **Step 6 前置** ✅ | `Engine` 抽一层 `AudioSink`（`audio_sink.zig`：`init / start / stop / sampleRate / framesPlayed / state / info / deinit`；`MiniaudioSink` 实现 + `FakeSink` 契约测试）——`Engine` 不再直接摸 `ma_device` 字段 | `zig build test`（audio_sink 契约测试） |
 | **Step 6** ✅ | 低延迟：`独占模式`（WASAPI，失败自动回退共享 + 原因提示）/ `缓冲帧数`（预设档）/ `实际延迟显示`（`DeviceInfo`）/ `实测往返延迟`（`latency_ping.zig`）+ 设置持久化（见 §5.6） | 设置页改独占/缓冲 → “实际…”行随 `DeviceInfo` 变；接回环点「测量往返延迟」→ 显示中位数 ms（无回环 → `no_signal` 文案）。之后才是 WDM-KS |
 | **Step 7** ✅ | **实时监听**（`monitor_port/monitor_stereo` + `renderSegment` step 2.7 + `audio.mixMonitorInto` + `App.syncMonitorRoutes`，湿声走完整 FX 链）+ **目标轨道规则**（从上到下找起点右侧无片段的轨）+ **多通道轨序**（通道号小的在上）+ 回归测试（`audio`：`mixMonitorInto` / 实时监听走推子/声像/静音/导出不混；`app`：目标轨道 / 多通道轨序 / 监听路由发布） | 武装 + 开监听 → 说话/弹琴即时从输出听到（停止态也响）；关监听 → 听不到但文件仍有内容；多通道录音片段按通道号自上而下落轨 |
-| **Step 8** ✅ | 播放/采集拆流（playback-only sink + 每设备 capture-only）；`MonitorFifo`（预填/水位/under-run）；多设备采集（≤4，每流 dry ring + 监听 FIFO + 每设备写入线程）；武装允许不同设备、同设备端口重叠仍拒；每条 take 按各自流帧数定长；拆流往返实测重做（输出回调打 click + 采集帧游标/单调时钟原点找回） | 独占 + 武装不爆音；两台不同设备同时录 → 各自 take / 文件 / 片段 / 轨道；单设备回归；接回环测往返延迟 → 中位数 ms |
+| **Step 8** ✅ | 播放/采集拆流（playback-only sink + 每设备 capture-only）；`MonitorFifo`（预填/水位/under-run）；多设备采集（不设固定设备上限，动态流注册表 + 稳定 StreamId + 每流 dry ring/监听 FIFO/写入线程）；武装允许不同设备、同设备端口重叠仍拒；每条 take 按各自流帧数定长；拆流往返实测重做（输出回调打 click + 采集帧游标/单调时钟原点找回） | 独占 + 武装不爆音；两台不同设备同时录 → 各自 take / 文件 / 片段 / 轨道；单设备回归；接回环测往返延迟 → 中位数 ms |
 
 ## 11. 手工回归清单（每步完成都要过一遍）
 

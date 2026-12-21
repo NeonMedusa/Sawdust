@@ -564,39 +564,43 @@ fn drawCaptureMenu(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
         return;
     }
 
-    // 条目：`无` + 每个设备的（单声道端口 / 立体声对）——见 docs/recording.md §2/§7
-    const Item = struct { label: []const u8, dev: []const u8 = "", port: u8 = 0, stereo: bool = false };
-    const max_items = 48;
-    var items: [max_items]Item = undefined;
-    var text_buf: [max_items * 72]u8 = undefined;
-    var text_off: usize = 0;
-    var n: usize = 0;
-    items[n] = .{ .label = "无" };
-    n += 1;
+    // 条目：`无` + 每个设备的（单声道端口 / 立体声对）——见 docs/recording.md §2/§7。
+    // 动态构建（不设条目上限）：设备/端口很多时菜单也能完整展开。
+    const Item = struct { off: usize = 0, len: usize = 0, dev: []const u8 = "", port: u8 = 0, stereo: bool = false };
+    var items: std.ArrayListUnmanaged(Item) = .empty;
+    defer items.deinit(app.allocator);
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(app.allocator);
+    text.appendSlice(app.allocator, "无") catch return;
+    items.append(app.allocator, .{ .off = 0, .len = "无".len }) catch return;
     for (app.engine.captureDevices()) |*d| {
         const pc: usize = d.portCount();
         // 单声道：输入 1 … 输入 N
         var i: usize = 0;
-        while (i < pc and n < max_items) : (i += 1) {
-            const lbl = std.fmt.bufPrint(text_buf[text_off..], "{s} · 输入 {d}", .{ d.label(), i + 1 }) catch break;
-            text_off += lbl.len;
-            items[n] = .{ .label = lbl, .dev = d.label(), .port = @intCast(i), .stereo = false };
-            n += 1;
+        while (i < pc) : (i += 1) {
+            var lb: [512]u8 = undefined;
+            const lbl = std.fmt.bufPrint(&lb, "{s} · 输入 {d}", .{ d.label(), i + 1 }) catch break;
+            const off = text.items.len;
+            text.appendSlice(app.allocator, lbl) catch return;
+            items.append(app.allocator, .{ .off = off, .len = lbl.len, .dev = d.label(), .port = @intCast(i), .stereo = false }) catch return;
         }
         // 立体声对：输入 1+2 … (N-1)+N
         i = 0;
-        while (i + 1 < pc and n < max_items) : (i += 1) {
-            const lbl = std.fmt.bufPrint(text_buf[text_off..], "{s} · 输入 {d}+{d}", .{ d.label(), i + 1, i + 2 }) catch break;
-            text_off += lbl.len;
-            items[n] = .{ .label = lbl, .dev = d.label(), .port = @intCast(i), .stereo = true };
-            n += 1;
+        while (i + 1 < pc) : (i += 1) {
+            var lb: [512]u8 = undefined;
+            const lbl = std.fmt.bufPrint(&lb, "{s} · 输入 {d}+{d}", .{ d.label(), i + 1, i + 2 }) catch break;
+            const off = text.items.len;
+            text.appendSlice(app.allocator, lbl) catch return;
+            items.append(app.allocator, .{ .off = off, .len = lbl.len, .dev = d.label(), .port = @intCast(i), .stereo = true }) catch return;
         }
     }
-    var names: [max_items][]const u8 = undefined;
-    for (items[0..n], 0..) |it, i| names[i] = it.label;
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer names.deinit(app.allocator);
+    names.ensureTotalCapacity(app.allocator, items.items.len) catch return;
+    for (items.items) |it| names.appendAssumeCapacity(text.items[it.off .. it.off + it.len]);
 
     var iw: i32 = 140;
-    for (names[0..n]) |nm| iw = @max(iw, @as(i32, @intFromFloat(ui.font.measure(nm))) + 24);
+    for (names.items) |nm| iw = @max(iw, @as(i32, @intFromFloat(ui.font.measure(nm))) + 24);
     iw = @min(iw, @max(80, w - 16));
 
     const a = app.mixer_win.capture_menu_anchor;
@@ -611,13 +615,13 @@ fn drawCaptureMenu(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
         just,
         .{ .button = .{ .x = a[0], .y = a[1], .w = a[2], .h = a[3] } },
         .{ .x = x, .y = y, .w = w, .h = h },
-        names[0..n],
+        names.items,
         iw,
         null,
     );
     if (clicked) |pick| {
-        if (pick < n) {
-            const it = items[pick];
+        if (pick < items.items.len) {
+            const it = items.items[pick];
             if (it.dev.len == 0) {
                 app.setCapture(ci, "", 0, false);
             } else {

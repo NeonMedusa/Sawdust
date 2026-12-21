@@ -33,9 +33,9 @@
 ### 低延迟（播放/采集拆流 / 独占 / 缓冲帧数 / 监听 FIFO）
 
 - **播放/采集拆流**：`AudioSink`（`src/audio_sink.zig`）只包 playback-only `ma_device`；
-  `MiniaudioCapture`（`audio.zig`）是独立的 capture-only `ma_device`，支持最多 4 条
-  `CaptureStream`（每台设备一条：dry `CaptureRing` + 监听 `MonitorFifo`）。武装/改输入源只开关采集流，
-  **不重建 playback sink**；换输出设备也不触碰采集流。将来换 WDM-KS / ASIO 只改对应设备层。
+  `MiniaudioCapture`（`audio.zig`）是独立的 capture-only `ma_device`，采集流注册表动态增长
+  （不设设备数上限，每条活跃设备一条 `CaptureStream`：dry `CaptureRing` + 监听 `MonitorFifo`）。
+  武装/改输入源只开关采集流，**不重建 playback sink**；换输出设备也不触碰采集流。将来换 WDM-KS / ASIO 只改对应设备层。
 - **独占模式**（仅 WASAPI；`audio_pref.backendIsWasapi` / `supportsExclusive`）：设置页仅在 WASAPI 下显示开关，
   `config.playback.shareMode = exclusive`，只作用于输出（capture-only 流保持共享）。独占不再和采集塞进同一 duplex——避免独占播放
   被共享采集的周期/抖动拖慢欠载（爆音）。miniaudio 独占失败不会自己回退，由引擎 `startDeviceOn` 用共享
