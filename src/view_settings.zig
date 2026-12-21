@@ -12,7 +12,6 @@ const util = @import("view_util.zig");
 const font_info = @import("font_info.zig");
 const audio_pref = @import("audio_pref.zig");
 const audio_sink = @import("audio_sink.zig");
-const latency_ping = @import("latency_ping.zig");
 const persist = @import("persist.zig");
 
 /// 设置项的**默认值**的 i32 形态（唯一来源 = `persist.grid_min_px_default`；
@@ -48,8 +47,6 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     if (!sw.open) return false;
     util.menuFrameBegin(&sw.audio_backend_menu_just);
     const raw_mouse_pressed = ui.mouse_pressed;
-    // 音频线程测完往返延迟 → 收下结果（设置页“实测”行读 `latencyPingResult()`）
-    app.engine.pollLatencyPing();
     sw.w = std.math.clamp(sw.w, min_w, @max(min_w, w - 20));
     sw.h = std.math.clamp(sw.h, min_h, @max(min_h, h - 20));
     sw.x = std.math.clamp(sw.x, 0, @max(0, w - sw.w));
@@ -91,6 +88,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             .audio_backend = audio_pref.current.backend,
             .audio_exclusive = audio_pref.current.exclusive,
             .audio_buffer_frames = audio_pref.current.buffer_frames,
+            .monitor_buffer_ms = app.monitor_buffer_ms,
         };
         app.settings_draft.?.setAudioDevice(audio_pref.current.deviceName());
     }
@@ -109,7 +107,8 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         d.audio_backend != audio_pref.current.backend or
         !std.mem.eql(u8, d.audioDevice(), audio_pref.current.deviceName()) or
         d.audio_exclusive != audio_pref.current.exclusive or
-        d.audio_buffer_frames != audio_pref.current.buffer_frames;
+        d.audio_buffer_frames != audio_pref.current.buffer_frames or
+        d.monitor_buffer_ms != app.monitor_buffer_ms;
 
     // ── 内容区（可滚动；底部按钮条不随之滚动）──
     // 页面总高写死在这里：加/删段时同步调（不然滚不到底）。
@@ -408,11 +407,10 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     }
     yy += 16;
 
-    // ── 延迟与缓冲（WASAPI 独占 / 每周期帧数；同后端内立即生效——改完点“应用”重开设备）──
+    // ── 延迟与缓冲（WASAPI 独占 / 每周期帧数 / 监听 FIFO；同后端内立即生效——改完点“应用”重开设备）──
     // 独占只对 WASAPI 有意义且只作用于输出；失败由引擎自动回退共享。
     audioHead(ui, x + 14, yy + 4, ww - 28, "延迟与缓冲", "立即生效 · 重开设备时声音会中断一瞬");
     yy += 22;
-    const sr_now: u32 = if (app.engine.sample_rate != 0) app.engine.sample_rate else 48000;
     if (audio_pref.backendIsWasapi(d.audio_backend)) {
         if (ui.toggleSquare(d.audio_exclusive, x + 14, yy + 2, 16)) d.audio_exclusive = !d.audio_exclusive;
         ui.label("独占模式（WASAPI）", x + 36, yy + 1, if (d.audio_exclusive) ui.theme.accent else ui.theme.text);
@@ -437,6 +435,30 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         }
         yy += 28;
     }
+    // 监听 FIFO 预填目标（1..100 ms）：只影响实时监听（录音干声/导出不受影响）；热更新立即生效
+    ui.label("监听缓冲（越小延迟越低，太小可能断续/爆音）", x + 14, yy, ui.theme.text_dim);
+    yy += 18;
+    {
+        const lo: u32 = audio_pref.monitor_buffer_min_ms;
+        const hi: u32 = audio_pref.monitor_buffer_max_ms;
+        const cur: u32 = std.math.clamp(d.monitor_buffer_ms, lo, hi);
+        var t: f32 = @as(f32, @floatFromInt(cur - lo)) / @as(f32, @floatFromInt(hi - lo));
+        if (ui.slider(9545, &t, x + 14, yy, ww - 28, 20)) {
+            const ms: u32 = lo + @as(u32, @intFromFloat(@round(t * @as(f32, @floatFromInt(hi - lo)))));
+            d.monitor_buffer_ms = std.math.clamp(ms, lo, hi);
+        }
+        for ([_]u32{ 1, 25, 50, 75, 100 }) |ms| {
+            if (ms < lo or ms > hi) continue;
+            const tx = x + 14 + @as(i32, @intFromFloat((@as(f32, @floatFromInt(ms - lo)) / @as(f32, @floatFromInt(hi - lo))) * @as(f32, @floatFromInt(ww - 28))));
+            ui.renderer.vline(tx, yy + 20, 3, ui.theme.panel_border);
+        }
+        const sr_show: u32 = if (app.engine.sample_rate != 0) app.engine.sample_rate else 48000;
+        const frames_show: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(cur)) * @as(f64, @floatFromInt(sr_show)) / 1000.0))));
+        var vb: [96]u8 = undefined;
+        const tag = if (d.monitor_buffer_ms != app.monitor_buffer_ms) "（待应用）" else "";
+        ui.label(std.fmt.bufPrint(&vb, "{d} ms{s} ≈ {d} 帧 @ {d} Hz", .{ cur, tag, frames_show, sr_show }) catch "", x + 14, yy + 27, ui.theme.text);
+    }
+    yy += 50;
     {
         // 当前设备实际运行值（来自 sink.info()：周期帧数 × 周期数 = 设备缓冲）
         const info = app.engine.outputInfo();
@@ -484,55 +506,16 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         d.setAudioDevice("");
         d.audio_exclusive = false;
         d.audio_buffer_frames = 0;
+        d.monitor_buffer_ms = audio_pref.monitor_buffer_default_ms;
         app.setToast("已恢复默认音频设置（点“应用”生效）");
     }
-    if (audio_pref.supportsExclusive(.auto)) {
-        ui.label("后端自动 · 系统默认设备 · 独占关 · 缓冲默认", x + 162, yy + 6, ui.theme.text_dim);
-    } else {
-        ui.label("后端自动 · 系统默认设备 · 缓冲默认", x + 162, yy + 6, ui.theme.text_dim);
-    }
+    const reset_hint: []const u8 = if (audio_pref.supportsExclusive(.auto))
+        "后端自动 · 系统默认设备 · 独占关 · 缓冲/监听默认"
+    else
+        "后端自动 · 系统默认设备 · 缓冲/监听默认";
+    ui.label(reset_hint, x + 162, yy + 6, ui.theme.text_dim);
     yy += 30;
 
-    // ── 往返延迟实测（输出打 6 个短脉冲，输入找回，取中位数）──
-    audioHead(ui, x + 14, yy + 4, ww - 28, "往返延迟实测", "输出 → 输入回环：接线或开内录/虚拟声卡");
-    yy += 22;
-    const ping_active = app.engine.latencyPingActive();
-    if (ping_active) {
-        if (ui.button(9543, "取消测量", x + 14, yy, 84, 22)) app.engine.cancelLatencyPing();
-        ui.label("测量中…（约 2 秒，会听到 6 下 click 声）", x + 106, yy + 4, ui.theme.text);
-        yy += 28;
-    } else {
-        if (ui.button(9542, "测量往返延迟", x + 14, yy, 104, 22)) {
-            app.engine.startLatencyPing() catch |e| switch (e) {
-                error.NoCapture => app.setToast("先开一个输入源（混音台“输入源”行）再测"),
-                error.NotInitialized => app.setToast("音频设备未运行，无法测量"),
-                error.Busy => app.setToast("往返延迟测量正在进行中"),
-            };
-        }
-        ui.label("约 2 秒，会响 6 下 click（使用第一条活动采集流）", x + 126, yy + 4, ui.theme.text_dim);
-        yy += 28;
-        if (app.engine.latencyPingResult()) |r| {
-            var rb: [220]u8 = undefined;
-            if (r.ok) {
-                var rx = x + 14;
-                ui.label("实测往返：", rx, yy, ui.theme.text_dim);
-                rx += @as(i32, @intFromFloat(ui.font.measure("实测往返：")));
-                var mb: [64]u8 = undefined;
-                const main = std.fmt.bufPrint(&mb, "{d} 帧 ≈ {d:.2} ms", .{ r.frames, r.ms(sr_now) }) catch "";
-                ui.label(main, rx, yy, ui.theme.accent);
-                rx += @as(i32, @intFromFloat(ui.font.measure(main)));
-                var tb: [80]u8 = undefined;
-                const tail = std.fmt.bufPrint(&tb, "（找到 {d}/{d}，波动 {d} 帧）", .{ r.found, r.sent, r.spread }) catch "";
-                ui.labelClipped(tail, rx, yy, @max(0, x + ww - 14 - rx), ui.theme.text_dim);
-            } else {
-                ui.label(std.fmt.bufPrint(&rb, "测量失败：{s}（找回 {d}/{d}）", .{ latency_ping.problemText(r.problem), r.found, r.sent }) catch "", x + 14, yy, ui.theme.auto_takeover);
-            }
-            yy += 16;
-        } else {
-            ui.label("需要已开输入源（采集流）——先在混音台“输入源”行选设备", x + 14, yy, ui.theme.text_dim);
-            yy += 16;
-        }
-    }
     // 回写内容总高：**必须与 scroll 无关**（yy 已经被 scroll 偏移过，加回来才不变），
     // 否则：滚到底 → content_h 变小 → 滚动上限变少 → 又被夹回去 → “自动回退两行”跳一下。
     // 末尾只留 ~8px 氧：值太大会出现“滚到底还多一行空白”（用户实测反馈）。
@@ -557,6 +540,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         const dev_want = d.audioDevice();
         const excl_want = if (audio_pref.supportsExclusive(be_want)) d.audio_exclusive else false;
         const buf_want = d.audio_buffer_frames;
+        const monitor_want = std.math.clamp(d.monitor_buffer_ms, audio_pref.monitor_buffer_min_ms, audio_pref.monitor_buffer_max_ms);
         // 音频：后端变了 = 重启生效；同一后端内改设备 / 独占 / 缓冲帧数 = 引擎立即重开（由 main 帧末执行）。
         // 注：必须在清空草案**之前**把 `d` 里的值用完（`request*` 自己会拷贝，不会悬垂）。
         if (be_want != audio_pref.current.backend) {
@@ -580,6 +564,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         app.grid_min_px_beat = @floatFromInt(d.grid_min_px_beat);
         app.grid_min_px_bar = @floatFromInt(d.grid_min_px_bar);
         app.ui_scale_auto = auto_want;
+        app.setMonitorBufferMs(monitor_want);
         app.settings_dirty = true;
         app.settings_draft = null; // 下一帧按生效值重建 → “应用”自动变灰
         app.applyUiScale(scale_want, true); // 立即生效 + 15 s 内不确认就回滚（**不关窗**）

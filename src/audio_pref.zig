@@ -1,8 +1,9 @@
 //! 音频输出偏好（**纯内存**；持久化在 `settings.json` 的 `audio_backend` / `audio_device` /
-//! `audio_exclusive` / `audio_buffer_frames`）。
+//! `audio_exclusive` / `audio_buffer_frames` / `monitor_buffer_ms`）。
 //!
 //! 设置页与主循环都要访问本模块；音频引擎只在启动时读取，因此改**后端**要重启生效；
-//! 同一后端内改**设备 / 独占模式 / 缓冲帧数**由引擎立即重开。设备以**名称**保存：设备 ID 是后端私有的二进制
+//! 同一后端内改**设备 / 独占模式 / 缓冲帧数**由引擎立即重开；监听缓冲由 `App.setMonitorBufferMs`
+//! 热更新所有活动采集流的 FIFO 水位，不重启设备。设备以**名称**保存：设备 ID 是后端私有的二进制
 //! 联合体，跨重启/驱动更新并不稳定；找不到同名设备时引擎会安全回退到系统默认设备。
 //!
 //! 注：早期版本写 `<data_root>/audio.txt`；现在全部设置都在 `settings.json`，旧文件不再读写。
@@ -26,6 +27,17 @@ pub const exclusive_supported: bool = builtin.os.tag == .windows;
 pub const buffer_options: []const u32 = &.{ 0, 64, 128, 256, 512, 1024 };
 /// 手改 settings.json 时的上限（0 = 默认）；超出按 0 处理
 pub const buffer_max: u32 = 4096;
+
+/// 监听 FIFO 预填目标（毫秒）：1..100，默认 30（越小监听延迟越低，也越易欠载/断续）
+pub const monitor_buffer_min_ms: u32 = 1;
+pub const monitor_buffer_max_ms: u32 = 100;
+pub const monitor_buffer_default_ms: u32 = 30;
+
+/// `settings.json` 里的监听缓冲毫秒值 → 合法值：越界/非法 → 默认 30ms
+pub fn sanitizeMonitorMs(ms: i32) u32 {
+    if (ms < @as(i32, @intCast(monitor_buffer_min_ms)) or ms > @as(i32, @intCast(monitor_buffer_max_ms))) return monitor_buffer_default_ms;
+    return @intCast(ms);
+}
 
 /// 设置文件里的缓冲帧数 → 合法值：≤0 或 > `buffer_max` → 0（设备默认）
 pub fn sanitizeBuffer(frames: i32) u32 {
@@ -205,6 +217,12 @@ test "音频偏好：设置值 ↔ 后端、设备名称、独占与缓冲帧数
     try testing.expectEqual(@as(u32, 0), current.buffer_frames); // 超上限 → 0
     try testing.expectEqual(@as(u32, 0), sanitizeBuffer(0));
     try testing.expectEqual(@as(u32, 4096), sanitizeBuffer(4096));
+    try testing.expectEqual(@as(u32, 30), monitor_buffer_default_ms);
+    try testing.expectEqual(@as(u32, 1), sanitizeMonitorMs(1));
+    try testing.expectEqual(@as(u32, 100), sanitizeMonitorMs(100));
+    try testing.expectEqual(@as(u32, 30), sanitizeMonitorMs(0));
+    try testing.expectEqual(@as(u32, 30), sanitizeMonitorMs(101));
+    try testing.expectEqual(@as(u32, 30), sanitizeMonitorMs(-5));
 
     // 请求链：pending 以已请求的值为底（设备 → 独占 → 缓冲）
     fromSettings(0, "", false, 0);

@@ -291,22 +291,17 @@ fn drawStrip(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32) void
         }
         cx += mute_size + 4;
     }
-    // [R] **录制武装**（代替原来的 [S] 占位，“独奏”未实现且录音更需要这个位）。
-    // 红底白字 = 已武装；**没有输入源 → 拒绝 + Toast**（静默成功是最坏的失败方式）。
+    // [R] **录音开关（意图开关）**：无输入源也可点亮（待输入源）；真正录音时只取就绪通道。
+    // 有效 = 红底白字；待输入源 = 灰底 + 红框/红字（提示还不能录）。
     {
         const my = y + @divTrunc(h - mute_size, 2);
         const armed = mc.record_armed;
+        const has_src = mc.capture.isSet();
         const hovered = util.hitUI(ui, cx, my, mute_size, mute_size);
-        ui.renderer.fillRect(cx, my, mute_size, mute_size, if (armed) ui.theme.record else ui.theme.slider_track);
-        ui.renderer.strokeRect(cx, my, mute_size, mute_size, ui.theme.panel_border);
-        ui.label("R", cx + 5, my + 2, if (armed) ui.theme.text else ui.theme.text_dim);
+        ui.renderer.fillRect(cx, my, mute_size, mute_size, if (armed and has_src) ui.theme.record else ui.theme.slider_track);
+        ui.renderer.strokeRect(cx, my, mute_size, mute_size, if (armed and !has_src) ui.theme.record else ui.theme.panel_border);
+        ui.label("R", cx + 5, my + 2, if (armed and has_src) ui.theme.text else if (armed) ui.theme.record else ui.theme.text_dim);
         if (hovered and ui.mouse_pressed) {
-            // 不能武装时把**原因**说清楚（不同原因同一句 Toast 会让人猜）
-            if (!mc.record_armed) {
-                if (app.recordArmBlockedReason(ci)) |why| {
-                    app.setToastWith("CH {d} 不能武装：{s}", .{ ci, why });
-                }
-            }
             _ = app.toggleRecordArm(ci);
             consumed = true;
         }
@@ -492,8 +487,8 @@ fn drawEffectPanel(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
 const capture_row_h: i32 = 22;
 
 /// 右区「输入源」行：`输入源 ▸ <设备 · 输入 N>  [听]`。
-/// 点击左侧条 → 展开下拉；右侧小方框 = **监听开关**（默认关：选源+武装直接录、不外放；
-/// 耳返由用户点开——开着且武装时输入进通道送扬声器，外放会啸叫。只有武装才会真正打开设备）。
+/// 点击左侧条 → 展开下拉；右侧小方框 = **监听开关**（默认关：选源+打开录音开关直接录、不外放；
+/// 耳返由用户点开——开着且设备已选时输入进通道送扬声器，外放会啸叫；监听独立于录音开关，也会打开采集设备）。
 fn drawCaptureRow(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32) void {
     const mc = &app.mixer_channels_state.items[ci];
     const bh = capture_row_h - 4;
@@ -528,28 +523,39 @@ fn drawCaptureRow(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32) void {
         }
     }
 
-    // 监听开关（小方框；无输入源时只灰显不可点）
+    // 监听开关（小方框；意图开关：无输入源也可点亮，待输入源；与录音开关独立）
     {
         const mx = x + w - 18;
         const my = y + 2;
-        const on = mc.capture.monitor and mc.capture.isSet();
-        const hov = mc.capture.isSet() and util.hitUI(ui, mx, my, 16, 16);
-        ui.renderer.fillRect(mx, my, 16, 16, if (on) ui.theme.accent else ui.theme.slider_track);
-        ui.renderer.strokeRect(mx, my, 16, 16, ui.theme.panel_border);
-        ui.label("听", mx + 3, my + 1, if (on) ui.theme.text else ui.theme.text_dim);
+        const on = mc.capture.monitor;
+        const has_src = mc.capture.isSet();
+        const active = on and has_src;
+        const hov = util.hitUI(ui, mx, my, 16, 16);
+        ui.renderer.fillRect(mx, my, 16, 16, if (active) ui.theme.accent else ui.theme.slider_track);
+        ui.renderer.strokeRect(mx, my, 16, 16, if (on and !active) ui.theme.accent else ui.theme.panel_border);
+        ui.label("听", mx + 3, my + 1, if (active) ui.theme.text else if (on) ui.theme.accent else ui.theme.text_dim);
         if (hov and ui.mouse_pressed) {
             mc.capture.monitor = !mc.capture.monitor;
+            app.noteCaptureChanged();
             if (mc.capture.monitor) {
-                if (app.engine.outputInfo().exclusive) {
-                    app.setToast("监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响");
-                } else if (audio_pref.exclusive_supported) {
-                    app.setToast("监听已开（共享模式延迟较高，练琴建议独占/硬件监听）：外放会啸叫，请戴耳机；不用耳返就关掉 [听]");
+                if (!has_src) {
+                    app.setToast("监听已开：选择输入源后开始监听");
                 } else {
-                    app.setToast("监听已开（共享模式延迟较高，练琴建议硬件监听）：外放会啸叫，请戴耳机；不用耳返就关掉 [听]");
+                    monitorFeedbackToast(app);
                 }
             }
-            app.commitHistory("切换输入监听");
         }
+    }
+}
+
+/// 监听已真正可用时的外放/延迟提醒（与监听开关点击、选源后自动生效共用）
+fn monitorFeedbackToast(app: *App) void {
+    if (app.engine.outputInfo().exclusive) {
+        app.setToast("监听已开：外放扬声器会啸叫，请戴耳机；不用耳返就关掉 [听]，录音不受影响");
+    } else if (audio_pref.exclusive_supported) {
+        app.setToast("监听已开（共享模式延迟较高，练琴建议独占/硬件监听）：外放会啸叫，请戴耳机；不用耳返就关掉 [听]");
+    } else {
+        app.setToast("监听已开（共享模式延迟较高，练琴建议硬件监听）：外放会啸叫，请戴耳机；不用耳返就关掉 [听]");
     }
 }
 
@@ -624,10 +630,15 @@ fn drawCaptureMenu(ui: *Ui, app: *App, ci: usize, x: i32, y: i32, w: i32, h: i32
             const it = items.items[pick];
             if (it.dev.len == 0) {
                 app.setCapture(ci, "", 0, false);
+                if (app.mixer_channels_state.items[ci].capture.monitor) {
+                    app.setToast("监听保持开启，但当前没有输入源");
+                }
             } else {
                 app.setCapture(ci, it.dev, it.port, it.stereo);
+                if (app.mixer_channels_state.items[ci].capture.monitor) {
+                    monitorFeedbackToast(app);
+                }
             }
-            app.commitHistory("选择录音输入源");
         }
     }
     if (!open) app.mixer_win.capture_menu = null;

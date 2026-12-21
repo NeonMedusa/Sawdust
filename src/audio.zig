@@ -46,9 +46,7 @@ const builtin = @import("builtin");
 const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @import("c/miniaudio_linux.zig");
 const audio_pref = @import("audio_pref.zig");
 const audio_sink = @import("audio_sink.zig");
-const latency_ping = @import("latency_ping.zig");
 const monitor_fifo_mod = @import("monitor_fifo.zig");
-const port_io = @import("port_io.zig");
 
 /// 采集流声道上限（CaptureRing / MonitorFifo / 混音端口都按这个上限分配）
 pub const max_capture_channels: u8 = 8;
@@ -192,7 +190,7 @@ pub const CaptureRing = struct {
     }
 
     /// 消费者：丢弃当前可读的全部帧（不拷贝）。**只给“没有别的消费者”的排空用**：
-    /// 武装待录/监听时设备开着但没人落盘 → UI 帧末调它，否则 8 秒环满后写不下的帧被计成
+    /// 待录/监听时设备开着但没人落盘 → UI 帧末调它，否则 8 秒环满后写不下的帧被计成
     /// “丢帧”，状态栏会常驻红字（练琴监听时既误导又吓人）；录音期间消费者是落盘线程，不能调。
     pub fn discard(self: *CaptureRing) void {
         if (self.cap == 0) return;
@@ -1704,9 +1702,6 @@ pub const CaptureStream = struct {
     /// 旋律/监听/录音是否使用该流（原子：UI 关流与音频回调竞争时安全）
     active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     monitor_enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// 往返延迟实测：本流是否喂采集回调（只有被选中的那一条流为 true）
-    ping: ?*latency_ping.LatencyPing = null,
-    feed_ping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     params: *Params = undefined,
 
     pub fn isActive(self: *const CaptureStream) bool {
@@ -1726,17 +1721,9 @@ pub const CaptureStream = struct {
         self.name_len = 0;
     }
 
-    /// 采集回调（capture-only 实时线程）：写监听 FIFO（仅监听开时）+ dry ring + 往返实测输入。
+    /// 采集回调（capture-only 实时线程）：写监听 FIFO（仅监听开时）+ dry ring。
     fn onBlock(self: *CaptureStream, input: [*]const f32, frames: u32) void {
         if (!self.isActive() or frames == 0) return;
-        if (self.feed_ping.load(.acquire)) {
-            if (self.ping) |p| {
-                if (p.isRunning()) p.processCapture(input, self.channels, frames, port_io.nowNs());
-                if (!p.isRunning()) self.feed_ping.store(false, .release);
-            } else {
-                self.feed_ping.store(false, .release);
-            }
-        }
         const ch: usize = self.channels;
         const n: usize = @as(usize, frames) * ch;
         if (self.monitor_enabled.load(.monotonic)) self.fifo.write(input[0..n], frames);
@@ -1786,12 +1773,10 @@ pub const Engine = struct {
     /// 请求的独占模式 / 每周期帧数（来自 `audio_pref.current`；改输出配置时更新）
     req_exclusive: bool = false,
     req_period_frames: u32 = 0,
+    /// 监听 FIFO 预填目标（毫秒，1..100；设置页可热调）
+    monitor_target_ms: u32 = audio_pref.monitor_buffer_default_ms,
     /// 最近一次打开设备：请求独占但失败 → 回退共享的原因（没请求/独占成功 = `.none`）
     exclusive_fallback: ExclusiveFallback = .none,
-    /// 往返延迟实测（设置页「测量往返延迟」；算法见 `latency_ping.zig`）
-    latency_ping: latency_ping.LatencyPing = .{},
-    /// 最近一次测完的结果（`pollLatencyPing` 收下后由设置页读）
-    ping_result: ?latency_ping.Result = null,
     /// 显式选后端时用（`.auto` 走 `ma_context_init(null, …)`）
     ctx: ma.ma_context = undefined,
     ctx_ok: bool = false,
@@ -2003,9 +1988,6 @@ pub const Engine = struct {
         // 绑定设备后端（AudioSink 抽象层，见 audio_sink.zig）：引擎只通过 `self.sink` 碰设备
         self.ma_sink = .{ .ctx = ctx_ptr };
         self.sink = self.ma_sink.asSink();
-        self.latency_ping.cancel();
-        self.clearPingFeed();
-        self.ping_result = null;
         var device_i: ?usize = null;
         if (ctx_ptr) |_| {
             self.refreshPlaybackDevices();
@@ -2176,10 +2158,6 @@ pub const Engine = struct {
     /// `exclusive_fallback`（设置页/提示显示“独占不可用 → 已回退共享”）；共享也失败才抛错。
     fn startDeviceOn(self: *Engine, device: ?usize, sample_rate: u32) !void {
         self.exclusive_fallback = .none;
-        // 重开播放设备：针对旧设备的往返延迟测量作废
-        self.latency_ping.cancel();
-        self.clearPingFeed();
-        self.ping_result = null;
         if (builtin.os.tag == .windows and self.req_exclusive) {
             if (self.tryOpen(device, sample_rate, true)) |_| {
                 self.finishStart(device);
@@ -2228,58 +2206,6 @@ pub const Engine = struct {
             .unsupported => "设备不支持独占模式",
             .failed => "独占打开失败",
         };
-    }
-
-    // ── 往返延迟实测（设置页「测量往返延迟」；算法见 latency_ping.zig）──
-
-    /// 请求开始测量（拆流）：输出回调打 click，第一条活动采集流按时间戳找回回声。
-    /// 错误：`NotInitialized` / `NoCapture` / `Busy`（已经在测）。
-    pub fn startLatencyPing(self: *Engine) !void {
-        if (!self.initialized) return error.NotInitialized;
-        var chosen: ?*CaptureStream = null;
-        for (self.capture_streams.items) |st| {
-            if (st.isActive()) {
-                chosen = st;
-                break;
-            }
-        }
-        if (chosen == null) return error.NoCapture;
-        const sr: u32 = if (self.sample_rate != 0) self.sample_rate else 48000;
-        const gap: u32 = @max(@as(u32, 4096), sr * 3 / 10);
-        // 预热进程级单调时钟（port_io 首次初始化不要在实时回调里做）
-        _ = port_io.nowNs();
-        if (!self.latency_ping.startTimed(latency_ping.default_probes, gap, 0.5, sr)) return error.Busy;
-        self.clearPingFeed();
-        const st = chosen.?;
-        st.ping = &self.latency_ping;
-        st.feed_ping.store(true, .release);
-    }
-
-    fn clearPingFeed(self: *Engine) void {
-        for (self.capture_streams.items) |st| st.feed_ping.store(false, .release);
-    }
-
-    pub fn cancelLatencyPing(self: *Engine) void {
-        self.latency_ping.cancel();
-        self.clearPingFeed();
-    }
-
-    /// 测量进行中（请求已发出或音频线程正在打 click）
-    pub fn latencyPingActive(self: *const Engine) bool {
-        return self.latency_ping.isRunning();
-    }
-
-    /// UI 每帧调：音频线程测完 → 收下结果（`latencyPingResult()` 可取）
-    pub fn pollLatencyPing(self: *Engine) void {
-        if (self.latency_ping.takeResult()) |r| {
-            self.ping_result = r;
-            self.clearPingFeed();
-        }
-    }
-
-    /// 最近一次测完的结果（null = 还没测过 / 已因重开设备清掉）
-    pub fn latencyPingResult(self: *const Engine) ?latency_ping.Result {
-        return self.ping_result;
     }
 
     /// 记录“实际在用的设备名”（回滚与提示用）
@@ -2397,6 +2323,23 @@ pub const Engine = struct {
         self.params.capture_dropped.store(0, .monotonic);
     }
 
+    fn monitorWatermarks(self: *const Engine, sr: u32) struct { target: usize, high: usize } {
+        const ms: u32 = std.math.clamp(self.monitor_target_ms, audio_pref.monitor_buffer_min_ms, audio_pref.monitor_buffer_max_ms);
+        const sr_u: u64 = @max(sr, 1);
+        const target: usize = @max(1, @as(usize, @intCast((sr_u * ms) / 1000)));
+        return .{ .target = target, .high = target * 2 };
+    }
+
+    /// 监听缓冲设置热更新：改目标毫秒并立即重配所有活动采集流的 FIFO 水位（消费侧下次 read 生效）。
+    pub fn setMonitorTargetMs(self: *Engine, ms: u32) void {
+        self.monitor_target_ms = std.math.clamp(ms, audio_pref.monitor_buffer_min_ms, audio_pref.monitor_buffer_max_ms);
+        const sr: u32 = if (self.sample_rate != 0) self.sample_rate else 48000;
+        const wm = self.monitorWatermarks(sr);
+        for (self.capture_streams.items) |st| {
+            if (st.isActive() and st.fifo.cap_frames > 0) st.fifo.setWatermarks(wm.target, wm.high);
+        }
+    }
+
     fn destroyCaptureStream(self: *Engine, st: *CaptureStream) void {
         st.active.store(false, .release);
         st.sink.deinit();
@@ -2494,12 +2437,10 @@ pub const Engine = struct {
             .id = self.allocStreamId(),
             .params = self.params,
             .channels = channels,
-            .ping = &self.latency_ping,
         };
         errdefer self.allocator.destroy(st);
         st.setDeviceName(name);
         st.monitor_enabled.store(false, .release);
-        st.feed_ping.store(false, .release);
 
         // dry 采集环：8 秒 @ sr
         const need: usize = @as(usize, sr) * 8;
@@ -2510,9 +2451,8 @@ pub const Engine = struct {
         const cap: usize = @max(@as(usize, 4096), @as(usize, sr) / 4);
         st.fifo = try monitor_fifo_mod.MonitorFifo.init(self.allocator, cap, max_capture_channels);
         errdefer if (st.fifo.buf.len > 0) st.fifo.deinit(self.allocator);
-        const target: usize = @min(@max(@as(usize, sr) / 33, 1024), st.fifo.cap_frames);
-        const high: usize = @min(target * 2, st.fifo.cap_frames);
-        st.fifo.configure(channels, target, high);
+        const wm = self.monitorWatermarks(sr);
+        st.fifo.configure(channels, wm.target, wm.high);
         st.fifo.reset();
 
         if (self.captureActiveCount() == 0) self.clearCaptureCounters();
@@ -2549,7 +2489,7 @@ pub const Engine = struct {
             return report;
         }
 
-        // 先判断拓扑是否变化（无变化时绝不取消延迟实测/重建快照）
+        // 先判断拓扑是否变化（无变化时绝不重建快照）
         var changed = false;
         for (self.capture_streams.items) |st| {
             if (st.isActive() and !captureNameDesired(names, st.deviceName())) changed = true;
@@ -2561,15 +2501,12 @@ pub const Engine = struct {
         if (!changed and !self.capture_snap_dirty) return report;
 
         if (changed) {
-            self.cancelLatencyPing();
             // 先停掉不再需要的流：active=false → join 采集回调；对象/环/FIFO 暂不释放
             for (self.capture_streams.items) |st| {
                 if (!st.isActive()) continue;
                 if (captureNameDesired(names, st.deviceName())) continue;
                 st.active.store(false, .release);
                 st.monitor_enabled.store(false, .release);
-                st.feed_ping.store(false, .release);
-                st.ping = null;
                 st.sink.deinit();
             }
             // 打开新增设备；失败逐个记录，继续尝试其余
@@ -7351,11 +7288,7 @@ fn onSinkBlock(userdata: ?*anyopaque, output: ?[*]f32, input: ?[*]const f32, fra
     _ = input;
     const engine: *Engine = @ptrCast(@alignCast(userdata.?));
     if (output) |out| {
-        // 往返实测的时间戳必须在 renderBlock 之前取（render 本身耗时不应算进输出延迟）
-        const ping_on = engine.latency_ping.isRunning();
-        const ping_now_ns: i64 = if (ping_on) port_io.nowNs() else 0;
         renderBlock(engine, engine.params, out, frames, @floatFromInt(sample_rate));
-        if (ping_on) engine.latency_ping.processOutput(out, 2, frames, ping_now_ns);
     }
 }
 
@@ -9912,28 +9845,29 @@ test "audio: 采集回调→MonitorFifo→播放回调（停止态也响），�
     for (out) |x| try std.testing.expectEqual(@as(f32, 0.0), x);
 }
 
-test "audio: 往返实测——选第一条活动采集流、设置/清理 feed，忙碌时拒绝重入" {
-    const testing = std.testing;
+test "audio: 监听缓冲设置（ms）——按采样率换算帧并热调活动 FIFO" {
+    const alloc = std.testing.allocator;
     var params: Params = .{};
-    var engine = Engine{ .params = &params, .initialized = true, .sample_rate = 48000 };
-    defer {
-        engine.initialized = false;
-        engine.deinit();
-    }
-    try testing.expectError(error.NoCapture, engine.startLatencyPing());
-    const st0 = try engine.installCaptureStreamForTest(testing.allocator, "dev0", 2, 0);
-    const st1 = try engine.installCaptureStreamForTest(testing.allocator, "dev1", 2, 0);
-    try engine.startLatencyPing();
-    try testing.expect(engine.latencyPingActive());
-    try testing.expect(st0.feed_ping.load(.monotonic));
-    try testing.expect(!st1.feed_ping.load(.monotonic));
-    try testing.expect(st0.ping == &engine.latency_ping);
-    try testing.expectError(error.Busy, engine.startLatencyPing());
-    engine.cancelLatencyPing();
-    try testing.expect(!engine.latencyPingActive());
-    try testing.expect(!st0.feed_ping.load(.monotonic));
-    st0.active.store(false, .release);
-    st1.active.store(false, .release);
+    try params.initCapacity(alloc, 1, 2, 1);
+    defer params.deinit(alloc);
+    var engine = Engine{ .params = &params, .allocator = alloc, .sample_rate = 48000 };
+    try engine.setCapacity(1, 2, 1);
+    defer engine.deinit();
+    const st = try engine.installCaptureStreamForTest(alloc, "dev", 2, 0);
+    st.fifo = try monitor_fifo_mod.MonitorFifo.init(alloc, 12000, 8);
+    st.fifo.configure(2, 1440, 2880);
+
+    engine.setMonitorTargetMs(10);
+    try std.testing.expectEqual(@as(u32, 480), st.fifo.target_frames.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 960), st.fifo.high_frames.load(.acquire));
+    engine.setMonitorTargetMs(100);
+    try std.testing.expectEqual(@as(u32, 4800), st.fifo.target_frames.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 9600), st.fifo.high_frames.load(.acquire));
+    // 超范围钳制回 1..100
+    engine.setMonitorTargetMs(0);
+    try std.testing.expectEqual(@as(u32, 48), st.fifo.target_frames.load(.acquire));
+    engine.setMonitorTargetMs(999);
+    try std.testing.expectEqual(@as(u32, 4800), st.fifo.target_frames.load(.acquire));
 }
 
 test "audio: 采集流注册表动态增长（>4 条）与快照延迟回收" {

@@ -75,7 +75,7 @@ pub const Recorder = struct {
         self.frames.store(0, .monotonic);
         self.err.store(@backingInt(Err.ok), .monotonic);
         self.quit.store(false, .release);
-        // 环里可能有“武装期间监听到的旧数据”→ 从这一刻起算新的录音
+        // 环里可能有“待录/监听期间的旧数据” → 从这一刻起算新的录音
         ring.reset();
         self.takes.clearRetainingCapacity();
         errdefer {

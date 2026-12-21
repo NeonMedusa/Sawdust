@@ -18,11 +18,14 @@ pub const MonitorFifo = struct {
     cap_frames: usize = 0,
     max_channels: u8 = 8,
     channels: u8 = 2,
-    target_frames: usize = 0,
-    high_frames: usize = 0,
+    target_frames: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    high_frames: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 水位配置代数：`configure` / `setWatermarks` 修改水位时递增，消费侧在下一次 read 重新预填/裁旧
+    config_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     head: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     tail: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 仅消费者（render 回调线程）读写
+    seen_gen: u32 = 0,
     primed: bool = false,
     underrun_frames: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     dropped_frames: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -46,11 +49,22 @@ pub const MonitorFifo = struct {
         self.cap_frames = 0;
     }
 
-    /// 配置逻辑声道与水位（调用方保证缓冲容量足够；不重新分配）。
+    /// 配置逻辑声道与水位（容量不足时钳到 `cap_frames`；不重新分配）。
     pub fn configure(self: *MonitorFifo, channels: u8, target_frames: usize, high_frames: usize) void {
         self.channels = @max(1, @min(channels, self.max_channels));
-        self.target_frames = @min(@max(target_frames, 1), self.cap_frames);
-        self.high_frames = @min(@max(high_frames, self.target_frames), self.cap_frames);
+        self.setWatermarks(target_frames, high_frames);
+        // 初始 configure（开流前/测试）视为当前消费者的基线配置：首次 read 不做热调裁旧。
+        self.seen_gen = self.config_gen.load(.acquire);
+    }
+
+    /// 运行中热调水位（只改 target/high，不碰声道/缓冲地址；消费侧下一次 read 自动生效）。
+    pub fn setWatermarks(self: *MonitorFifo, target_frames: usize, high_frames: usize) void {
+        const cap: usize = @max(self.cap_frames, 1);
+        const t: u32 = @intCast(@min(@max(target_frames, 1), cap));
+        const h: u32 = @intCast(@min(@max(high_frames, t), cap));
+        self.target_frames.store(t, .release);
+        self.high_frames.store(h, .release);
+        _ = self.config_gen.fetchAdd(1, .release);
     }
 
     /// 仅在生产/消费都停止时调用：指针与水位状态归零。
@@ -58,6 +72,7 @@ pub const MonitorFifo = struct {
         self.head.store(0, .monotonic);
         self.tail.store(0, .monotonic);
         self.primed = false;
+        self.seen_gen = self.config_gen.load(.acquire);
         self.underrun_frames.store(0, .monotonic);
         self.dropped_frames.store(0, .monotonic);
     }
@@ -101,15 +116,30 @@ pub const MonitorFifo = struct {
         const head = self.head.load(.acquire);
         var tail = self.tail.load(.monotonic);
         var avail: u64 = head -% tail;
-        if (avail > @as(u64, self.high_frames)) {
-            const skip: u64 = avail - @as(u64, self.high_frames);
+        const gen = self.config_gen.load(.acquire);
+        const target: u64 = self.target_frames.load(.acquire);
+        const high: u64 = self.high_frames.load(.acquire);
+        // 运行中调整了水位：消费侧裁掉多余旧帧（降延迟），重新按新 target 判断预填
+        if (gen != self.seen_gen) {
+            self.seen_gen = gen;
+            self.primed = false;
+            if (avail > target) {
+                const skip: u64 = avail - target;
+                tail += skip;
+                self.tail.store(tail, .release);
+                _ = self.dropped_frames.fetchAdd(skip, .monotonic);
+                avail = target;
+            }
+        }
+        if (avail > high) {
+            const skip: u64 = avail - high;
             tail += skip;
             self.tail.store(tail, .release);
             _ = self.dropped_frames.fetchAdd(skip, .monotonic);
-            avail = self.high_frames;
+            avail = high;
         }
         if (!self.primed) {
-            if (avail < @as(u64, self.target_frames)) return 0;
+            if (avail < target) return 0;
             self.primed = true;
         }
         const want: usize = @min(frames, @as(usize, @intCast(avail)));
@@ -222,4 +252,26 @@ test "monitor_fifo：discard 清空并复位预填；configure 改声道" {
     f.write(&mono, 1);
     try testing.expectEqual(@as(usize, 1), f.read(&dst, 1));
     try testing.expectEqual(@as(f32, 0.25), dst[0]);
+}
+
+test "monitor_fifo：运行中热调水位——降目标裁掉多余旧帧" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var f = try MonitorFifo.init(a, 16, 1);
+    defer f.deinit(a);
+    f.configure(1, 4, 8);
+    var src: [6]f32 = undefined;
+    for (&src, 0..) |*v, i| v.* = @floatFromInt(i);
+    f.write(&src, 6);
+    var dst: [1]f32 = undefined;
+    // 首次读触发预填：target=4，avail=6 → 读出第 0 帧，剩 5 帧
+    try testing.expectEqual(@as(usize, 1), f.read(&dst, 1));
+    try testing.expectEqual(@as(f32, 0), dst[0]);
+    // 热调：target 降到 2 / high=4 → 下一次 read 裁掉最旧 3 帧（1,2,3），从 4 开始读
+    f.setWatermarks(2, 4);
+    try testing.expectEqual(@as(usize, 1), f.read(&dst, 1));
+    try testing.expectEqual(@as(f32, 4), dst[0]);
+    try testing.expectEqual(@as(u64, 3), f.dropped_frames.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), f.read(&dst, 1));
+    try testing.expectEqual(@as(f32, 5), dst[0]);
 }

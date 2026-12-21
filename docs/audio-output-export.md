@@ -35,24 +35,22 @@
 - **播放/采集拆流**：`AudioSink`（`src/audio_sink.zig`）只包 playback-only `ma_device`；
   `MiniaudioCapture`（`audio.zig`）是独立的 capture-only `ma_device`，采集流注册表动态增长
   （不设设备数上限，每条活跃设备一条 `CaptureStream`：dry `CaptureRing` + 监听 `MonitorFifo`）。
-  武装/改输入源只开关采集流，**不重建 playback sink**；换输出设备也不触碰采集流。将来换 WDM-KS / ASIO 只改对应设备层。
+  开关录音/监听或改输入源只开关采集流，**不重建 playback sink**；换输出设备也不触碰采集流。将来换 WDM-KS / ASIO 只改对应设备层。
 - **独占模式**（仅 WASAPI；`audio_pref.backendIsWasapi` / `supportsExclusive`）：设置页仅在 WASAPI 下显示开关，
   `config.playback.shareMode = exclusive`，只作用于输出（capture-only 流保持共享）。独占不再和采集塞进同一 duplex——避免独占播放
   被共享采集的周期/抖动拖慢欠载（爆音）。miniaudio 独占失败不会自己回退，由引擎 `startDeviceOn` 用共享
   重开并把原因记在 `Engine.exclusiveFallback()`；设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
 - **监听缓冲**（`src/monitor_fifo.zig`，`MonitorFifo`）：每条采集流一个 FIFO；capture 回调写（仅监听开时）、
-  播放 render 回调读；预填目标 ~30ms、高水位 ~60ms 丢弃最旧帧，读不足补静音并计 underrun；监听关/无路由时
-  `discard()`。录音干声仍走各采集流的 `CaptureRing`，不经过监听 FIFO。
+  播放 render 回调读；预填目标默认 ~30ms（设置页「监听缓冲」可按 1–100 **毫秒**调节，
+  按引擎采样率换算为帧；高水位 = 2×目标，容量固定 ~250ms）。调小可降低监听延迟，
+  但太小可能欠载/断续/爆音；只影响实时监听，不影响录音干声与导出。运行时调水位由
+  `MonitorFifo.setWatermarks()` 原子发布，消费侧下一次 `read` 自动裁旧重预填；监听关/无路由时 `discard()` 清旧数据。
 - **每周期帧数**：`periodSizeInFrames`（预设 默认 / 64 / 128 / 256 / 512 / 1024；按
   `audio_pref.supportsBufferFrames` 能力显示）。
   共享模式下客户端周期受引擎混音周期限制——设置页「实际（共享/独占）：N 帧/周期 × K 周期 =
   … ≈ X ms @ sr」直接读 `Engine.outputInfo()`（sink `info()`：`internalPeriodSizeInFrames` /
   `internalPeriods` / `playback.shareMode`）；请求值与实际不同会给一行说明，WASAPI 共享模式
   另提示实际周期可能被系统混音器对齐。
-- **往返延迟实测**（`src/latency_ping.zig`，`LatencyPing`）：拆流后按**帧游标 + 系统单调时钟原点**跨两条独立流对齐
-  （输出回调发 click 并发布脉冲中心游标，第一条活动采集流在对应采集游标窗口里找回峰值；两个帧游标的
-  原点用各自回调时间戳最小值校准以抑制唤醒抖动，中位数直接换算为帧；包含两端驱动缓冲）；
-  设置页「测量往返延迟」已恢复，需要至少一条活动采集流；`process()` 单回调模式保留供单测使用。
 
 ### 导出
 
@@ -121,11 +119,10 @@ WAV 渲染完成、只是最后的 FFmpeg 编码失败时：**保留整整渲好
 
 ## 测试清单
 
-- `audio_pref`：设置值 ↔ 后端 / 设备名称 / 独占 / 缓冲帧数（含截断、非法缓冲值归 0）；
+- `audio_pref`：设置值 ↔ 后端 / 设备名称 / 独占 / 缓冲帧数（含截断、非法缓冲值归 0 / 非法监听缓冲回默认）；
 - `audio_sink`：`DeviceInfo` 缓冲帧数/毫秒换算；`AudioSink` 接口契约（`FakeSink`）；
-- `latency_ping`：已知延迟回环 → 中位数 = 延迟、波动 0；块大小与周期大小无关；拆流（`processOutput`/`processCapture` + 帧游标/时钟原点）已知延迟回环 → 中位数 = 延迟（含不同输出/采集块大小）；无信号 → `no_signal`；
-  抖动 → `unstable`；运行中拒绝二次开始、取消无结果；
-- `persist`：`audio_exclusive` / `audio_buffer_frames` JSON 往返，老文件缺字段回默认；
+- `monitor_fifo`：预填 / 高水位丢最旧帧 / 部分欠载 / 运行中热调水位裁旧；
+- `persist`：`audio_exclusive` / `audio_buffer_frames` / `monitor_buffer_ms` JSON 往返，老文件缺字段回默认；
 - `audio_export`：格式扩展名、扩展名替换；有 FFmpeg 时实际生成 MP3 / FLAC / OGG；
 - 手测：选择非默认输出设备后重启，确认 `Engine` 使用该设备；拔掉已保存设备后重启，
   确认回退系统默认；

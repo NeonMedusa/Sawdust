@@ -46,11 +46,6 @@ pub fn nowMs() i64 {
     return @intCast(@divTrunc(std.Io.Timestamp.now(blocking(), .awake).nanoseconds, std.time.ns_per_ms));
 }
 
-/// 单调纳秒（实时音频回调测往返延迟时间戳用；首次调用由 UI 线程预热）
-pub fn nowNs() i64 {
-    return @intCast(std.Io.Timestamp.now(blocking(), .awake).nanoseconds);
-}
-
 test "port_io: 子进程能继承进程环境（否则 zenity 拿不到 DISPLAY）" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const io = blocking();
