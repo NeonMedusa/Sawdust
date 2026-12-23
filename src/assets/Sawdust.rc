@@ -1,8 +1,8 @@
 1 ICON "Sawdust.ico"
 
 1 VERSIONINFO
-FILEVERSION 36,0,0,0
-PRODUCTVERSION 36,0,0,0
+FILEVERSION 37,0,0,0
+PRODUCTVERSION 37,0,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "NeonMedusa"
             VALUE "FileDescription", "Sawdust - Simple Audio Workstation"
-            VALUE "FileVersion", "36.0.0"
+            VALUE "FileVersion", "37.0.0"
             VALUE "InternalName", "Sawdust"
             VALUE "LegalCopyright", "Copyright (c) 2026 NeonMedusa and contributors"
             VALUE "OriginalFilename", "Sawdust.exe"
             VALUE "ProductName", "Sawdust"
-            VALUE "ProductVersion", "36.0.0"
+            VALUE "ProductVersion", "37.0.0"
             VALUE "Comments", "Simple Audio Workstation"
         END
     END

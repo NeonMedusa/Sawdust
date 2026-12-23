@@ -8,7 +8,7 @@
 
 | 格式 | 当前版本常量 | 含义 | 已发布？ |
 |---|---|---|---|
-| **`.saw`（唯一工程格式）** | `persist.binary_version = 13` | v13 = **媒体定位**（绝对路径 + **锚点表** `anchors` + `fp`/`file_bytes` 指纹 + `dur_ms`；**删掉 v12 的 `*_rel`**）+ 片段长度语义 `SavedClip.edges_trimmed` + 删废弃 dB 显示单位；v12 = 媒体定位首版（含 `asset_path_rel`/`path_rel`/`sf2_path_rel`）= **V34 发布格式**；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11/**v12（V34）** ✅ 已发布：旧档靠字段门控 + `removed_fields` 读入；v13 未发布 → 可直接改形 |
+| **`.saw`（唯一工程格式）** | `persist.binary_version = 14` | v14 = 新增 `SavedMixerChannel.capture`（录音输入设备/端口/单双声道/监听/录音开关 `record_enabled`）；v13 = **媒体定位**（绝对路径 + **锚点表** `anchors` + `fp`/`file_bytes` 指纹 + `dur_ms`；**删掉 v12 的 `*_rel`**）+ 片段长度语义 `SavedClip.edges_trimmed` + 删废弃 dB 显示单位；v12 = 媒体定位首版（含 `asset_path_rel`/`path_rel`/`sf2_path_rel`）= **V34 发布格式**；v11 = SF2 字段/`bend_range`/`name_custom`；v10 = `pitch`；v9 = U 96→3840 + 自动化整套 + 清格式 | v9/v11/**v12（V34）**/**v13（V36）**/**v14（V37）** ✅ 已发布：旧档靠字段门控 + `removed_fields` 读入 |
 
 > **工程存档只有二进制一种**。JSON 工程通道（`toJson`/`fromJson`、"导入 JSON"“导出 JSON”）
 > 已在 v9 这一轮**整条删掉**——理由与经过见「v9 清格式」节。预设、`settings.json` 仍是 JSON，
@@ -27,12 +27,13 @@
 | **v10** | 纯新增：`SavedInstrument.pitch`（弯音位置） | v9 档：不读（取默认 0.5） |
 | **v11** | `SavedInstrument.bend_range` / `name_custom` + **SF2 字段**（`sf2_path`/`sf2_bank`/`sf2_program`/`sf2_sig`） | v10 档：不读（取默认）——**漏登就整档错位**（实测：真实 v10 工程打不开） |
 | **v12** | **媒体定位**：`SavedAudioStyle.fp/file_bytes/dur_ms/name_custom`、`SavedDrumLayer.fp/file_bytes/dur_ms`（+ 当时还有 `*_rel` 相对字段，**v13 已删**） | v11 及以前：这些字段跳过 → `fp = 0`、`file_bytes = 0`、`dur_ms = 0`（不参与指纹/尺寸/时长匹配）、`name_custom = false`（会随换文件自动改名）；旧档 `path` 若是相对路径 → 读取时当 project 相对项拼 base_dir。**无需迁移函数**（值域没变，只是多一种写法） |
-| **v13（当前）** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **`SavedClip.edges_trimmed`**（片段左右端点是否被用户拉过 → 端点未拉过的随音符自动加长）；③ **删 `view_lane.Unit.db`**（后面成员序号前移）；④ feat/recording 同 v13 追加 `SavedMixerChannel.capture`（输入设备/端口/单双声道/监听/录音开关 `record_enabled`；不进撤销历史，只随工程保存） | ① v12 及以前：锚点字段跳过 → 空表；**v12 的 `*_rel` 已在 `removed_fields` 里登记**（`added_in=12 / removed_in=13`）→ 读 V34 档不会错位，**但值丢弃**（只剩绝对路径；失效则进重定位面板）；② `edges_trimmed` 缺失 → false（= 长度派生，与旧行为一致）；③ `display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1）；④ v12 及以前无 `capture` → 无输入源、监听/录音开关默认关 |
+| **v13** | ① **路径锚点表**（相对路径的**唯一**表示）：`SavedDrumLayer.anchors`+`plugin_anchors` / `SavedAudioStyle.anchors` / `SavedInstrument.sf2_anchors`+`plugin_anchors` / `SavedEffectSlot.plugin_anchors`（`(base,rel)` 列表：`project` / `app_data` / `user_data`）；**同时删掉 v12 的 `*_rel`**（与 `project` 项完全重复）；② **`SavedClip.edges_trimmed`**（片段左右端点是否被用户拉过 → 端点未拉过的随音符自动加长）；③ **删 `view_lane.Unit.db`**（后面成员序号前移）。**V36 正式发布格式** | ① v12 及以前：锚点字段跳过 → 空表；**v12 的 `*_rel` 已在 `removed_fields` 里登记**（`added_in=12 / removed_in=13`）→ 读 V34 档不会错位，**但值丢弃**（只剩绝对路径；失效则进重定位面板）；② `edges_trimmed` 缺失 → false（= 长度派生，与旧行为一致）；③ `display_unit` 走 `remapDisplayUnitLegacy`（旧 2→0、旧 3..6 → −1） |
+| **v14（当前，V37 发布格式）** | 纯新增：`SavedMixerChannel.capture`（输入设备/端口/单双声道/监听/录音开关 `record_enabled`；不进撤销历史，只随工程保存） | v13 及以前：整个 `capture` 跳过 → 无输入源、监听/录音开关默认关 |
 
 > **v9 已随正式版发布 → 格式冻结**。旧档已经在用户手上，所以：
-> - **只加字段**（旧档填默认）→ 仍旧登记 `introducedVersion = 9`，不必抬版；
-> - **其他任何改动**（改语义、调顺序、删字段、改类型）→ **必须抬到 `binary_version = 10`**
->   并写 `v9→v10` 迁移函数。
+> - **只加字段**（旧档填默认）→ 登记 `introducedVersion`；若当前版本已发布，必须抬 `binary_version`（如 v14→v15），不必写值迁移；
+> - **其他任何改动**（改语义、调顺序、删字段、改类型）→ **必须抬 `binary_version`**
+>   并写迁移函数。
 
 > 关键事实（免得再误判“空造版本”）：**v6/v7/v8 都是 main 真实发布过的**（v18 写 v8）。
 > automation 分支只新增了 **v9** 一个版本。读 v5–v8 时的 ×40 与字段默认值全在
@@ -651,5 +652,20 @@ if (ver < binary_version_v13) {
 - dB **仍支持文本输入**（推子）：换算挪到 `view_lane.formatDb` / `parseDb`
   （位置 0.75 = 0 dB，顶部 +5 dB，≤−60 = 静音），不再是一个“显示单位”。
 - 注意：这**不改变字节布局**（仍是一个 `u8`）→ 不需要 `removed_fields` 登记。
+
+## v14：录音输入源 `SavedMixerChannel.capture`（2026-12，纯新增；**V37 发布格式**）
+
+`v13` 已随 V36 正式发布（含锚点表、`edges_trimmed` 与单位迁移）；录音分支新增的输入源配置
+不能继续挤在同一个版本号里，否则 V36 产出的 v13 工程会被当成“带 capture”而读坏
+（实测：V36 工程报 `CorruptProject`）。
+
+- `SavedMixerChannel` **末尾**新增 `capture: SavedCapture`：
+  `device` / `port` / `stereo` / `monitor` / `record_enabled`；
+- `introducedVersion(SavedMixerChannel, "capture") = 14`，`record_enabled` 同样登记为 v14；
+  v13 及以前读取时整个 capture 跳过 → 默认无输入源、监听/录音开关关闭；
+- 只有新增字段，**没有值迁移函数**；`toBinary` 写出 v14，旧 v13 文件在 `fromBinary` 读入后
+  下一次保存即升级为 v14；
+- 守门测试：`persist: v14 新增通道录音字段清单` + `persist: v13（V36）旧档没有 capture` +
+  `persist: v13 门控`（`legacySkip`）。
 
 

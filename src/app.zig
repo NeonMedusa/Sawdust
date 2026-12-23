@@ -2138,9 +2138,9 @@ pub const ExportOptionsWindow = struct {
 const export_tail_sec: u64 = 2;
 
 /// **版本号**（发布时只改这一行；关于页会显示它）。
-/// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`36.0.0`），
-/// 与这里的展示用版本是两个东西——发版时两处一起改。
-pub const app_version = "V36";
+/// 注：`build.zig.zon` 里的 `.version` 是**包管理器的语义化版本**（`37.0.0`），
+/// 与这里的展示用版本是两个东西——发版时两处一起改（`Sawdust.rc` 也要同步）。
+pub const app_version = "V37";
 
 /// 帮助窗口的**页面**（工具栏「帮助 ▾」下拉里选）
 pub const HelpPage = enum { shortcuts, about };
@@ -13683,7 +13683,7 @@ pub const App = struct {
                 }
             }
             if (sm.name.len > 0) self.allocator.free(sm.name);
-            if (sm.capture.device.len > 0) self.allocator.free(sm.capture.device); // v13 录音输入源
+            if (sm.capture.device.len > 0) self.allocator.free(sm.capture.device); // v14 录音输入源
             if (sm.effects.len > 0) self.allocator.free(sm.effects);
         }
     }

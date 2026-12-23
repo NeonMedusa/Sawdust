@@ -269,15 +269,16 @@ pub const SavedCapture = struct {
 };
 ```
 
-- **只加字段 → 不抬版本**：v13 未发布，`capture` 与 `record_enabled` 都登记为
-  `introducedVersion(..., 13)`，`binary_version` 仍为 13；旧档（< v13）整个 capture 跳过 →
-  默认空、监听/录音开关默认关。
+- **v14 新增字段 → 必须抬版本**：v13 已随 V36 正式发布（不含 capture）；`SavedMixerChannel.capture`
+  与 `record_enabled` 登记为 `introducedVersion(..., 14)`，`binary_version` 升到 14；
+  v13 及以前的旧档读取时整个 capture 跳过 → 默认空、监听/录音开关默认关。
 - **采集配置不进撤销历史**：`exportMixerChannels(..., include_capture=false)` 写历史快照；
   输入源/监听/录音开关只通过工程 `Ctrl+S` 落盘。历史恢复（`importMixerChannelsWithCapture(..., false)`）
   按通道 uid 保留当前采集配置，不会因为撤销一首音符/推子改动而清掉采样设备。
 - **脏标记**：采集配置改动置 `capture_dirty=true`（与历史脏标记同源参与 `dirty` 标题/关闭确认），
   `markSaved()` / 打开工程后清零。
-- **守门测试**：`persist: v13 新增通道录音字段清单——introducedVersion 必须刚好是这几条`
+- **守门测试**：`persist: v14 新增通道录音字段清单——introducedVersion 必须刚好是这几条`
+  + `persist: v13（V36）旧档没有 capture——v14 读取跳过并给默认值`
   + `persist: 通道录音输入源——二进制往返（设备名/端口/单双声道/监听/录音开关）`
   + `app: 采集配置随存档持久化（输入源/监听/录音开关）；不进历史且撤销保留`。
 - 录制产物走**既有** `SavedAudioStyle` + 锚点表（`app_data`），不新增格式。
@@ -328,5 +329,5 @@ pub const SavedCapture = struct {
 9. 拔掉设备 → 停录 + 红色 Toast，程序不崩。
 10. 录音中切工程 → 停录并落盘；打开该工程 → 样式与片段都在。
 11. 录一段后改 FX 参数 → 回放听感跟着变（证明文件是干声）。
-12. 旧档（v11 / v12 / v13 各一份）用新 exe 打开 + `--check-save` → 全部通过（新增字段不破坏读档）。
+12. 旧档（v11 / v12 / v13 各一份，其中 v13 = V36）用新 exe 打开 + `--check-save` → 全部通过（新增字段不破坏读档，并升级到 v14）。
 13. 两台不同输入设备（如麦克风 + 吉他接口）各选一个通道并打开录音开关 → 两侧各自生成 take/文件/片段/轨道；关掉一台的录音开关不影响另一台；状态栏显示「输入 2 台设备 · 采 …」。

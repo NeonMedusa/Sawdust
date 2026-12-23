@@ -25,9 +25,10 @@
 
 ## 2. 发版清单（维护者）
 
-1. **版本号两处一起改**：
-   - `src/app.zig` 的 `app_version`（显示用，如 `"V36"`，帮助页的「关于」会显示它）；
-   - `build.zig.zon` 的 `.version`（包管理器语义化版本，如 `"36.0.0"`，必须 `x.y.z`）。
+1. **版本号三处一起改**：
+   - `src/app.zig` 的 `app_version`（显示用，如 `"V37"`，帮助页的「关于」会显示它）；
+   - `build.zig.zon` 的 `.version`（包管理器语义化版本，如 `"37.0.0"`，必须 `x.y.z`）；
+   - `src/assets/Sawdust.rc` 的 `FILEVERSION` / `FileVersion` / `PRODUCTVERSION` / `ProductVersion`（Windows 文件属性）。
 2. `zig fmt` → `zig build` → `zig build test`；**再用 `-Doptimize=ReleaseFast` 跑一遍 `zig build test`**
    （未定义行为这类问题往往只在优化构建下才暴露）。
 3. 产物：
