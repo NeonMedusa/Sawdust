@@ -555,7 +555,16 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                         const clip_x = rect.x;
                         const clip_w = rect.w;
                         if (clip_x + clip_w < lane_x or clip_x > lane_x + view_w) continue;
-                        const base = if (row_muted) muted_gray_track else if (clip.muted) muted_gray else patternColor(clip.pattern); // 轨道静音=更暗的灰；片段静音=灰
+                        // 录制中的临时片段（红框 + 时长；不画“音频缺失”）
+                        const is_rec = app.isRecordingClip(ci);
+                        const base = if (is_rec)
+                            ui.theme.record
+                        else if (row_muted)
+                            muted_gray_track
+                        else if (clip.muted)
+                            muted_gray
+                        else
+                            patternColor(clip.pattern); // 轨道静音=更暗的灰；片段静音=灰；**录制中=录音红**
                         // 静音片段内的**前景**（音符缩略图 / 波形 / 名字）：
                         // 未选中用深灰（“看就知道不响”，用户认可）；
                         // **选中时提亮一档**——否则“深灰底 + 橙色叠加”下几乎看不见（实测反馈）。
@@ -591,7 +600,18 @@ pub fn draw(ui: *Ui, app: *App, x: i32, y: i32, w: i32, h: i32) void {
                         // 音频片段：画波形（替代音符预览；预览走 trim 区间）
                         if (clip.isAudio()) {
                             if (!thin) {
-                                if (app.audioStyleAsset(@intCast(clip.audio_style))) |asset| {
+                                if (is_rec) {
+                                    // 录音中：红框 + 已录时长（**不碰**音频缺失/导入进度分支）
+                                    ui.renderer.strokeRect(clip_x, ty, clip_w, track_h, ui.theme.record);
+                                    if (clip_w >= 40) {
+                                        const sr_f: f32 = @floatFromInt(@max(app.params.sample_rate, 1));
+                                        const secs: f32 = @as(f32, @floatFromInt(app.recordedFrames())) / sr_f;
+                                        var rbuf: [48]u8 = undefined;
+                                        const rtxt = std.fmt.bufPrint(&rbuf, "● 录音 {d:.1}s", .{secs}) catch "● 录音";
+                                        const ly = if (label_h > 0) ty + 4 else ty + 3;
+                                        ui.labelClipped(rtxt, clip_x + 6, ly, clip_w - 12, ui.theme.record);
+                                    }
+                                } else if (app.audioStyleAsset(@intCast(clip.audio_style))) |asset| {
                                     const total: i32 = @intCast(asset.data.frame_count);
                                     if (total > 0 and asset.peaks.len > 0) {
                                         // **原生尺度**（不压缩）：clip = 整段音频的切片——

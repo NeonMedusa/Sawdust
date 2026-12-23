@@ -51,7 +51,10 @@ pub const Writer = struct {
         var tmp: [4096 * 3]u8 = undefined;
         var i: usize = 0;
         while (i < buf.len) {
-            const n = @min(buf.len - i, 4096);
+            // ⚠ **必须显式标 usize**：`@min(x, 4096)` 在 0.17 会把结果收窄成能装下 4096 的
+            // 最小整型（u13）→ 后面的 `n * 3` 直接溢出（Debug 崩 / ReleaseFast 静默越界）。
+            // 实测 2026-12：录音一次写 4096 帧才暴露（导出只写 2048 样本，一直没踩到）。
+            const n: usize = @min(buf.len - i, 4096);
             for (buf[i .. i + n], 0..) |v, j| {
                 // f32 → i24：±1 定标 + 钳制（-1 → -8388608、+1 → 8388607；四舍五入）
                 const c = std.math.clamp(@as(f64, v), -1.0, 1.0);
@@ -121,4 +124,21 @@ test "wav: 24-bit PCM 头与样本（可回读校验）" {
     try std.testing.expectEqual(@as(u32, 0x800000), s1);
     try std.testing.expectEqual(@as(u32, 0x000000), s2);
     try std.testing.expectEqual(@as(u32, 0x400000), s3);
+}
+
+test "wav: 大块写入（8192 样本跨 4096 分块）不越界" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const path = "tmp/wav_big_test.wav";
+    std.Io.Dir.cwd().createDirPath(io, "tmp") catch {};
+
+    var w = try Writer.create(io, path, 48000, 2);
+    var buf: [8192]f32 = @splat(0.1);
+    try w.writeFrames(&buf);
+    try w.finish();
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited);
+    defer a.free(data);
+    try std.testing.expectEqual(@as(usize, 44 + 8192 * 3), data.len);
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }

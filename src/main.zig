@@ -197,7 +197,7 @@ pub fn main(init: std.process.Init) !u8 {
     app.resetHistory("初始状态"); // 空基线 = 历史基线（脏标记由历史派生）
     app.params.events = &app.events;
 
-    audio_pref.fromSettings(st.audio_backend, st.audio_device); // 音频后端/设备（来自 settings.json）
+    audio_pref.fromSettings(st.audio_backend, st.audio_device, st.audio_exclusive, st.audio_buffer_frames); // 音频后端/设备/独占/缓冲（来自 settings.json）
     app.engine.init(&app.params, allocator) catch |e| {
         std.debug.print("音频初始化失败（{s}）：UI 仍可运行\n", .{@errorName(e)});
     };
@@ -1216,6 +1216,8 @@ pub fn main(init: std.process.Init) !u8 {
         }
         app.pollGestureHistory();
         app.pollClipAutoGrow(); // 端点未拉过的片段随音符自动加长（帧末一趟）
+        app.pollRecording(); // 录音中：临时片段跟着已录帧数拉长
+        app.pollCaptureDevice(); // 采集设备跟随当前录音/监听需求（会重建设备 → 只能帧末做）
         app.pollCapacityReclaim();
         app.pollSnapshotRebuild(); // pull 模型：内容指纹门控的快照重建/发布
 
@@ -1284,11 +1286,17 @@ pub fn main(init: std.process.Init) !u8 {
                 // 导出期间设备被独占停用：保留 pending，导出结束后再切
             } else {
                 audio_pref.pending = null;
-                if (app.engine.switchPlaybackDevice(pb.deviceName())) |_| {
+                if (app.engine.switchPlaybackDevice(pb.deviceName(), pb.exclusive, pb.buffer_frames)) |_| {
                     audio_pref.current = pb;
                     app.settings_dirty = true; // 同上：设置统一落 settings.json
                     audio_pref.saved = false; // 已立即生效，不再显示“重启后生效”
-                    app.setToastWith("已切换输出设备：{s}", .{if (pb.deviceName().len == 0) "系统默认" else pb.deviceName()});
+                    const dev_label: []const u8 = if (pb.deviceName().len == 0) "系统默认" else pb.deviceName();
+                    if (pb.exclusive and app.engine.exclusiveFallback() != .none) {
+                        // 独占没成，但共享模式已接管（不会没声音）——说清原因
+                        app.setToastWith("已应用输出设置：{s}（独占不可用：{s}，已回退共享）", .{ dev_label, app.engine.exclusiveFallbackText() });
+                    } else {
+                        app.setToastWith("已切换输出设备：{s}", .{dev_label});
+                    }
                 } else |e| {
                     // 引擎已回滚到原设备；不落盘、不改 current（UI 仍显示实际在用的设备）
                     audio_pref.saved = false;
@@ -2927,7 +2935,8 @@ fn drawApp(ui: *Ui, app: *App, w: i32, h: i32, frame_ns: i64) void {
             p.slot < app.mixer_channels_state.items[p.ch].effects.items.len and
             app.mixer_channels_state.items[p.ch].effects.items[p.slot].kind == .eq;
         if (is_eq) {
-            app.params.spec_target_ch.store(@intCast(@min(p.ch, audio.mixer_channels - 1)), .monotonic);
+            const ch_cap = @max(1, app.params.channels_cap);
+            app.params.spec_target_ch.store(@intCast(@min(p.ch, ch_cap - 1)), .monotonic);
             app.params.spec_target_slot.store(@intCast(@min(p.slot, @as(i32, @intCast(app.params.slots_cap)) - 1)), .monotonic);
         } else {
             app.params.spec_target_ch.store(-1, .monotonic);
@@ -3333,10 +3342,23 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
         app.params.start_step.store(0, .monotonic);
     }
     x += 40;
-    // 录制开关：当前只切换“武装”状态（录音写入还没接）——
-    // 激活时红底白点（与播放的蓝底拉开区分）
+    // 录制总开关：只切换全局录音开关；通道是否需要参与由各通道 [R] 决定——
+    // 播放中直接起录（从此刻的播放头开始），没有打开的通道/设备打不开才拒绝。
     if (ui.iconButton(202, .record, x, by, 36, bh, app.record_armed, ui.theme.record)) {
-        app.record_armed = !app.record_armed;
+        // 关掉 = **停录但继续播放**（手动收工不该打断演奏）；
+        // 开：**播放中直接起录**（从此刻的播放头开始），没有打开的通道/设备打不开才拒绝。
+        if (app.record_armed) {
+            app.record_armed = false;
+            _ = app.recordOnTransportBreak();
+        } else if (app.armedRecordChannelCount() == 0) {
+            app.setToast("没有通道打开录音开关（先在混音台选「输入源」并点亮 [R]）");
+        } else if (app.recordReadyChannelCount() == 0) {
+            app.setToast("没有可用的录音通道（先选输入源并确认设备可用）");
+        } else {
+            app.record_armed = true;
+            // 播放中点亮 → **立刻开录**（起点 = 当前播放头；不必先停再放）
+            if (app.playing) app.recordOnTransportStart();
+        }
     }
     x += 46;
 
@@ -5160,6 +5182,7 @@ fn loadSettings(app: *App, st: persist.Settings) void {
     app.fps_limit = std.math.clamp(st.fps, 30, 360);
     // 闲置随最高削峰（正常来源走设置页联动；这里兜底手改 settings.json 的情况）
     app.fps_idle = std.math.clamp(st.fps_idle, 30, app.fps_limit);
+    app.setMonitorBufferMs(audio_pref.sanitizeMonitorMs(st.monitor_buffer_ms));
     app.ui_scale_auto = st.ui_scale_auto;
     app.ui_scale = std.math.clamp(st.ui_scale, dpi.min_scale, dpi.max_scale);
     app.setFontPath(st.font_path);
@@ -5265,6 +5288,9 @@ fn saveSettings(app: *App, io: std.Io) void {
         .ui_scale = app.ui_scale,
         .audio_backend = audio_pref.backendToInt(audio_pref.current.backend),
         .audio_device = audio_pref.current.deviceName(),
+        .audio_exclusive = audio_pref.current.exclusive,
+        .audio_buffer_frames = @intCast(audio_pref.current.buffer_frames),
+        .monitor_buffer_ms = @intCast(app.monitor_buffer_ms),
         .font_path = app.fontPath(),
         .metronome = app.metronome_on,
         .grid_min_px_snap = app.grid_min_px_snap,
@@ -6303,6 +6329,10 @@ test {
     _ = @import("view_wave.zig");
     _ = @import("note_preview.zig"); // 跨桶长音的遍历去重（重合提亮的前提）
     _ = @import("view_plugins.zig"); // 扫描路径显示形态（`~/data` 缩写）
+    _ = @import("timefmt.zig"); // 录音文件名用的本地时间戳/净化
+    _ = @import("record.zig"); // 录音落盘（WAV 写入线程）
+    _ = @import("audio_sink.zig"); // 设备输出抽象层（AudioSink 接口契约）
+    _ = @import("monitor_fifo.zig"); // 跨线程监听缓冲（SPSC/预填/水位）
 }
 test "main: 编辑器遮挡矩形相交判定（插件子窗口隐藏用）" {
     try std.testing.expect(rectsOverlap(0, 0, 10, 10, 5, 5, 10, 10));

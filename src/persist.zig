@@ -470,6 +470,23 @@ pub const SavedMixerChannel = struct {
     /// 效果器链（**动态长度**：导出时按实际槽数分配，至多 `app.max_effects_per_channel`；
     /// 旧存档为固定 4 槽数组——切片解析天然兼容）
     effects: []const SavedEffectSlot = &.{},
+    /// **录音输入源（v13）**：设备名 + 端口 + 单/双声道 + 监听开关 + 录音开关
+    capture: SavedCapture = .{},
+};
+
+/// 通道的录音输入源（v13 新增字段；见 `docs/recording.md` §8）。
+/// 设备名是**机器相关的**：换机找不到就显示“设备缺失”，但**不改写存档里的值**。
+pub const SavedCapture = struct {
+    /// 设备名（与设置页同一套 label）；空 = 无输入源
+    device: []const u8 = "",
+    /// 端口序号（0 起）
+    port: u8 = 0,
+    /// false = 单声道（只取 `port`）；true = 立体声对（`port` + `port+1`）
+    stereo: bool = false,
+    /// 监听开关（**默认关**：直接录不外放；耳返由用户点 `[听]` 自己开）
+    monitor: bool = false,
+    /// 通道录音开关 `[R]`（无输入源也可保持开；不进撤销历史，但随工程存档保存）
+    record_enabled: bool = false,
 };
 
 pub const Project = struct {
@@ -568,6 +585,12 @@ pub const Settings = struct {
     audio_backend: i32 = 0,
     /// 音频输出设备名（"" = 系统默认）
     audio_device: []const u8 = "",
+    /// 请求 WASAPI 独占模式（仅 Windows；打开失败引擎自动回退共享，见 `audio.ExclusiveFallback`）
+    audio_exclusive: bool = false,
+    /// 请求每周期帧数（0 = 设备/后端默认；合法范围见 `audio_pref.sanitizeBuffer`）
+    audio_buffer_frames: i32 = 0,
+    /// 监听 FIFO 预填目标（毫秒；1..100，默认 30；越小监听延迟越低，但越容易欠载/断续）
+    monitor_buffer_ms: i32 = 30,
     /// 自选字体文件路径（"" = 自动探测：fontconfig → 系统名单 → data/fonts/）
     font_path: []const u8 = "",
     /// **节拍器开关**（§11.48.5：监听信号；不进工程存档，只存这里）
@@ -610,6 +633,9 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
         .ui_scale = 1.5,
         .audio_backend = 2,
         .audio_device = "USB Audio",
+        .audio_exclusive = true,
+        .audio_buffer_frames = 256,
+        .monitor_buffer_ms = 15,
         .font_path = "C:\\Fonts\\mi.ttf",
     });
     defer allocator.free(json);
@@ -623,6 +649,9 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
     try std.testing.expectEqual(@as(f32, 1.5), parsed.value.ui_scale);
     try std.testing.expectEqual(@as(i32, 2), parsed.value.audio_backend);
     try std.testing.expectEqualStrings("USB Audio", parsed.value.audio_device);
+    try std.testing.expect(parsed.value.audio_exclusive);
+    try std.testing.expectEqual(@as(i32, 256), parsed.value.audio_buffer_frames);
+    try std.testing.expectEqual(@as(i32, 15), parsed.value.monitor_buffer_ms);
     try std.testing.expectEqualStrings("C:\\Fonts\\mi.ttf", parsed.value.font_path);
 
     // 未知字段忽略；缺字段 → 默认值（老 settings.json 照旧能读）
@@ -632,6 +661,9 @@ test "persist: 设置 JSON 往返（含路径转义；未知字段忽略、缺�
     try std.testing.expect(parsed2.value.ui_scale_auto);
     try std.testing.expectEqual(@as(f32, 1.0), parsed2.value.ui_scale);
     try std.testing.expectEqual(@as(i32, 0), parsed2.value.audio_backend);
+    try std.testing.expect(!parsed2.value.audio_exclusive); // 老 settings.json 没有的字段 → 默认共享
+    try std.testing.expectEqual(@as(i32, 0), parsed2.value.audio_buffer_frames);
+    try std.testing.expectEqual(@as(i32, 30), parsed2.value.monitor_buffer_ms); // 旧 settings.json 缺字段 → 默认 30ms
     try std.testing.expectEqualStrings("", parsed2.value.font_path);
     try std.testing.expect(!parsed2.value.open_last);
     try std.testing.expectEqualStrings("", parsed2.value.last_project);
@@ -729,6 +761,11 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         if (comptime std.mem.eql(u8, name, "plugin_anchors")) return binary_version_v13;
         return null;
     }
+    if (comptime std.mem.endsWith(u8, tn, "SavedCapture")) {
+        // 同上：v13 未发布期间追加的录音开关字段（嵌套在 v13 的 capture 里；旧档整个 capture 被跳过）
+        if (comptime std.mem.eql(u8, name, "record_enabled")) return binary_version_v13;
+        return null;
+    }
     if (comptime std.mem.endsWith(u8, tn, "SavedInstrument") or std.mem.endsWith(u8, tn, "SavedMixerChannel")) {
         // **稳定 uid**（v9）：自动化绑定按 uid 引用目标。不落盘的话读档/撤销后
         // uid 会重新编号 → 绑定“表面在、实际失效”（实测：读档后绑定指向不存在的通道）。
@@ -738,6 +775,8 @@ fn introducedVersion(comptime T: type, comptime name: []const u8) ?u8 {
         if (comptime std.mem.eql(u8, name, "bend_range")) return binary_version_v11;
         // 名字“用户自定义”标志（v11；旧档跳过 → false = 允许自动命名）
         if (comptime std.mem.eql(u8, name, "name_custom")) return binary_version_v11;
+        // **录音输入源**（v13，只有 SavedMixerChannel 有）：旧档跳过 → 无输入源
+        if (comptime std.mem.eql(u8, name, "capture")) return binary_version_v13;
         // **SF2 字段（v11）**：v10 发布版根本没有这三个字段。漏登 → 读 v10 档时多读 3 个字段
         // → 后面全部错位（实测：真实 v10 工程打不开，报在 `SavedDrumPad.name`）。
         inline for (.{ "sf2_path", "sf2_bank", "sf2_program", "sf2_sig" }) |fn_name| {
@@ -1899,6 +1938,52 @@ test "persist: probeVersion——二进制看版本字节 / 截断或垃圾 → 
     // 非二进制（旧 JSON / 干脆是垃圾）→ null
     try std.testing.expect(probeVersion(a, "definitely not a project") == null);
     try std.testing.expect(probeVersion(a, "{\"version\":3}") == null);
+}
+
+test "persist: v13 新增通道录音字段清单——introducedVersion 必须刚好是这几条" {
+    // v13 给 SavedMixerChannel **只**加了 `capture` 一个字段：
+    // 漏登 → 旧档整档错位；多登一个 → 同样多跳字节（V36 实测过这个坑）。
+    try std.testing.expectEqual(@as(?u8, binary_version_v13), introducedVersion(SavedMixerChannel, "capture"));
+    const info = @typeInfo(SavedMixerChannel).@"struct";
+    inline for (info.field_names) |fname| {
+        if (introducedVersion(SavedMixerChannel, fname) == binary_version_v13) {
+            try std.testing.expectEqualStrings("capture", fname);
+        }
+    }
+    // 旧档（< v13）不读 capture → 默认空 = 无输入源，监听/录音开关默认关
+    const d = SavedCapture{};
+    try std.testing.expectEqual(@as(usize, 0), d.device.len);
+    try std.testing.expectEqual(@as(u8, 0), d.port);
+    try std.testing.expect(!d.stereo);
+    try std.testing.expect(!d.monitor);
+    try std.testing.expect(!d.record_enabled);
+    // v13 未发布期间在 SavedCapture 末尾追加 record_enabled：同样登记 v13
+    try std.testing.expectEqual(@as(?u8, binary_version_v13), introducedVersion(SavedCapture, "record_enabled"));
+    const cinfo = @typeInfo(SavedCapture).@"struct";
+    inline for (cinfo.field_names) |fname| {
+        if (introducedVersion(SavedCapture, fname) == binary_version_v13) {
+            try std.testing.expectEqualStrings("record_enabled", fname);
+        }
+    }
+}
+
+test "persist: 通道录音输入源——二进制往返（设备名/端口/单双声道/监听/录音开关）" {
+    const a = std.testing.allocator;
+    var cap = SavedCapture{ .device = "麦克风 (Realtek)", .port = 1, .stereo = true, .monitor = true, .record_enabled = true };
+    var mix = [_]SavedMixerChannel{.{ .volume = 0.75, .capture = cap }};
+    const project = Project{ .mixer = &mix };
+    const bytes = try toBinary(a, project);
+    defer a.free(bytes);
+    const parsed = try fromBinary(a, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.mixer.len);
+    const got = parsed.value.mixer[0].capture;
+    try std.testing.expectEqualStrings("麦克风 (Realtek)", got.device);
+    try std.testing.expectEqual(@as(u8, 1), got.port);
+    try std.testing.expect(got.stereo);
+    try std.testing.expect(got.monitor);
+    try std.testing.expect(got.record_enabled);
+    cap.device = ""; // 旌旗：改局部不影响断言（防编译器告警未使用）
 }
 
 test "persist: v12（V34）媒体字段清单——removed_fields 必须**刚好**补上 v13 删掉的那几个" {

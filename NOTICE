@@ -1,2 +1,10 @@
 Sawdust
 Copyright (c) 2026 NeonMedusa and contributors
+
+This product includes the following third-party components, each under its own license:
+- miniaudio - Copyright 2026 David Reid - Public Domain (Unlicense) or MIT-0 (at your option)
+- stb_truetype - Copyright (c) 2017 Sean Barrett - MIT or Public Domain (at your option)
+- zig-vst3 - Copyright (c) 2026 Josh Burgess - MIT
+- VST3 SDK - Copyright (c) 2025 Steinberg Media Technologies GmbH - MIT
+
+Full list and license texts: THIRD_PARTY.md and LICENSES/.

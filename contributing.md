@@ -229,7 +229,7 @@ UI 在主线程，音频回调在 miniaudio 的实时线程；参数用 `std.ato
 - [`pianoroll-hit.md`](docs/pianoroll-hit.md) —— 命中判定（像素容差 `noteAtMousePx` / 边缘热区 / 手势帧序瞬移 / 播放列表片段命中与叠放轮换）
 - [`pitfalls.md`](docs/pitfalls.md) —— 踩坑与不变量清单（**AI 维护**的高密度清单，人类按需全文搜）
 - [`plugin-hosting.md`](docs/plugin-hosting.md) —— VST3 宿主
-- [`recording.md`](docs/recording.md) —— 录音（输入源 / 监听 / 干声落盘；设计定稿、待实现）
+- [`recording.md`](docs/recording.md) —— 录音（输入源 / 监听 / 干声落盘 / 低延迟；Step 1–8 已落地）
 - [`resources.md`](docs/resources.md) —— 内存 / CPU / 二进制体积账本（池化现状 / 优化 backlog / 发布口径矩阵 / `.rodata` 初值镜像坑）
 - [`save-format.md`](docs/save-format.md) —— 存档格式与版本迁移（版本矩阵 / 字段登记表 / 默认值冻结表 / 历史事故）
 - [`scheduler-protocol.md`](docs/scheduler-protocol.md) —— 播放中编辑的调度与释音协议（不变量 / 事件生命期 / 重扫门控 / 诊断字段）

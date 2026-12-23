@@ -235,6 +235,28 @@ pub fn drawStatusBar(ui: *Ui, app: *App, w: i32, h: i32) void {
         db,
     }) catch "";
     ui.label(left, 8, y + 4, if (app.out_over_hold > 0) ui.theme.danger else ui.theme.text_dim);
+    // 采集状态（录音链路可见性）：常显“设备实际送来多久 + 丢了多久”，
+    // 两个数分开报——“采”用 `capture_seen`（设备真值，环满也照走），
+    // “丢”只在环满/写不下时出现（Step 4 落盘线程就位后应该恒为 0）。
+    if (app.engine.captureActive()) {
+        var cbuf: [160]u8 = undefined;
+        var dbuf: [48]u8 = undefined;
+        const sr: f32 = @floatFromInt(@max(app.params.sample_rate, 1));
+        const seen_s: f32 = @as(f32, @floatFromInt(app.params.capture_seen.load(.monotonic))) / sr;
+        const drop = app.params.capture_dropped.load(.monotonic);
+        const drop_s: f32 = @as(f32, @floatFromInt(drop)) / sr;
+        const n_dev = app.engine.captureActiveCount();
+        const dev_txt: []const u8 = if (n_dev > 1)
+            std.fmt.bufPrint(&dbuf, "{d} 台设备", .{n_dev}) catch "多设备"
+        else
+            app.engine.captureDeviceName();
+        const ctxt = if (drop > 0)
+            std.fmt.bufPrint(&cbuf, "输入 {s} · 采 {d:.1}s · 丢 {d:.1}s", .{ dev_txt, seen_s, drop_s }) catch ""
+        else
+            std.fmt.bufPrint(&cbuf, "输入 {s} · 采 {d:.1}s", .{ dev_txt, seen_s }) catch "";
+        const left_w: i32 = @intFromFloat(ui.font.measure(left));
+        ui.label(ctxt, 8 + left_w + 18, y + 4, if (drop > 0) ui.theme.danger else ui.theme.accent);
+    }
     // 右边常显区（toast / 快捷键提示）的起点：分段宽度用它，避免两处各写一遍魔法数
     const right_x = w - 620;
     // 后台音频解码进度（打开工程后陆续就位；**不阻塞任何操作**）
