@@ -64,6 +64,11 @@ pub fn build(b: *std.Build) void {
         // 从终端启动时会接上父控制台（见 `vstscan.attachParentConsole`），
         // 被 GUI spawn 的扫描 worker 则静默无窗口。
         exe.subsystem = .windows;
+        // 图标资源：Zig 自带 `zig rc`，把 `src/assets/Sawdust.ico` 直接编进 PE。
+        exe.root_module.addWin32ResourceFile(.{
+            .file = b.path("src/assets/Sawdust.rc"),
+            .include_paths = &.{b.path("src/assets")},
+        });
     }
 
     // Linux 系统库：X11 窗口后端（`src/window_x11.zig`）。

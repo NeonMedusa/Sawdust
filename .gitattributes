@@ -22,4 +22,5 @@
 *.pdb   binary
 *.png   binary
 *.ico   binary
+*.rgba  binary
 *.saw   text eol=lf

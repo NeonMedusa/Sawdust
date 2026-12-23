@@ -98,6 +98,11 @@ const WindowsWindow = struct {
         wc.style = CS_HREDRAW | CS_VREDRAW | CS_OWNDC | CS_DBLCLKS;
         wc.lpfnWndProc = wndProc;
         wc.hInstance = hinstance;
+        // 窗口标题栏/任务栏图标：资源 id=1（由 `src/assets/Sawdust.rc` 编进 exe）；
+        // LoadImageW 取大/小两档，失败时保持 null（退回系统默认图标）。
+        const icon_id: ?*const anyopaque = @ptrFromInt(1);
+        wc.hIcon = LoadImageW(hinstance, icon_id, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+        wc.hIconSm = LoadImageW(hinstance, icon_id, IMAGE_ICON, 16, 16, LR_SHARED);
         wc.hCursor = LoadCursorW(null, IDC_ARROW);
         wc.lpszClassName = class_name;
         if (RegisterClassExW(&wc) == 0) return error.RegisterClassFailed;
@@ -820,6 +825,10 @@ extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) i32;
 extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) isize;
 extern "user32" fn AdjustWindowRectEx(*RECT, u32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn LoadCursorW(?*anyopaque, ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "user32" fn LoadImageW(hInst: ?*anyopaque, name: ?*const anyopaque, typ: u32, cx: i32, cy: i32, fuLoad: u32) callconv(.winapi) ?*anyopaque;
+const IMAGE_ICON: u32 = 1;
+const LR_DEFAULTSIZE: u32 = 0x00000040;
+const LR_SHARED: u32 = 0x00008000;
 extern "user32" fn SetCursor(?*anyopaque) callconv(.winapi) ?*anyopaque;
 extern "user32" fn SetClassLongPtrW(*anyopaque, i32, isize) callconv(.winapi) isize;
 extern "user32" fn SetWindowLongPtrW(*anyopaque, i32, isize) callconv(.winapi) isize;

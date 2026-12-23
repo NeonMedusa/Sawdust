@@ -631,6 +631,28 @@ pub const X11Window = struct {
             _ = XChangeProperty(dpy, self.win, self.xdnd_aware, 4, 32, PropModeReplace, @ptrCast(&ver), 1); // 4 = XA_ATOM
         }
 
+        // ── X11 窗口图标（_NET_WM_ICON）：由 `Sawdust-Icon.png` 预生成的 128×128 RGBA8 裸像素内嵌 ──
+        {
+            const icon_w: u32 = 128;
+            const icon_h: u32 = 128;
+            const rgba = @embedFile("assets/Sawdust-Icon-128.rgba");
+            comptime std.debug.assert(rgba.len == icon_w * icon_h * 4);
+            const icon_atom = XInternAtom(dpy, "_NET_WM_ICON", 0);
+            if (icon_atom != 0) {
+                var icon: [2 + icon_w * icon_h]u32 = undefined;
+                icon[0] = icon_w;
+                icon[1] = icon_h;
+                for (0..icon_w * icon_h) |i| {
+                    const r = rgba[i * 4];
+                    const g = rgba[i * 4 + 1];
+                    const b = rgba[i * 4 + 2];
+                    const a = rgba[i * 4 + 3];
+                    icon[2 + i] = (@as(u32, a) << 24) | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
+                }
+                // 6 = XA_CARDINAL；XChangeProperty 会把数据拷进请求缓冲，栈上数组可立即释放
+                _ = XChangeProperty(dpy, self.win, icon_atom, 6, 32, PropModeReplace, @ptrCast(&icon), @intCast(icon.len));
+            }
+        }
         self.setTitle(title);
 
         // 自动重复：让重复走 KeyPress（与 Win32 的 repeat 位语义一致），而不是 Press/Release 成对
