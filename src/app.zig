@@ -23,7 +23,12 @@ const midi = @import("midi.zig");
 // （Linux 的 ma_device/ma_context 内嵌 pulse/alsa/jack 状态 → sizeof 比 Windows 大 464 字节），
 // 所以用同一份绑定会在跨平台时**越界写**。两份都由 `zig translate-c` 生成并入库。
 const builtin = @import("builtin");
-const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @import("c/miniaudio_linux.zig");
+const ma = if (builtin.os.tag == .windows)
+    @import("c/miniaudio_win.zig")
+else if (builtin.os.tag == .macos)
+    @import("c/miniaudio_macos.zig")
+else
+    @import("c/miniaudio_linux.zig");
 const eq = @import("eq.zig");
 const fx = @import("effects.zig");
 const plugin_db = @import("plugin_db.zig");
@@ -553,7 +558,10 @@ const PathParts = struct {
 
 fn pathCompEql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
-    if (builtin.os.tag == .windows) {
+    // Windows 文件系统大小写不敏感；其它平台只对 Windows 盘符（"C:"）忽略大小写——
+    // 存档里的历史路径可能来自 Windows，再拷到 macOS/Linux，盘符本身仍应匹配。
+    const drive = a.len == 2 and a[1] == ':';
+    if (builtin.os.tag == .windows or drive) {
         for (a, b) |x, y| if (std.ascii.toUpper(x) != std.ascii.toUpper(y)) return false;
         return true;
     }

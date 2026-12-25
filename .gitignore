@@ -9,3 +9,4 @@ fonts/
 *.pdb
 nul
 sawdust-crash.log
+.DS_Store

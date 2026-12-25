@@ -10,12 +10,15 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const win_cc = @import("win_abi.zig").win_cc;
 const types = @import("window_types.zig");
 
 pub const Window = if (builtin.os.tag == .windows)
     WindowsWindow
 else if (builtin.os.tag == .linux)
     @import("window_x11.zig").X11Window
+else if (builtin.os.tag == .macos)
+    @import("window_macos.zig").MacWindow
 else
     UnsupportedWindow;
 
@@ -488,7 +491,7 @@ const WindowsWindow = struct {
         _ = SetFocus(hwnd);
     }
 
-    fn wndProc(hwnd: ?*anyopaque, msg: u32, wparam: usize, lparam: isize) callconv(.winapi) isize {
+    fn wndProc(hwnd: ?*anyopaque, msg: u32, wparam: usize, lparam: isize) callconv(win_cc) isize {
         const userdata = GetWindowLongPtrW(@ptrCast(hwnd), GWLP_USERDATA);
         const self: ?*WindowsWindow = if (userdata != 0) @ptrFromInt(@as(usize, @intCast(userdata))) else null;
 
@@ -698,7 +701,7 @@ const WindowsWindow = struct {
 const WNDCLASSEXW = extern struct {
     cbSize: u32,
     style: u32,
-    lpfnWndProc: *const fn (?*anyopaque, u32, usize, isize) callconv(.winapi) isize,
+    lpfnWndProc: *const fn (?*anyopaque, u32, usize, isize) callconv(win_cc) isize,
     cbClsExtra: i32 = 0,
     cbWndExtra: i32 = 0,
     hInstance: ?*anyopaque,
@@ -793,70 +796,70 @@ const BI_RGB: u32 = 0;
 const SRCCOPY: u32 = 0x00CC0020;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -4))));
 
-extern "kernel32" fn GetModuleHandleW(?[*:0]const u16) callconv(.winapi) ?*anyopaque;
-extern "shell32" fn DragAcceptFiles(hwnd: ?*anyopaque, accept: i32) callconv(.winapi) void;
-extern "shell32" fn DragQueryFileW(hdrop: ?*anyopaque, ifile: u32, lpsz: ?[*]u16, cch: u32) callconv(.winapi) u32;
-extern "shell32" fn DragFinish(hdrop: ?*anyopaque) callconv(.winapi) void;
-extern "shell32" fn DragQueryPoint(hdrop: ?*anyopaque, pt: *POINT) callconv(.winapi) i32;
-extern "user32" fn OpenClipboard(hwnd: ?*anyopaque) callconv(.winapi) i32;
-extern "user32" fn CloseClipboard() callconv(.winapi) i32;
-extern "user32" fn GetClipboardData(format: u32) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn GlobalLock(h: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn GlobalUnlock(h: ?*anyopaque) callconv(.winapi) i32;
-extern "kernel32" fn GlobalAlloc(flags: u32, bytes: usize) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn GlobalFree(h: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn EmptyClipboard() callconv(.winapi) i32;
-extern "user32" fn SetClipboardData(format: u32, mem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "shell32" fn ShellExecuteA(?*anyopaque, [*:0]const u8, [*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, i32) callconv(.winapi) ?*anyopaque;
-extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(.winapi) u16;
-extern "user32" fn UnregisterClassW([*:0]const u16, ?*anyopaque) callconv(.winapi) i32;
-extern "user32" fn CreateWindowExW(u32, [*:0]const u16, [*:0]const u16, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn DestroyWindow(*anyopaque) callconv(.winapi) i32;
-extern "user32" fn DefWindowProcW(*anyopaque, u32, usize, isize) callconv(.winapi) isize;
-extern "user32" fn GetDC(?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn ReleaseDC(?*anyopaque, *anyopaque) callconv(.winapi) i32;
-extern "user32" fn PeekMessageW(*MSG, ?*anyopaque, u32, u32, u32) callconv(.winapi) i32;
-extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) i32;
-extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) isize;
-extern "user32" fn AdjustWindowRectEx(*RECT, u32, i32, u32) callconv(.winapi) i32;
-extern "user32" fn LoadCursorW(?*anyopaque, ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn SetCursor(?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn SetClassLongPtrW(*anyopaque, i32, isize) callconv(.winapi) isize;
-extern "user32" fn SetWindowLongPtrW(*anyopaque, i32, isize) callconv(.winapi) isize;
-extern "user32" fn GetWindowLongPtrW(*anyopaque, i32) callconv(.winapi) isize;
-extern "user32" fn SetWindowTextW(?*anyopaque, [*:0]const u16) callconv(.winapi) i32;
-extern "user32" fn ScreenToClient(*anyopaque, *POINT) callconv(.winapi) i32;
-extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
-extern "user32" fn ClientToScreen(?*anyopaque, *POINT) callconv(.winapi) i32;
-extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
-extern "user32" fn CreateCursor(?*anyopaque, i32, i32, i32, i32, *const anyopaque, *const anyopaque) ?*anyopaque;
-extern "user32" fn DestroyCursor(*anyopaque) callconv(.winapi) i32;
-extern "user32" fn SetCapture(*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
-extern "user32" fn SetFocus(hwnd: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetModuleHandleW(?[*:0]const u16) callconv(win_cc) ?*anyopaque;
+extern "shell32" fn DragAcceptFiles(hwnd: ?*anyopaque, accept: i32) callconv(win_cc) void;
+extern "shell32" fn DragQueryFileW(hdrop: ?*anyopaque, ifile: u32, lpsz: ?[*]u16, cch: u32) callconv(win_cc) u32;
+extern "shell32" fn DragFinish(hdrop: ?*anyopaque) callconv(win_cc) void;
+extern "shell32" fn DragQueryPoint(hdrop: ?*anyopaque, pt: *POINT) callconv(win_cc) i32;
+extern "user32" fn OpenClipboard(hwnd: ?*anyopaque) callconv(win_cc) i32;
+extern "user32" fn CloseClipboard() callconv(win_cc) i32;
+extern "user32" fn GetClipboardData(format: u32) callconv(win_cc) ?*anyopaque;
+extern "kernel32" fn GlobalLock(h: ?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "kernel32" fn GlobalUnlock(h: ?*anyopaque) callconv(win_cc) i32;
+extern "kernel32" fn GlobalAlloc(flags: u32, bytes: usize) callconv(win_cc) ?*anyopaque;
+extern "kernel32" fn GlobalFree(h: ?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn EmptyClipboard() callconv(win_cc) i32;
+extern "user32" fn SetClipboardData(format: u32, mem: ?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "shell32" fn ShellExecuteA(?*anyopaque, [*:0]const u8, [*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, i32) callconv(win_cc) ?*anyopaque;
+extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(win_cc) u16;
+extern "user32" fn UnregisterClassW([*:0]const u16, ?*anyopaque) callconv(win_cc) i32;
+extern "user32" fn CreateWindowExW(u32, [*:0]const u16, [*:0]const u16, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn DestroyWindow(*anyopaque) callconv(win_cc) i32;
+extern "user32" fn DefWindowProcW(*anyopaque, u32, usize, isize) callconv(win_cc) isize;
+extern "user32" fn GetDC(?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn ReleaseDC(?*anyopaque, *anyopaque) callconv(win_cc) i32;
+extern "user32" fn PeekMessageW(*MSG, ?*anyopaque, u32, u32, u32) callconv(win_cc) i32;
+extern "user32" fn TranslateMessage(*const MSG) callconv(win_cc) i32;
+extern "user32" fn DispatchMessageW(*const MSG) callconv(win_cc) isize;
+extern "user32" fn AdjustWindowRectEx(*RECT, u32, i32, u32) callconv(win_cc) i32;
+extern "user32" fn LoadCursorW(?*anyopaque, ?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn SetCursor(?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn SetClassLongPtrW(*anyopaque, i32, isize) callconv(win_cc) isize;
+extern "user32" fn SetWindowLongPtrW(*anyopaque, i32, isize) callconv(win_cc) isize;
+extern "user32" fn GetWindowLongPtrW(*anyopaque, i32) callconv(win_cc) isize;
+extern "user32" fn SetWindowTextW(?*anyopaque, [*:0]const u16) callconv(win_cc) i32;
+extern "user32" fn ScreenToClient(*anyopaque, *POINT) callconv(win_cc) i32;
+extern "user32" fn GetKeyState(i32) callconv(win_cc) i16;
+extern "user32" fn ClientToScreen(?*anyopaque, *POINT) callconv(win_cc) i32;
+extern "user32" fn SetCursorPos(i32, i32) callconv(win_cc) i32;
+extern "user32" fn CreateCursor(?*anyopaque, i32, i32, i32, i32, *const anyopaque, *const anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn DestroyCursor(*anyopaque) callconv(win_cc) i32;
+extern "user32" fn SetCapture(*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn ReleaseCapture() callconv(win_cc) i32;
+extern "user32" fn SetFocus(hwnd: ?*anyopaque) callconv(win_cc) ?*anyopaque;
 /// 当前线程的键盘焦点窗口（焦点在别的线程/进程时返回 null → 当作“不在主窗口”）
-extern "user32" fn GetFocus() callconv(.winapi) ?*anyopaque;
-extern "user32" fn SetProcessDpiAwarenessContext(?*anyopaque) callconv(.winapi) i32;
+extern "user32" fn GetFocus() callconv(win_cc) ?*anyopaque;
+extern "user32" fn SetProcessDpiAwarenessContext(?*anyopaque) callconv(win_cc) i32;
 /// DPI 查询：`GetDpiForWindow`（Win10 1607+）—— Win32 把"系统 DLL 里存在"的导出全部声明为 extern，
 /// 老系统上调用会失败，但**运行时只会在有窗口的 Win10+ 上被调用**；取到 0 → 退回 1.0。
-extern "user32" fn GetDpiForWindow(hwnd: ?*anyopaque) callconv(.winapi) u32;
-extern "user32" fn SetWindowPos(hwnd: ?*anyopaque, after: ?*anyopaque, x: i32, y: i32, cx: i32, cy: i32, flags: u32) callconv(.winapi) i32;
+extern "user32" fn GetDpiForWindow(hwnd: ?*anyopaque) callconv(win_cc) u32;
+extern "user32" fn SetWindowPos(hwnd: ?*anyopaque, after: ?*anyopaque, x: i32, y: i32, cx: i32, cy: i32, flags: u32) callconv(win_cc) i32;
 // winmm：提升系统计时器精度（默认 15.6ms 粒度会把 sleep(8ms) 拉成 ~15.6ms）
-extern "winmm" fn timeBeginPeriod(uPeriod: u32) callconv(.winapi) u32;
-extern "winmm" fn timeEndPeriod(uPeriod: u32) callconv(.winapi) u32;
-extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
-extern "gdi32" fn CreateCompatibleDC(?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "gdi32" fn DeleteDC(*anyopaque) callconv(.winapi) i32;
-extern "gdi32" fn CreateDIBSection(?*anyopaque, *const BITMAPINFO, u32, *?*anyopaque, ?*anyopaque, u32) callconv(.winapi) ?*anyopaque;
-extern "gdi32" fn SelectObject(*anyopaque, *anyopaque) callconv(.winapi) ?*anyopaque;
-extern "gdi32" fn DeleteObject(*anyopaque) callconv(.winapi) i32;
-extern "gdi32" fn BitBlt(*anyopaque, i32, i32, i32, i32, *anyopaque, i32, i32, u32) callconv(.winapi) i32;
-extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?*anyopaque;
-extern "gdi32" fn CombineRgn(?*anyopaque, ?*anyopaque, ?*anyopaque, i32) callconv(.winapi) i32;
-extern "gdi32" fn SelectClipRgn(?*anyopaque, ?*anyopaque) callconv(.winapi) i32;
-extern "gdi32" fn OffsetRgn(?*anyopaque, i32, i32) callconv(.winapi) i32;
-extern "user32" fn GetWindowRgn(?*anyopaque, ?*anyopaque) callconv(.winapi) i32;
-extern "user32" fn IsIconic(hwnd: ?*anyopaque) callconv(.winapi) i32;
+extern "winmm" fn timeBeginPeriod(uPeriod: u32) callconv(win_cc) u32;
+extern "winmm" fn timeEndPeriod(uPeriod: u32) callconv(win_cc) u32;
+extern "user32" fn GetSystemMetrics(i32) callconv(win_cc) i32;
+extern "gdi32" fn CreateCompatibleDC(?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "gdi32" fn DeleteDC(*anyopaque) callconv(win_cc) i32;
+extern "gdi32" fn CreateDIBSection(?*anyopaque, *const BITMAPINFO, u32, *?*anyopaque, ?*anyopaque, u32) callconv(win_cc) ?*anyopaque;
+extern "gdi32" fn SelectObject(*anyopaque, *anyopaque) callconv(win_cc) ?*anyopaque;
+extern "gdi32" fn DeleteObject(*anyopaque) callconv(win_cc) i32;
+extern "gdi32" fn BitBlt(*anyopaque, i32, i32, i32, i32, *anyopaque, i32, i32, u32) callconv(win_cc) i32;
+extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(win_cc) ?*anyopaque;
+extern "gdi32" fn CombineRgn(?*anyopaque, ?*anyopaque, ?*anyopaque, i32) callconv(win_cc) i32;
+extern "gdi32" fn SelectClipRgn(?*anyopaque, ?*anyopaque) callconv(win_cc) i32;
+extern "gdi32" fn OffsetRgn(?*anyopaque, i32, i32) callconv(win_cc) i32;
+extern "user32" fn GetWindowRgn(?*anyopaque, ?*anyopaque) callconv(win_cc) i32;
+extern "user32" fn IsIconic(hwnd: ?*anyopaque) callconv(win_cc) i32;
 
 /// `CombineRgn` 模式：第一个区域减去第二个
 const RGN_DIFF: i32 = 4;

@@ -43,7 +43,12 @@ const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
 // （Linux 的 ma_device/ma_context 内嵌 pulse/alsa/jack 状态 → sizeof 比 Windows 大 464 字节），
 // 所以用同一份绑定会在跨平台时**越界写**。两份都由 `zig translate-c` 生成并入库。
 const builtin = @import("builtin");
-const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @import("c/miniaudio_linux.zig");
+const ma = if (builtin.os.tag == .windows)
+    @import("c/miniaudio_win.zig")
+else if (builtin.os.tag == .macos)
+    @import("c/miniaudio_macos.zig")
+else
+    @import("c/miniaudio_linux.zig");
 const audio_pref = @import("audio_pref.zig");
 
 /// 每乐器每个分段发送给 VSTi 的事件上限（超出的丢弃；宁可丢事件也不分配）

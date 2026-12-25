@@ -41,6 +41,7 @@ const view_vst_auto = @import("view_vst_auto.zig");
 const view_wave = @import("view_wave.zig");
 const view_missing = @import("view_missing.zig");
 const view_settings = @import("view_settings.zig");
+const macos_menu = if (builtin.os.tag == .macos) @import("macos_menu.zig") else struct {};
 const font_info = @import("font_info.zig");
 const audio_pref = @import("audio_pref.zig");
 const view_plugins = @import("view_plugins.zig");
@@ -60,6 +61,7 @@ const file_picker = @import("file_picker.zig"); // 内置文件选择器（B 方
 const folder_pick = @import("folder_pick.zig"); // Windows 选目录（异步：STA 线程 + 每帧轮询）
 const text_edit = @import("text_edit.zig"); // 文本编辑公共部分（选择器 / 重命名输入框共用）
 const builtin = @import("builtin");
+const win_cc = @import("win_abi.zig").win_cc;
 
 // ⚠️ 临时脚手架：Linux 实验构建下把 Win32 符号补成空实现（VST/扫描/子进程仍未移植）。
 // 细节与"真正的修法"见 `port_win_shims.zig` 顶部注释；VST 移植（P3）时删掉本块。
@@ -226,6 +228,38 @@ pub fn main(init: std.process.Init) !u8 {
     var last_input_ns: i64 = 0;
     // 上一帧是否在文本输入（用于检测“刚打开输入框”这个边沿）
     var prev_text_input_active: bool = false;
+
+    // macOS 原生菜单栏动作：文件类复用帧末 `pending_file_action`；
+    // 偏好设置打开 Sawdust 自带设置页（与 Windows/Linux 一致）；工具/帮助直接操作 UI 状态。
+    if (comptime builtin.os.tag == .macos) {
+        const SysMenu = struct {
+            fn onMenu(ctx: ?*anyopaque, act: macos_menu.MenuAction) void {
+                const a: *App = @ptrCast(@alignCast(ctx.?));
+                switch (act) {
+                    .new_project => a.pending_file_action = .new,
+                    .open_project => a.pending_file_action = .open,
+                    .save_project => a.pending_file_action = .save,
+                    .save_as_project => a.pending_file_action = .save_as,
+                    .import_midi => a.pending_file_action = .import_midi,
+                    .export_midi => a.pending_file_action = .export_midi,
+                    .export_audio => a.pending_file_action = .export_wav,
+                    .preferences => {
+                        a.settings_win.open = true;
+                        // 打开设置页时重新枚举播放设备：运行中新插/拔的设备立刻反映到列表
+                        a.engine.refreshPlaybackDevices();
+                        a.bringToFront(&a.settings_win.z);
+                    },
+                    .tools_all_plugins => {
+                        a.plugin_mgr.open = true;
+                        a.bringToFront(&a.plugin_mgr.z);
+                    },
+                    .help_shortcuts => a.openHelp(.shortcuts),
+                    .help_about => a.openHelp(.about),
+                }
+            }
+        };
+        macos_menu.setSink(@ptrCast(&app), SysMenu.onMenu);
+    }
 
     while (true) {
         // ── 自适应空转帧率 ──
@@ -1112,8 +1146,11 @@ pub fn main(init: std.process.Init) !u8 {
             drawApp(&ui, &app, ui.renderer.logicalWidth(), ui.renderer.logicalHeight(), frame_start_ns);
             // 文件菜单：在 UI 之后、endFrame **之前**（endFrame 会清 mouse_pressed——
             // 放在之后则菜单永远收不到点击，实测“点菜单没反应”）
-            if (app.file_menu_open) drawFileMenu(&ui, &app);
-            if (app.help_menu_open) drawHelpMenu(&ui, &app);
+            // macOS：这两套自绘下拉已迁至系统菜单栏，不参与绘制/命中
+            if (comptime builtin.os.tag != .macos) {
+                if (app.file_menu_open) drawFileMenu(&ui, &app);
+                if (app.help_menu_open) drawHelpMenu(&ui, &app);
+            }
             // 样式右键菜单：同上（浮动窗口之后，否则会被盖住）
             if (app.panels.ctx_pattern != null) view_panels.drawPatternCtxMenu(&ui, &app);
             if (app.panels.ctx_audio_style != null) view_panels.drawAudioStyleCtxMenu(&ui, &app);
@@ -1448,14 +1485,19 @@ const text_input_h: i32 = 22;
 
 const preset_mod = @import("preset.zig");
 
-extern "kernel32" fn GetModuleFileNameW(hModule: ?*anyopaque, lpFilename: [*]u16, nSize: u32) callconv(.winapi) u32;
+extern "kernel32" fn GetModuleFileNameW(hModule: ?*anyopaque, lpFilename: [*]u16, nSize: u32) callconv(win_cc) u32;
 
 /// 可执行文件所在目录（UTF-8 写入 `buf`；失败返回 ""）。
 /// 用于定位便携数据目录 `<exe>/data`（见 `preset.resolveDataRoot`）。
 fn exeDir(allocator: std.mem.Allocator, io: std.Io, buf: []u8) []const u8 {
-    // **非 Windows：读 `/proc/self/exe`**（否则返回 "."，导致 `<exe>/data`、`<exe>/fonts`
-    // 退化成 CWD 相对——「单 exe 便携」就失效了）。
-    if (comptime builtin.os.tag != .windows) {
+    // **非 Windows**：Linux 读 `/proc/self/exe`；macOS 用 `executablePath`（后者在
+    // macOS 上走 `_NSGetExecutablePath`）。否则返回 "."，导致 `<exe>/data`、`<exe>/fonts`
+    // 退化成 CWD 相对——「单 exe 便携」就失效了。
+    if (comptime builtin.os.tag == .macos) {
+        const n = std.process.executablePath(io, buf) catch return ".";
+        const dir = std.fs.path.dirname(buf[0..n]) orelse return ".";
+        return dir;
+    } else if (comptime builtin.os.tag != .windows) {
         const n = std.Io.Dir.readLinkAbsolute(io, "/proc/self/exe", buf) catch return ".";
         const dir = std.fs.path.dirname(buf[0..n]) orelse return ".";
         return dir;
@@ -1641,9 +1683,11 @@ fn scanWorkerExitCode(pm: *@import("app.zig").PluginMgrWindow) ?u32 {
         const id = ch.id orelse return null;
         const pid: i32 = @intCast(id);
         var status: i32 = 0;
-        // 非阻塞回收：0 = 还在跑；== pid = 已退出
-        const r = std.os.linux.waitpid(pid, &status, std.os.linux.W.NOHANG);
-        if (r != @as(usize, @bitCast(@as(isize, pid)))) return null;
+        // 非阻塞回收：0 = 还在跑；== pid = 已退出。
+        // 用 std.c.waitpid（跨平台：Linux/macOS/BSD 都有），不用 std.os.linux 硬编码。
+        const r = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (r < 0) ch.id = null; // ECHILD 等错误：别留着可能已被复用的 pid 给 kill
+        if (r != pid) return null;
         ch.id = null; // 已回收：`wait`/`kill` 不能再调
         const st: u32 = @bitCast(status);
         const exited_normally = (st & 0x7f) == 0;
@@ -3199,7 +3243,12 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
     // 工具栏顺序（用户拍板）：文件 选项 帮助 插件 乐器 混音台——
     // 菜单数组维持原下标（`i` 参与动作分派），按**绘制序列**遍历：
     // 255 = 帮助（**带下拉：快捷键 / 关于**）、254 = 插件按钮（插在菜单之间的非菜单项）
-    const seq = [_]usize{ 0, 1, 255, 254, 2, 3 };
+    // macOS：前四项迁至系统菜单栏（文件 / 设置… / 帮助 / 工具→所有插件），
+    // 顶栏只保留「乐器」「混音台」，后续控件随 x 自然左移填补空位。
+    const seq: []const usize = if (comptime builtin.os.tag == .macos)
+        &.{ 2, 3 }
+    else
+        &.{ 0, 1, 255, 254, 2, 3 };
     for (seq) |si| {
         if (si == 255) {
             // “帮助 ▾”下拉菜单（快捷键 / 关于）——与“文件”同一套展开/关闭逻辑
@@ -3946,7 +3995,8 @@ fn ensureEditor(app: *App, pl: *vst_host.Plugin) void {
     if (pl.view == null and !pl.editor_no_ui and pl.editor_fail_wait == 0) {
         // Linux：**独立顶层窗口**（parent = null）。不嵌进主窗口 → 不存在"插件盖住自绘 UI"，
         // 因此不需要任何裁切/镜像（那套会在拖动时闪）。
-        const parent: ?*anyopaque = if (comptime builtin.os.tag == .linux) null else app.main_hwnd;
+        // Linux/macOS：**独立顶层窗口**（parent = null）。不嵌进主窗口 → 不存在"插件盖住自绘 UI"。
+        const parent: ?*anyopaque = if (comptime builtin.os.tag == .windows) app.main_hwnd else null;
         if (pl.openEditor(parent) == .failed) pl.editor_fail_wait = 120;
     }
 }
@@ -4118,7 +4168,7 @@ fn syncPluginEditors(app: *App, ui: *Ui, fw: i32, fh: i32) void {
     //    这里只提前建好编辑器（按钮需要 `view != null` 才显示）并与模态抢输入。
     if (instr_pl) |pl| {
         ensureEditor(app, pl);
-        if (comptime builtin.os.tag == .linux) {
+        if (comptime builtin.os.tag != .windows) {
             pl.setEditorEnabled(app.modal == null and ui.overlay_n == 0);
         } else if (pl.view != null) {
             syncEmbeddedEditor(app, ui, pl, &app.synth_win, vst_panel_title_h, .synth, fw, fh);
@@ -4128,7 +4178,7 @@ fn syncPluginEditors(app: *App, ui: *Ui, fw: i32, fh: i32) void {
     // 3) 效果面板（保留顶部控制行：启用开关）
     if (fx_pl) |pl| {
         ensureEditor(app, pl);
-        if (comptime builtin.os.tag == .linux) {
+        if (comptime builtin.os.tag != .windows) {
             pl.setEditorEnabled(app.modal == null and ui.overlay_n == 0);
         } else if (pl.view != null) {
             syncEmbeddedEditor(app, ui, pl, &app.effect_win, vst_fx_chrome_h, .effect, fw, fh);
@@ -4369,6 +4419,7 @@ fn handlePick(
 
     const req = app.takePick() orelse return;
 
+    // Linux 用内置自绘选择器（系统 kdialog/zenity 已停用）。
     if (comptime builtin.os.tag == .linux) {
         picker.* = file_picker.begin(app.allocator, req) catch {
             app.setToast("无法打开文件选择器");
@@ -4377,19 +4428,30 @@ fn handlePick(
         return;
     }
 
-    // **选目录：异步（不阻塞主循环）**——见 `src/folder_pick.zig` 顶部的两条实测原因
+    // **选目录**：
+    // - macOS：原生 NSOpenPanel（同步 runModal）
+    // - Windows：异步 folder_pick（专用 STA 线程 + 每帧轮询，避免 MTA 死锁）
     if (req.kind == .folder) {
-        if (folder_pick.Job.start(app.allocator, win.hwnd, req.title)) |job| {
+        if (comptime builtin.os.tag == .macos) {
+            const picked_dir = filedialog.openFolder(app.allocator, req.title) catch null;
+            const dir = picked_dir orelse {
+                app.setToast(req.cancelText());
+                return;
+            };
+            defer app.allocator.free(dir);
+            dispatchPick(app, io, req.use_, dir);
+        } else if (folder_pick.Job.start(app.allocator, win.hwnd, req.title)) |job| {
             pending.* = .{ .job = job, .use_ = req.use_ };
         } else app.setToast("无法打开文件夹选择框");
         return;
     }
 
-    // open / save：系统对话框。⚠️ 同步调用 → 阻塞 UI（已知问题，见 docs/file-dialogs.md §13）
+    // open / save：系统对话框（macOS = NSOpenPanel/NSSavePanel，Windows = comdlg32）。
+    // ⚠️ 同步调用 → 阻塞 UI（已知问题，见 docs/file-dialogs.md §13）
     const picked: ?[]u8 = switch (req.kind) {
         .open => filedialog.open(app.allocator, win.hwnd, req.title, req.filter) catch null,
         .save => filedialog.save(app.allocator, win.hwnd, req.title, req.default_name, req.filter) catch null,
-        .folder => unreachable, // 上面已分流（异步）
+        .folder => unreachable, // 上面已分流
     };
     const path = picked orelse {
         if (filedialog.supported()) app.setToast(req.cancelText());
@@ -4676,10 +4738,10 @@ extern "kernel32" fn CreateProcessW(
     lpCurrentDirectory: ?[*:0]const u16,
     lpStartupInfo: *STARTUPINFOW,
     lpProcessInformation: *PROCESS_INFORMATION,
-) callconv(.winapi) i32;
-extern "kernel32" fn GetExitCodeProcess(*anyopaque, *u32) callconv(.winapi) i32;
-extern "kernel32" fn TerminateProcess(*anyopaque, u32) callconv(.winapi) i32;
-extern "kernel32" fn CloseHandle(*anyopaque) callconv(.winapi) i32;
+) callconv(win_cc) i32;
+extern "kernel32" fn GetExitCodeProcess(*anyopaque, *u32) callconv(win_cc) i32;
+extern "kernel32" fn TerminateProcess(*anyopaque, u32) callconv(win_cc) i32;
+extern "kernel32" fn CloseHandle(*anyopaque) callconv(win_cc) i32;
 
 fn appendUtf16(list: *std.ArrayListUnmanaged(u16), alloc: std.mem.Allocator, s: []const u8) !void {
     if (s.len == 0) return;
@@ -6163,7 +6225,8 @@ fn loadFontRaw(allocator: std.mem.Allocator, io: std.Io, preferred: []const u8) 
         if (useFont(allocator, io, preferred)) |f| return f else |_| {}
     }
 
-    // 1) 系统已装字体：Windows 优先微软雅黑；Linux 优先文泉驿微米黑/Noto CJK
+    // 1) 系统已装字体：Windows 优先微软雅黑；macOS 优先苹方/冬青黑体（都含中文）；
+    //    Linux 优先文泉驿微米黑/Noto CJK
     if (comptime builtin.os.tag == .windows) {
         const names = [_][]const u8{ "msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "tahoma.ttf", "arial.ttf" };
         if (envValue("WINDIR")) |windir| {
@@ -6174,6 +6237,20 @@ fn loadFontRaw(allocator: std.mem.Allocator, io: std.Io, preferred: []const u8) 
                     return useFont(allocator, io, p);
                 } else |_| {}
             }
+        }
+    } else if (comptime builtin.os.tag == .macos) {
+        // macOS 系统字体（绝对路径；含中文字形，UI 里中文标签才不会缺字）
+        const names = [_][]const u8{
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        };
+        for (names) |p| {
+            if (std.Io.Dir.cwd().access(io, p, .{})) |_| {
+                return useFont(allocator, io, p);
+            } else |_| {}
         }
     } else {
         const abs = [_][]const u8{
@@ -6241,6 +6318,26 @@ fn loadFontRaw(allocator: std.mem.Allocator, io: std.Io, preferred: []const u8) 
                     }
                 }
             }
+        } else if (comptime builtin.os.tag == .macos) {
+            const roots = [_][]const u8{
+                "/System/Library/Fonts",
+                "/System/Library/Fonts/Supplemental",
+                "/Library/Fonts",
+            };
+            for (roots) |r| {
+                if (findFontInDir(io, r, 1, &fbuf)) |p| {
+                    return useFont(allocator, io, p);
+                }
+            }
+            if (envValue("HOME")) |home| {
+                var dbuf: [1024]u8 = undefined;
+                const dir = std.fmt.bufPrint(&dbuf, "{s}/Library/Fonts", .{home}) catch "";
+                if (dir.len > 0) {
+                    if (findFontInDir(io, dir, 1, &fbuf)) |p| {
+                        return useFont(allocator, io, p);
+                    }
+                }
+            }
         } else {
             const roots = [_][]const u8{ "/usr/share/fonts", "/usr/local/share/fonts" };
             for (roots) |r| {
@@ -6292,6 +6389,7 @@ test {
     _ = @import("view_mixer.zig");
     _ = @import("view_panels.zig");
     _ = @import("view_drumkit.zig");
+    _ = @import("view_help.zig");
     _ = @import("vst_scan.zig");
     _ = @import("sched_stress.zig");
     _ = @import("snapshot.zig"); // A1：Pull 快照与 gatherRange 的逐事件对拍

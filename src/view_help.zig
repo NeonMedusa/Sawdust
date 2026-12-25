@@ -1,8 +1,10 @@
-//! 帮助窗口：两页共用同一个浮窗（工具栏「帮助 ▾」下拉里选）——
+//! 帮助窗口：两页共用同一个浮窗（工具栏「帮助 ▾」下拉 / macOS 系统菜单栏「帮助」里选）——
 //! `.shortcuts` 基本操作速查、`.about` 关于（许可与第三方组件）。
-//! 快捷键文案以**实际键位**为准——改动快捷键时记得同步这里。
+//! 快捷键文案以**实际键位**为准——改动快捷键时记得同步这里；macOS 显示层自动把
+//! Ctrl / Alt / Shift 换成 command  / option  / shift （见 `keyLabel`）。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Ui = @import("ui.zig").Ui;
 const app_mod = @import("app.zig");
 const App = app_mod.App;
@@ -119,9 +121,42 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     return util.inRect(ui.mouse_x, ui.mouse_y, x, y, ww, hh);
 }
 
+/// macOS 上把快捷键文案里的 Ctrl / Alt / Shift 换成 Mac 键位符号（command  / option  / shift ）。
+/// macOS 窗口后端把 Cmd 映射成上层 ctrl、Option 映射成上层 alt，所以文案与实际键位一致；
+/// 仅改显示、不改按键行为。每个替换都变短（"Ctrl" 4→"command " 3、"Alt" 3→"option " 3、
+/// "Shift" 5→"shift " 3），输出字节数不会超过输入，`out.len >= s.len` 即可安全写入。
+fn keyLabel(s: []const u8, out: []u8) []const u8 {
+    if (comptime builtin.os.tag != .macos) return s;
+    std.debug.assert(out.len >= s.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (std.mem.startsWith(u8, s[i..], "Ctrl")) {
+            @memcpy(out[n..][0.."command ".len], "command ");
+            n += "command ".len;
+            i += "Ctrl".len;
+        } else if (std.mem.startsWith(u8, s[i..], "Alt")) {
+            @memcpy(out[n..][0.."option ".len], "option ");
+            n += "option ".len;
+            i += "Alt".len;
+        } else if (std.mem.startsWith(u8, s[i..], "Shift")) {
+            @memcpy(out[n..][0.."shift ".len], "shift ");
+            n += "shift ".len;
+            i += "Shift".len;
+        } else {
+            out[n] = s[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    return out[0..n];
+}
+
 /// 快捷键页：两列（键位 / 说明），节标题用强调色。返回布局后的 `yy`
 fn drawShortcuts(ui: *Ui, x: i32, yy_in: i32, ww: i32) i32 {
     var yy = yy_in;
+    var key_buf: [256]u8 = undefined;
+    var desc_buf: [256]u8 = undefined;
     for (&rows) |r| {
         if (r.sec) {
             yy += 6;
@@ -130,11 +165,28 @@ fn drawShortcuts(ui: *Ui, x: i32, yy_in: i32, ww: i32) i32 {
             ui.renderer.hline(x + 12, yy - 5, ww - 24, ui.theme.panel_border);
             continue;
         }
-        ui.label(r.key, x + 20, yy, ui.theme.text);
-        ui.label(r.desc, x + 20 + key_w, yy, ui.theme.text_dim);
+        ui.label(keyLabel(r.key, &key_buf), x + 20, yy, ui.theme.text);
+        ui.label(keyLabel(r.desc, &desc_buf), x + 20 + key_w, yy, ui.theme.text_dim);
         yy += row_h;
     }
     return yy;
+}
+
+test "view_help: 快捷键文案按平台映射（macOS = command /option /shift ，其余原样）" {
+    var kbuf: [256]u8 = undefined;
+    var dbuf: [256]u8 = undefined;
+    const key = "Ctrl + Alt + Z";
+    const desc = "音符或片段左 / 右移动一小节（Ctrl）/ 网格（Shift）";
+    const got_key = keyLabel(key, &kbuf);
+    const got_desc = keyLabel(desc, &dbuf);
+    if (comptime builtin.os.tag == .macos) {
+        try std.testing.expectEqualStrings("command  + option  + Z", got_key);
+        try std.testing.expect(std.mem.indexOf(u8, got_desc, "（command ）") != null);
+        try std.testing.expect(std.mem.indexOf(u8, got_desc, "（shift ）") != null);
+    } else {
+        try std.testing.expectEqualStrings(key, got_key);
+        try std.testing.expectEqualStrings(desc, got_desc);
+    }
 }
 
 /// 「关于」表的列宽：按整块实测最大值（名字与协议挨得近，不用固定魔法数）
