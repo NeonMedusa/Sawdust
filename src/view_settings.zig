@@ -292,12 +292,21 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         const dd_h: i32 = 24;
         const dd_x = x + 14;
         const dd_y = yy + 16;
-        const dd_w: i32 = @min(@max(140, ww - 28), 220);
+        const dd_w: i32 = @min(@max(140, ww - 28), 260);
         sw.audio_backend_menu_anchor = .{ dd_x, dd_y, dd_w, dd_h };
         const hov = util.hitUI(ui, dd_x, dd_y, dd_w, dd_h);
         ui.renderer.fillRect(dd_x, dd_y, dd_w, dd_h, if (hov) ui.theme.item_hover else ui.theme.slider_track);
         ui.renderer.strokeRect(dd_x, dd_y, dd_w, dd_h, ui.theme.panel_border);
-        ui.labelClipped(audio_pref.displayLabel(d.audio_backend), dd_x + 8, dd_y + 5, dd_w - 28, ui.theme.text);
+        var be_buf: [96]u8 = undefined;
+        const be_base = audio_pref.displayLabel(d.audio_backend);
+        const be_actual = app.engine.activeBackendName();
+        const be_label: []const u8 = if (d.audio_backend == .auto and be_actual.len > 0)
+            std.fmt.bufPrint(&be_buf, "自动（当前：{s}）", .{be_actual}) catch be_base
+        else if (d.audio_backend != .auto and !app.engine.backendAvailable(d.audio_backend))
+            std.fmt.bufPrint(&be_buf, "{s}（不可用）", .{be_base}) catch be_base
+        else
+            be_base;
+        ui.labelClipped(be_label, dd_x + 8, dd_y + 5, dd_w - 28, ui.theme.text);
         util.menuArrow(ui, dd_x + dd_w - 14, dd_y + 7, ui.theme.text);
         if (hov and ui.mouse_pressed) {
             sw.audio_backend_menu_open = !sw.audio_backend_menu_open;
@@ -398,12 +407,25 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
 
     // 底部：只有后端**已生效**才说“重启后生效”（草案未提交时什么也不写）
     if (audio_pref.saved) {
-        ui.label("已保存，后端切换重启后生效", x + 14, yy, ui.theme.text);
+        var cb: [384]u8 = undefined;
+        const actual = app.engine.activeBackendName();
+        if (actual.len > 0) {
+            ui.label(std.fmt.bufPrint(&cb, "已保存，后端切换重启后生效（当前实际：{s}）", .{actual}) catch "已保存，后端切换重启后生效", x + 14, yy, ui.theme.text);
+        } else {
+            ui.label("已保存，后端切换重启后生效", x + 14, yy, ui.theme.text);
+        }
     } else {
-        var cb: [320]u8 = undefined;
+        var cb: [384]u8 = undefined;
         const selection = audio_pref.shown();
         const device = if (selection.deviceName().len == 0) "系统默认" else selection.deviceName();
-        ui.label(std.fmt.bufPrint(&cb, "当前：{s} · {s}", .{ audio_pref.displayLabel(selection.backend), device }) catch "", x + 14, yy, ui.theme.text_dim);
+        const actual = app.engine.activeBackendName();
+        if (app.engine.backendFallback() and selection.backend != .auto and actual.len > 0) {
+            ui.label(std.fmt.bufPrint(&cb, "请求 {s} 不可用，已回退自动 · 实际：{s} · {s}", .{ audio_pref.displayLabel(selection.backend), actual, device }) catch "", x + 14, yy, ui.theme.auto_takeover);
+        } else if (selection.backend == .auto and actual.len > 0) {
+            ui.label(std.fmt.bufPrint(&cb, "当前：自动（实际：{s}） · {s}", .{ actual, device }) catch "", x + 14, yy, ui.theme.text_dim);
+        } else {
+            ui.label(std.fmt.bufPrint(&cb, "当前：{s} · {s}", .{ audio_pref.displayLabel(selection.backend), device }) catch "", x + 14, yy, ui.theme.text_dim);
+        }
     }
     yy += 16;
 
@@ -419,25 +441,71 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
         ui.label("独占失败自动回退共享（不会没声音）", x + 36, yy + 16, ui.theme.text_dim);
         yy += 36;
     }
-    if (audio_pref.supportsBufferFrames(d.audio_backend)) {
-        // 每周期帧数：预设档位（默认 = 设备/后端自定）。“每周期帧数”= 一个回调块的长度
-        ui.label("每周期帧数（越短延迟越低，也越容易爆音）", x + 14, yy, ui.theme.text_dim);
-        yy += 18;
-        const bw: i32 = 40;
-        const gap: i32 = 4;
-        for (audio_pref.buffer_options, 0..) |frames, bi| {
-            const bx = x + 14 + @as(i32, @intCast(bi)) * (bw + gap);
-            var nb: [16]u8 = undefined;
-            const txt = if (frames == 0) "默认" else (std.fmt.bufPrint(&nb, "{d}", .{frames}) catch "?");
-            if (ui.buttonEx(9550 + @as(u64, bi), txt, bx, yy, bw, 22, d.audio_buffer_frames == frames)) {
-                d.audio_buffer_frames = frames;
+    {
+        const actual_kind = app.engine.activeBackendKind();
+        const effective_kind: audio_pref.Backend = if (d.audio_backend == .auto or app.engine.backendFallback()) (actual_kind orelse .auto) else d.audio_backend;
+        const can_buffer = audio_pref.supportsBufferFrames(d.audio_backend) and audio_pref.supportsBufferFrames(effective_kind);
+        if (can_buffer) {
+            // 每周期帧数：对数滑块 32..2048（低端 32/40/100 也能精确到帧；低端更容易爆音）
+            ui.labelClipped("每周期帧数（对数滑块 32–2048；越短延迟越低，也越容易爆音）", x + 14, yy, ww - 28 - 62, ui.theme.text_dim);
+            const def_w: i32 = 54;
+            if (ui.buttonEx(9552, "默认", x + ww - 14 - def_w, yy - 3, def_w, 20, d.audio_buffer_frames == 0)) {
+                d.audio_buffer_frames = 0;
             }
+            yy += 18;
+            const sr_show: u32 = if (app.engine.sample_rate != 0) app.engine.sample_rate else 48000;
+            const cur_frames: u32 = if (d.audio_buffer_frames == 0)
+                audio_pref.buffer_min
+            else
+                std.math.clamp(d.audio_buffer_frames, audio_pref.buffer_min, audio_pref.buffer_max);
+            var t: f32 = audio_pref.bufferFramesToT(cur_frames);
+            if (ui.slider(9551, &t, x + 14, yy, ww - 28, 20)) {
+                d.audio_buffer_frames = audio_pref.bufferTToFrames(t);
+            }
+            // 对数刻度上的 2 的幂刻线（32..2048）
+            {
+                var k: u5 = 5;
+                while (k <= 11) : (k += 1) {
+                    const f: u32 = @as(u32, 1) << k;
+                    const tt = audio_pref.bufferFramesToT(f);
+                    const tx = x + 14 + @as(i32, @intFromFloat(tt * @as(f32, @floatFromInt(ww - 28))));
+                    ui.renderer.vline(tx, yy + 20, 3, ui.theme.panel_border);
+                }
+            }
+            var vb: [128]u8 = undefined;
+            const tag = if (d.audio_buffer_frames != audio_pref.current.buffer_frames) "（待应用）" else "";
+            if (d.audio_buffer_frames == 0) {
+                ui.label(std.fmt.bufPrint(&vb, "默认（由设备/后端决定）{s}", .{tag}) catch "", x + 14, yy + 27, ui.theme.text);
+            } else {
+                const ms = @as(f32, @floatFromInt(d.audio_buffer_frames)) / @as(f32, @floatFromInt(sr_show)) * 1000.0;
+                ui.label(std.fmt.bufPrint(&vb, "{d} 帧 ≈ {d:.2} ms @ {d} Hz{s}", .{ d.audio_buffer_frames, ms, sr_show, tag }) catch "", x + 14, yy + 27, ui.theme.text);
+            }
+            yy += 50;
+        } else {
+            // JACK：周期由服务端 buffer size 决定，miniaudio 的 JACK 后端会忽略客户端请求
+            ui.label("每周期帧数由 JACK 服务端决定（应用内不可调）", x + 14, yy, ui.theme.text_dim);
+            yy += 18;
+            const info = app.engine.outputInfo();
+            var jb: [128]u8 = undefined;
+            if (info.sample_rate > 0 and info.period_frames > 0) {
+                const ms = audio_sink.bufferLatencyMs(info.bufferFrames(), info.sample_rate);
+                ui.label(std.fmt.bufPrint(&jb, "当前 JACK 周期：{d} 帧 ≈ {d:.2} ms @ {d} Hz", .{ info.period_frames, ms, info.sample_rate }) catch "", x + 14, yy, ui.theme.text);
+            } else {
+                ui.label("（设备未运行，当前周期不可用）", x + 14, yy, ui.theme.text_dim);
+            }
+            yy += 24;
         }
-        yy += 28;
     }
     // 监听 FIFO 预填目标（1..100 ms）：只影响实时监听（录音干声/导出不受影响）；热更新立即生效
-    ui.label("监听缓冲（越小延迟越低，太小可能断续/爆音）", x + 14, yy, ui.theme.text_dim);
+    {
+        const def_w: i32 = 54;
+        ui.labelClipped("监听缓冲（越小延迟越低，太小可能断续/爆音）", x + 14, yy, ww - 28 - 62, ui.theme.text_dim);
+        if (ui.buttonEx(9553, "默认", x + ww - 14 - def_w, yy - 3, def_w, 20, d.monitor_buffer_ms == audio_pref.monitor_buffer_default_ms)) {
+            d.monitor_buffer_ms = audio_pref.monitor_buffer_default_ms;
+        }
+    }
     yy += 18;
+    var monitor_extra_y: i32 = 0;
     {
         const lo: u32 = audio_pref.monitor_buffer_min_ms;
         const hi: u32 = audio_pref.monitor_buffer_max_ms;
@@ -453,12 +521,29 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             ui.renderer.vline(tx, yy + 20, 3, ui.theme.panel_border);
         }
         const sr_show: u32 = if (app.engine.sample_rate != 0) app.engine.sample_rate else 48000;
-        const frames_show: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(cur)) * @as(f64, @floatFromInt(sr_show)) / 1000.0))));
+        const frames_show: u32 = @max(1, @as(u32, @intCast((@as(u64, sr_show) * cur) / 1000)));
         var vb: [96]u8 = undefined;
         const tag = if (d.monitor_buffer_ms != app.monitor_buffer_ms) "（待应用）" else "";
         ui.label(std.fmt.bufPrint(&vb, "{d} ms{s} ≈ {d} 帧 @ {d} Hz", .{ cur, tag, frames_show, sr_show }) catch "", x + 14, yy + 27, ui.theme.text);
+
+        // 每周期比监听缓冲还大时：MonitorFifo 整块吞吐要求至少容纳一个周期，
+        // 运行时会自动抬到周期帧数（这里提前告知，避免用户误以为还是请求的低延迟）。
+        var guard_frames: u32 = app.engine.monitorPeriodFrames();
+        const draft_effective: audio_pref.Backend = if (d.audio_backend == .auto)
+            (app.engine.activeBackendKind() orelse .auto)
+        else
+            d.audio_backend;
+        if (audio_pref.supportsBufferFrames(draft_effective) and d.audio_buffer_frames > 0) {
+            guard_frames = @max(guard_frames, d.audio_buffer_frames);
+        }
+        if (guard_frames > frames_show) {
+            const eff_ms = @as(f32, @floatFromInt(guard_frames)) / @as(f32, @floatFromInt(sr_show)) * 1000.0;
+            var wb: [160]u8 = undefined;
+            ui.labelClipped(std.fmt.bufPrint(&wb, "监听缓冲小于每周期 {d} 帧：实际自动按周期 {d:.1} ms 监听，防断续", .{ guard_frames, eff_ms }) catch "", x + 14, yy + 45, ww - 28, ui.theme.auto_takeover);
+            monitor_extra_y = 16;
+        }
     }
-    yy += 50;
+    yy += 50 + monitor_extra_y;
     {
         // 当前设备实际运行值（来自 sink.info()：周期帧数 × 周期数 = 设备缓冲）
         const info = app.engine.outputInfo();
@@ -482,7 +567,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             yy += 16;
             var noted_shared = false;
             if (audio_pref.current.buffer_frames > 0 and info.period_frames != audio_pref.current.buffer_frames) {
-                ui.label("实际周期与请求不同（设备/后端自行对齐；共享下受引擎周期限制）", x + 14, yy, ui.theme.text_dim);
+                ui.label("实际周期与请求不同（设备/后端自行对齐；共享模式可能受系统/引擎周期限制）", x + 14, yy, ui.theme.text_dim);
                 yy += 16;
                 noted_shared = true;
             }
@@ -591,9 +676,24 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
     // 音频后端下拉菜单（最后画，盖在内容/底栏之上；点外部收起）
     if (sw.audio_backend_menu_open) {
         var labels: [8][]const u8 = undefined;
+        var enabled: [8]bool = undefined;
+        var lbl_bufs: [8][96]u8 = undefined;
         var nl: usize = 0;
+        const actual_name = app.engine.activeBackendName();
         for (audio_pref.options) |opt| {
-            labels[nl] = audio_pref.displayLabel(opt);
+            if (opt == .auto) {
+                labels[nl] = if (actual_name.len > 0)
+                    std.fmt.bufPrint(&lbl_bufs[nl], "自动（当前：{s}）", .{actual_name}) catch audio_pref.displayLabel(opt)
+                else
+                    audio_pref.displayLabel(opt);
+                enabled[nl] = true;
+            } else if (!app.engine.backendAvailable(opt)) {
+                labels[nl] = std.fmt.bufPrint(&lbl_bufs[nl], "{s}（不可用）", .{audio_pref.displayLabel(opt)}) catch audio_pref.displayLabel(opt);
+                enabled[nl] = false;
+            } else {
+                labels[nl] = audio_pref.displayLabel(opt);
+                enabled[nl] = true;
+            }
             nl += 1;
         }
         var mx = sw.audio_backend_menu_x;
@@ -615,7 +715,7 @@ pub fn draw(ui: *Ui, app: *App, w: i32, h: i32) bool {
             bounds,
             labels[0..nl],
             menu_w,
-            null,
+            enabled[0..nl],
         );
         sw.audio_backend_menu_x = mx;
         sw.audio_backend_menu_y = my;

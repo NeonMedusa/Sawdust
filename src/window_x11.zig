@@ -221,7 +221,11 @@ extern "X11" fn XDisplayHeight(dpy: ?*Display, screen: c_int) c_int;
 extern "X11" fn XResourceManagerString(dpy: ?*Display) ?[*:0]const u8;
 extern "X11" fn XrmGetStringDatabase(data: [*:0]const u8) ?*anyopaque;
 extern "X11" fn XrmDestroyDatabase(db: *anyopaque) void;
-extern "X11" fn XrmGetResource(db: *anyopaque, name: [*:0]const u8, cls: [*:0]const u8, out_type: *?[*:0]const u8, out_val: *?[*:0]const u8) c_int;
+const XrmValue = extern struct {
+    size: c_uint,
+    addr: ?[*]u8,
+};
+extern "X11" fn XrmGetResource(db: *anyopaque, name: [*:0]const u8, cls: [*:0]const u8, out_type: *?[*:0]const u8, out_val: *XrmValue) c_int;
 
 /// 从 X 资源里取 `Xft.dpi`（没有 → null）。X 资源串形如 `Xft.dpi:\t144\n...`
 ///
@@ -249,10 +253,12 @@ fn xrmGetDpi(dpy: ?*Display) ?f32 {
     const db = XrmGetStringDatabase(@ptrCast(&buf)) orelse return null;
     defer XrmDestroyDatabase(db);
     var vtype: ?[*:0]const u8 = null;
-    var val: ?[*:0]const u8 = null;
+    var val: XrmValue = .{ .size = 0, .addr = null };
     if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &vtype, &val) == 0) return null;
-    const s = val orelse return null;
-    return std.fmt.parseFloat(f32, std.mem.span(s)) catch null;
+    const s = val.addr orelse return null;
+    const vlen: usize = @intCast(val.size);
+    if (vlen == 0) return null;
+    return std.fmt.parseFloat(f32, std.mem.trim(u8, s[0..vlen], " \t\r\n")) catch null;
 }
 
 /// 取 XSETTINGS 里某个**整数**键（`_XSETTINGS_SETTINGS` 属性的二进制格式）。
@@ -639,7 +645,9 @@ pub const X11Window = struct {
             comptime std.debug.assert(rgba.len == icon_w * icon_h * 4);
             const icon_atom = XInternAtom(dpy, "_NET_WM_ICON", 0);
             if (icon_atom != 0) {
-                var icon: [2 + icon_w * icon_h]u32 = undefined;
+                // 注意：Xlib 的 format=32 接口要求数据是 `long[]`（LP64 下 8 字节/项），
+                // 传 `u32[]` 会被按 8 字节步长越界读取（ReleaseFast 实测 SIGSEGV）。
+                var icon: [2 + icon_w * icon_h]c_ulong = undefined;
                 icon[0] = icon_w;
                 icon[1] = icon_h;
                 for (0..icon_w * icon_h) |i| {
@@ -647,7 +655,7 @@ pub const X11Window = struct {
                     const g = rgba[i * 4 + 1];
                     const b = rgba[i * 4 + 2];
                     const a = rgba[i * 4 + 3];
-                    icon[2 + i] = (@as(u32, a) << 24) | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
+                    icon[2 + i] = (@as(c_ulong, a) << 24) | (@as(c_ulong, r) << 16) | (@as(c_ulong, g) << 8) | @as(c_ulong, b);
                 }
                 // 6 = XA_CARDINAL；XChangeProperty 会把数据拷进请求缓冲，栈上数组可立即释放
                 _ = XChangeProperty(dpy, self.win, icon_atom, 6, 32, PropModeReplace, @ptrCast(&icon), @intCast(icon.len));

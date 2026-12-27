@@ -104,14 +104,20 @@ zig build -Dcpu=baseline -Doptimize=ReleaseFast # 日常用这个：明显更流
 但收益仅限主窗口（插件仍需 XWayland），优先级排在 IME 与音频之后。
 
 ### 音频后端
-- 设置页已可选**自动 / PulseAudio / ALSA / JACK**，并列出该后端枚举到的全部播放
+- 设置页可选**自动 / PulseAudio / ALSA / JACK**，并列出该后端枚举到的全部播放
   设备；选择保存后在下次启动用对应设备初始化。设备暂时不存在时安全回退系统默认。
+- 打开设置页时用临时 `ma_context_init` 探测后端可用性：不可用项**置灰**并标「不可用」；
+  “自动”显示实际选中的后端（`Engine.activeBackendName()`，如 `自动（当前：PulseAudio）`）；
+  启动时手选后端不可用而回退自动时，设置页显示回退提示。
 - 自动模式由 miniaudio 按内置优先级选：**pulseaudio → alsa → jack**
   （见 `libs/miniaudio/miniaudio.h` 的后端优先级表）。
+- 「每周期帧数」在 Linux 下可用对数滑块 **32–2048 帧**（默认 0 = 后端自定），同时作用于
+  playback sink 与 capture 流；**JACK 服务端决定周期，应用内不可调**（滑块替换为实际周期提示）。
 - **JACK 已经是运行时 `dlopen`**（绑定里是 `jack_client_open: ma_proc = null`），
   所以**编译期不需要 jack 头文件/库**，机器上装了 libjack 或 `pipewire-jack` 就能用。
-- PipeWire 现在就能用（`pipewire-pulse` 模拟 Pulse）；想要原生低延迟需走 JACK 接口（pipewire-jack）。
-- 待做：采样率/缓冲自适应（JACK 的周期由服务端决定，`ma_device_init` 后要读回实际值）。
+- PipeWire 现在就能用（`pipewire-pulse` 模拟 Pulse）；在 PipeWire 系统上 JACK 通常也是 `pipewire-jack` 兼容层，
+  仍共享同一 graph/quantum；应用内改每周期帧数不能绕过 PipeWire 的 `clock.quantum`。
+- JACK 的实际周期在 `ma_device_init` 后由 `Engine.outputInfo()` 读回（服务端 buffer size），设置页只读显示。
 
 ## 4. 已实现能力（按子系统）
 

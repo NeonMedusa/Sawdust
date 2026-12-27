@@ -13,8 +13,8 @@
  * 而 `stb_vorbis_stream_length_in_samples()` 会读**末页**直接给出总帧数（瞬时，不解码），
  * 所以 `probeFile` 在 total == 0 时转调这里。
  *
- * 路径宽度：Windows 是 UTF-16（`wchar_t` 2 字节），POSIX 是 UTF-32 → 两个入口，
- * Zig 侧按平台选（与 `src/audio_import.zig` 的 `WideChar` 一致）。 */
+ * 路径编码：Windows 走 UTF-16 宽路径（`sawdust_ogg_frames_u16`），
+ * POSIX 走 UTF-8 窄路径（`sawdust_ogg_frames_u8`，不依赖 locale）。 */
 #include "stb_vorbis.c"
 #include <stdio.h>
 
@@ -42,50 +42,10 @@ long long sawdust_ogg_frames_u16(const unsigned short *path)
     return n;
 }
 #else
-#include <stdlib.h>
-/* UTF-32（wchar_t=4 字节）→ UTF-8，供 fopen 用。
- * 不能把 UTF-32 缓冲区直接当 char*：ASCII 字符后紧跟 3 个 NUL，fopen 只会看到首字符。
- * 这也修好了中文路径（POSIX 下 fopen 收 UTF-8）。失败返回 NULL（由调用方 free）。 */
-static char *utf32_to_utf8(const unsigned int *src)
+long long sawdust_ogg_frames_u8(const char *path)
 {
-    if (!src) return NULL;
-    size_t cap = 0;
-    while (src[cap] != 0) cap++;
-    /* 每个 codepoint 最多 4 字节 + 结尾 NUL */
-    char *out = (char *)malloc(cap * 4 + 1);
-    if (!out) return NULL;
-    size_t n = 0;
-    for (size_t i = 0; i < cap; i++) {
-        unsigned int cp = src[i];
-        if (cp <= 0x7F) {
-            out[n++] = (char)cp;
-        } else if (cp <= 0x7FF) {
-            out[n++] = (char)(0xC0 | (cp >> 6));
-            out[n++] = (char)(0x80 | (cp & 0x3F));
-        } else if (cp <= 0xFFFF) {
-            if (cp >= 0xD800 && cp <= 0xDFFF) { free(out); return NULL; } /* 代理区非法 */
-            out[n++] = (char)(0xE0 | (cp >> 12));
-            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[n++] = (char)(0x80 | (cp & 0x3F));
-        } else if (cp <= 0x10FFFF) {
-            out[n++] = (char)(0xF0 | (cp >> 18));
-            out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[n++] = (char)(0x80 | (cp & 0x3F));
-        } else {
-            free(out); return NULL;
-        }
-    }
-    out[n] = '\0';
-    return out;
-}
-
-long long sawdust_ogg_frames_u32(const unsigned int *path)
-{
-    char *u8 = utf32_to_utf8(path);
-    if (!u8) return -1;
-    FILE *f = fopen(u8, "rb");
-    free(u8);
+    if (!path) return -1;
+    FILE *f = fopen(path, "rb");
     if (!f) return -1;
     long long n = sawdust_ogg_frames_from(f);
     fclose(f);

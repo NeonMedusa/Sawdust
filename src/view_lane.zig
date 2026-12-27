@@ -696,6 +696,8 @@ pub fn draw(
 
     // 本帧修改标记（调用方据此提交历史；拖动用 pending 合并到松手）
     var res = EditResult{};
+    // 本帧双击新建的锚点：拖动块不能再把它当“移动”覆盖掉 add_point 结果
+    var just_added_anchor: ?usize = null;
 
     // 按下：开始拖动 / 双击加点 / 右键删点
     if (ui.mouse_pressed and inside) {
@@ -708,10 +710,21 @@ pub fn draw(
                 res = .{ .changed = true, .atomic = true, .kind = .reset_curve };
             } else if (hit_anchor == null) {
                 const st = @max(0, stepOfX(ui.mouse_x, x, step_px, zoom, scroll_s));
+                const before = lane.points.items.len;
                 const ni = lane.insertPoint(alloc, st, valueOfY(ui.mouse_y, y, h));
                 // 放完即**选中**（用户要求）：接着就能去行头列直接键入数值/看到读数
                 if (ni < lane.points.items.len) lane.sel_idx = ni;
                 res = .{ .changed = true, .atomic = true, .kind = .add_point };
+                // 双击后不松手继续拖：新点立即进入锚点拖动，鼠标移动时拐点直接跟手。
+                // 只有真的插入新点才启动（点数已满时 insertPoint 返回 0，不能误拖已有 0 号点）。
+                if (lane.points.items.len > before and ni < lane.points.items.len) {
+                    lane.drag_kind = .anchor;
+                    lane.drag_idx = ni;
+                    lane.grab_step = lane.points.items[ni].step - stepOfX(ui.mouse_x, x, step_px, zoom, scroll_s);
+                    lane.grab_value = lane.points.items[ni].value - valueOfY(ui.mouse_y, y, h);
+                    ui.active_id = 7701;
+                    just_added_anchor = ni;
+                }
             }
         } else if (hit_anchor) |i| {
             lane.drag_kind = .anchor;
@@ -770,7 +783,8 @@ pub fn draw(
             .none => {},
             .anchor => {
                 const i = @min(lane.drag_idx, lane.points.items.len -| 1);
-                if (lane.points.items.len > 0) {
+                // 双击加点那一帧：新点已经落在当前鼠标位置，不计成「移动」也不覆盖 add_point 结果
+                if (lane.points.items.len > 0 and (just_added_anchor == null or just_added_anchor.? != i)) {
                     const p = &lane.points.items[i];
                     // 追“鼠标 − 抓取偏移”而不是鼠标本身（否则按下即微跳）
                     p.value = std.math.clamp(valueOfYRaw(ui.mouse_y, y, h) + lane.grab_value, 0.0, 1.0);
@@ -1531,6 +1545,58 @@ test "lane: 拖动到面板外可达 0% / 100%（抓取偏移为负时也能到�
     const g2: f32 = 0.5 - valueOfY(y + h / 2 + 3, y, h); // 正值
     const bottom = std.math.clamp(valueOfYRaw(y + h + 50, y, h) + g2, 0.0, 1.0);
     try std.testing.expectEqual(@as(f32, 0.0), bottom);
+}
+
+test "view_lane: 双击加点后不松手继续拖动——新拐点直接跟手" {
+    const a = std.testing.allocator;
+    const Font = @import("font.zig").Font;
+    var lane = Lane{ .interp = .linear };
+    defer lane.deinit(a);
+    var buf: [200 * 100]u32 = undefined;
+    @memset(&buf, 0);
+    var fb = r_mod.Framebuffer{ .pixels = &buf, .width = 200, .height = 100 };
+    const fake_font: *Font = @ptrFromInt(@alignOf(Font));
+    var ui = Ui.init(r_mod.Renderer.init(&fb), fake_font);
+    const x: i32 = 10;
+    const y: i32 = 10;
+    const w: i32 = 180;
+    const h: i32 = 80;
+    const step_px: f32 = 8.0;
+
+    // 第一帧：双击空白处加点（此时鼠标仍按住，等价于双击后的“不松手”）
+    ui.mouse_x = x + 4 * @as(i32, @intFromFloat(step_px));
+    ui.mouse_y = y + @divTrunc(h, 2);
+    ui.mouse_down = true;
+    ui.mouse_pressed = true;
+    ui.mouse_double = true;
+    const er1 = draw(&ui, &lane, x, y, w, h, step_px, 16, 0, 1.0, a);
+    try std.testing.expectEqual(@as(usize, 1), lane.points.items.len);
+    try std.testing.expect(er1.changed and er1.atomic);
+    try std.testing.expectEqual(EditKind.add_point, er1.kind);
+    try std.testing.expectEqual(@as(?usize, 0), lane.sel_idx);
+    try std.testing.expectEqual(DragKind.anchor, lane.drag_kind);
+    try std.testing.expectEqual(@as(usize, 0), lane.drag_idx);
+    try std.testing.expectEqual(@as(u64, 7701), ui.active_id);
+    try std.testing.expectEqual(@as(i32, 4), lane.points.items[0].step);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), lane.points.items[0].value, 1e-5);
+
+    // 第二帧：按住鼠标继续拖动（不是新按下）→ 拐点应跟随鼠标移动
+    ui.mouse_pressed = false;
+    ui.mouse_double = false;
+    ui.mouse_down = true;
+    ui.mouse_x = x + 6 * @as(i32, @intFromFloat(step_px));
+    ui.mouse_y = y + @divTrunc(h, 4);
+    const er2 = draw(&ui, &lane, x, y, w, h, step_px, 16, 0, 1.0, a);
+    try std.testing.expect(er2.changed and !er2.atomic);
+    try std.testing.expectEqual(EditKind.move_point, er2.kind);
+    try std.testing.expectEqual(@as(i32, 6), lane.points.items[0].step);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), lane.points.items[0].value, 1e-5);
+
+    // 第三帧：松手 → 拖动状态与 active_id 正常清理
+    ui.mouse_down = false;
+    _ = draw(&ui, &lane, x, y, w, h, step_px, 16, 0, 1.0, a);
+    try std.testing.expectEqual(DragKind.none, lane.drag_kind);
+    try std.testing.expectEqual(@as(u64, 0), ui.active_id);
 }
 
 test "evalAt: 连续求值（小数步）——linear 段中点、smooth 鼓包、hold 阶跃" {

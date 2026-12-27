@@ -1639,6 +1639,7 @@ pub const MiniaudioCapture = struct {
         device_id: ?*const anyopaque,
         sample_rate: u32,
         channels: u8,
+        period_frames: u32,
         on_data: *const fn (userdata: ?*anyopaque, input: [*]const f32, frames: u32, sample_rate: u32) callconv(.c) void,
         userdata: ?*anyopaque,
     ) audio_sink.OpenError!void {
@@ -1646,6 +1647,7 @@ pub const MiniaudioCapture = struct {
         config.capture.format = ma.ma_format_f32;
         config.capture.channels = channels;
         config.sampleRate = sample_rate;
+        if (period_frames > 0) config.periodSizeInFrames = period_frames;
         if (device_id) |p| {
             const id: *const ma.ma_device_id = @ptrCast(@alignCast(p));
             config.capture.pDeviceID = id;
@@ -1671,6 +1673,12 @@ pub const MiniaudioCapture = struct {
     pub fn start(self: *MiniaudioCapture) bool {
         if (!self.open) return false;
         return ma.ma_device_start(&self.dev) == ma.MA_SUCCESS;
+    }
+
+    /// 设备实际周期帧数（打开后读回；未打开/未知 → 0）。
+    pub fn periodFrames(self: *const MiniaudioCapture) u32 {
+        if (!self.open) return 0;
+        return self.dev.capture.internalPeriodSizeInFrames;
     }
 
     pub fn stop(self: *MiniaudioCapture) void {
@@ -1704,6 +1712,8 @@ pub const CaptureStream = struct {
     name: [256]u8 = @splat(0),
     name_len: usize = 0,
     channels: u8 = 2,
+    /// 打开时传给 miniaudio 的每周期帧数（周期设置变更时用于重建流）
+    period_frames: u32 = 0,
     /// 旋律/监听/录音是否使用该流（原子：UI 关流与音频回调竞争时安全）
     active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     monitor_enabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1770,6 +1780,16 @@ fn onCaptureStreamBlock(userdata: ?*anyopaque, input: [*]const f32, frames: u32,
     st.onBlock(input, frames);
 }
 
+/// 探测单个显式后端能否初始化 miniaudio context（临时 context，立即 uninit）。
+fn probeBackendAvailable(b: audio_pref.Backend) bool {
+    const mb = audio_pref.maBackend(b) orelse return true;
+    var tmp: ma.ma_context = undefined;
+    var backends = [_]c_uint{mb};
+    if (ma.ma_context_init(&backends, 1, null, &tmp) != ma.MA_SUCCESS) return false;
+    _ = ma.ma_context_uninit(&tmp);
+    return true;
+}
+
 pub const Engine = struct {
     /// 设备后端接口（Engine 只通过这一层碰设备；见 `audio_sink.zig`）
     sink: audio_sink.AudioSink = .{},
@@ -1778,6 +1798,11 @@ pub const Engine = struct {
     /// 请求的独占模式 / 每周期帧数（来自 `audio_pref.current`；改输出配置时更新）
     req_exclusive: bool = false,
     req_period_frames: u32 = 0,
+    /// 设置页“后端可用性”探测缓存（按 `audio_pref.Backend` 枚举值索引）
+    backend_avail: [5]bool = @splat(true),
+    backend_avail_valid: bool = false,
+    /// 明确请求的后端启动失败 → 已回退自动时为 true（设置页提示用）
+    backend_fallback: bool = false,
     /// 监听 FIFO 预填目标（毫秒，1..100；设置页可热调）
     monitor_target_ms: u32 = audio_pref.monitor_buffer_default_ms,
     /// 最近一次打开设备：请求独占但失败 → 回退共享的原因（没请求/独占成功 = `.none`）
@@ -1973,6 +1998,7 @@ pub const Engine = struct {
 
         // 无论是否手选后端都建立 context：既让 miniaudio 选默认后端，又能枚举播放设备。
         // 设备列表在启动时枚举一次，之后**打开设置页时**会再刷新（热插拔能看到）。
+        self.backend_fallback = false;
         var ctx_ptr: ?*ma.ma_context = null;
         if (audio_pref.maBackend(audio_pref.current.backend)) |mb| {
             var backends = [_]c_uint{mb};
@@ -1980,6 +2006,7 @@ pub const Engine = struct {
                 self.ctx_ok = true;
                 ctx_ptr = &self.ctx;
             } else {
+                self.backend_fallback = true;
                 std.debug.print("[audio] 后端 {s} 不可用 -> 回退自动\n", .{audio_pref.label(audio_pref.current.backend)});
             }
         }
@@ -2203,6 +2230,50 @@ pub const Engine = struct {
         return self.exclusive_fallback;
     }
 
+    /// 当前实际在用的 miniaudio 后端名（例如 "PulseAudio" / "ALSA" / "JACK"）。
+    pub fn activeBackendName(self: *const Engine) []const u8 {
+        if (!self.ctx_ok) return "";
+        const p = ma.ma_get_backend_name(self.ctx.backend);
+        if (p == null) return "";
+        const z: [*:0]const u8 = @ptrCast(p);
+        return std.mem.span(z);
+    }
+
+    /// 当前实际后端对应的偏好在枚举（非 Linux/未知 → null，调用方按 auto 处理）。
+    pub fn activeBackendKind(self: *const Engine) ?audio_pref.Backend {
+        if (!self.ctx_ok) return null;
+        const mb: c_uint = self.ctx.backend;
+        return switch (mb) {
+            @as(c_uint, @intCast(ma.ma_backend_coreaudio)) => .coreaudio,
+            @as(c_uint, @intCast(ma.ma_backend_pulseaudio)) => .pulse,
+            @as(c_uint, @intCast(ma.ma_backend_alsa)) => .alsa,
+            @as(c_uint, @intCast(ma.ma_backend_jack)) => .jack,
+            else => null,
+        };
+    }
+
+    /// 请求的显式后端启动失败 → 已回退到自动（设置页提示用）。
+    pub fn backendFallback(self: *const Engine) bool {
+        return self.backend_fallback;
+    }
+
+    /// 探测某个后端当前能否初始化 context（设置页打开时调用一次；不改变当前引擎）。
+    pub fn refreshBackendAvailability(self: *Engine) void {
+        for (audio_pref.options) |b| {
+            const idx: usize = @backingInt(b);
+            if (idx >= self.backend_avail.len) continue;
+            self.backend_avail[idx] = if (b == .auto) true else probeBackendAvailable(b);
+        }
+        self.backend_avail_valid = true;
+    }
+
+    pub fn backendAvailable(self: *const Engine, b: audio_pref.Backend) bool {
+        if (!self.backend_avail_valid) return true;
+        const idx: usize = @backingInt(b);
+        if (idx >= self.backend_avail.len) return true;
+        return self.backend_avail[idx];
+    }
+
     /// 回退原因的人话（设置页提示行 / toast 用）
     pub fn exclusiveFallbackText(self: *const Engine) []const u8 {
         return switch (self.exclusive_fallback) {
@@ -2328,11 +2399,28 @@ pub const Engine = struct {
         self.params.capture_dropped.store(0, .monotonic);
     }
 
-    fn monitorWatermarks(self: *const Engine, sr: u32) struct { target: usize, high: usize } {
+    /// 监听缓冲必须至少容纳一个设备周期帧（采集/播放回调按周期整块交付；如果
+    /// MonitorFifo 的 `high = 2×target` 小于周期，读侧每块会被裁成不足一整块 →
+    /// primed 复位 → 有规律断续/爆音）。返回请求周期与当前输出实际周期的较大值。
+    pub fn monitorPeriodFrames(self: *const Engine) u32 {
+        var p: u32 = self.req_period_frames;
+        const info = self.outputInfo();
+        if (info.period_frames > p) p = info.period_frames;
+        return p;
+    }
+
+    const MonitorWatermarks = struct { target: usize, high: usize };
+
+    fn monitorWatermarksWithPeriod(self: *const Engine, sr: u32, period_frames: usize) MonitorWatermarks {
         const ms: u32 = std.math.clamp(self.monitor_target_ms, audio_pref.monitor_buffer_min_ms, audio_pref.monitor_buffer_max_ms);
         const sr_u: u64 = @max(sr, 1);
-        const target: usize = @max(1, @as(usize, @intCast((sr_u * ms) / 1000)));
+        const target_req: usize = @max(1, @as(usize, @intCast((sr_u * ms) / 1000)));
+        const target: usize = @max(target_req, period_frames);
         return .{ .target = target, .high = target * 2 };
+    }
+
+    fn monitorWatermarks(self: *const Engine, sr: u32) MonitorWatermarks {
+        return self.monitorWatermarksWithPeriod(sr, @intCast(self.monitorPeriodFrames()));
     }
 
     /// 监听缓冲设置热更新：改目标毫秒并立即重配所有活动采集流的 FIFO 水位（消费侧下次 read 生效）。
@@ -2442,6 +2530,7 @@ pub const Engine = struct {
             .id = self.allocStreamId(),
             .params = self.params,
             .channels = channels,
+            .period_frames = self.req_period_frames,
         };
         errdefer self.allocator.destroy(st);
         st.setDeviceName(name);
@@ -2452,8 +2541,9 @@ pub const Engine = struct {
         st.ring = try CaptureRing.init(self.allocator, need, channels);
         errdefer if (st.ring) |*r| r.deinit(self.allocator);
 
-        // 监听 FIFO：容量固定 250ms，之后只 configure
-        const cap: usize = @max(@as(usize, 4096), @as(usize, sr) / 4);
+        // 监听 FIFO：默认 250ms；至少容纳 2×周期，之后只 configure
+        const cap_period_frames: usize = @max(@as(usize, self.monitorPeriodFrames()) * 2, @as(usize, self.req_period_frames) * 2);
+        const cap: usize = @max(@max(@as(usize, 4096), @as(usize, sr) / 4), cap_period_frames);
         st.fifo = try monitor_fifo_mod.MonitorFifo.init(self.allocator, cap, max_capture_channels);
         errdefer if (st.fifo.buf.len > 0) st.fifo.deinit(self.allocator);
         const wm = self.monitorWatermarks(sr);
@@ -2468,10 +2558,17 @@ pub const Engine = struct {
             @as(?*const anyopaque, @ptrCast(&self.capture_devices.items[cap_i].id)),
             sr,
             channels,
+            self.req_period_frames,
             onCaptureStreamBlock,
             st,
         ) catch |e| return e;
         if (!st.sink.start()) return error.AudioStartFailed;
+        // 打开后读回采集流实际周期；若与请求/输出周期不同，抬高 FIFO 水位避免断续
+        const cap_actual: usize = @intCast(st.sink.periodFrames());
+        if (cap_actual > 0) {
+            const wm_actual = self.monitorWatermarksWithPeriod(sr, @max(@as(usize, self.monitorPeriodFrames()), cap_actual));
+            st.fifo.setWatermarks(wm_actual.target, wm_actual.high);
+        }
         st.active.store(true, .release);
         return st;
     }
@@ -2494,10 +2591,11 @@ pub const Engine = struct {
             return report;
         }
 
-        // 先判断拓扑是否变化（无变化时绝不重建快照）
+        // 先判断拓扑/周期是否变化（无变化时绝不重建快照）
         var changed = false;
         for (self.capture_streams.items) |st| {
-            if (st.isActive() and !captureNameDesired(names, st.deviceName())) changed = true;
+            if (!st.isActive()) continue;
+            if (!captureNameDesired(names, st.deviceName()) or st.period_frames != self.req_period_frames) changed = true;
         }
         for (names) |nm| {
             if (nm.len == 0) continue;
@@ -2506,10 +2604,10 @@ pub const Engine = struct {
         if (!changed and !self.capture_snap_dirty) return report;
 
         if (changed) {
-            // 先停掉不再需要的流：active=false → join 采集回调；对象/环/FIFO 暂不释放
+            // 先停掉不再需要/周期已变的流：active=false → join 采集回调；对象/环/FIFO 暂不释放
             for (self.capture_streams.items) |st| {
                 if (!st.isActive()) continue;
-                if (captureNameDesired(names, st.deviceName())) continue;
+                if (captureNameDesired(names, st.deviceName()) and st.period_frames == self.req_period_frames) continue;
                 st.active.store(false, .release);
                 st.monitor_enabled.store(false, .release);
                 st.sink.deinit();
@@ -2589,7 +2687,7 @@ pub const Engine = struct {
         const target = self.findPlaybackDevice(name);
 
         self.req_exclusive = builtin.os.tag == .windows and exclusive;
-        self.req_period_frames = if (buffer_frames > audio_pref.buffer_max) 0 else buffer_frames;
+        self.req_period_frames = if (buffer_frames == 0 or buffer_frames > audio_pref.buffer_max) 0 else @max(buffer_frames, audio_pref.buffer_min);
 
         // 停旧播放设备（采集是独立 capture-only 流，不受影响）
         self.sink.deinit();
@@ -9876,6 +9974,33 @@ test "audio: 监听缓冲设置（ms）——按采样率换算帧并热调活�
     engine.setMonitorTargetMs(0);
     try std.testing.expectEqual(@as(u32, 48), st.fifo.target_frames.load(.acquire));
     engine.setMonitorTargetMs(999);
+    try std.testing.expectEqual(@as(u32, 4800), st.fifo.target_frames.load(.acquire));
+}
+
+test "audio: 监听水位不低于每周期帧数（防整块吞吐导致有规律断续）" {
+    const alloc = std.testing.allocator;
+    var params: Params = .{};
+    try params.initCapacity(alloc, 1, 2, 1);
+    defer params.deinit(alloc);
+    var engine = Engine{ .params = &params, .allocator = alloc, .sample_rate = 48000 };
+    try engine.setCapacity(1, 2, 1);
+    defer engine.deinit();
+    const st = try engine.installCaptureStreamForTest(alloc, "dev", 2, 0);
+    st.fifo = try monitor_fifo_mod.MonitorFifo.init(alloc, 12000, 8);
+    st.fifo.configure(2, 1440, 2880);
+
+    engine.req_period_frames = 1024;
+    engine.setMonitorTargetMs(4); // 4ms = 192 帧 < 1024
+    try std.testing.expectEqual(@as(u32, 1024), st.fifo.target_frames.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2048), st.fifo.high_frames.load(.acquire));
+
+    engine.req_period_frames = 2048;
+    engine.setMonitorTargetMs(4);
+    try std.testing.expectEqual(@as(u32, 2048), st.fifo.target_frames.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4096), st.fifo.high_frames.load(.acquire));
+
+    // 请求大于周期时按请求值走
+    engine.setMonitorTargetMs(100); // 4800 > 2048
     try std.testing.expectEqual(@as(u32, 4800), st.fifo.target_frames.load(.acquire));
 }
 

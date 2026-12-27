@@ -749,10 +749,9 @@ pub const Manager = struct {
     }
 };
 
-/// 宽字符路径缓冲：**Windows = UTF-16（u16）**，**Linux/macOS = UTF-32（u32）**
-/// （C 的 `wchar_t` 宽度不同：Windows 2 字节，Unix 4 字节）。
-/// 用于 Windows 打开解码器（`ma_decoder_init_file_w`）与 Vorbis 取时长；
-/// POSIX 打开解码器直接传 UTF-8（见 `initDecoderFile`），避免 `wcsrtombs` 依赖 locale。
+/// 宽字符路径缓冲：**Windows = UTF-16（u16）**。
+/// POSIX 不走 `*_w` 宽字符入口（miniaudio 内部用 `wcsrtombs`，未设 locale 时中文失败）；
+/// 解码器与 Vorbis 时长在 POSIX 统一走 UTF-8 窄路径（见 `toNarrowZ` / `initDecoderFile`）。
 const WideChar = if (builtin.os.tag == .windows) u16 else u32;
 const wide_cap: usize = 1024;
 
@@ -760,12 +759,26 @@ const wide_cap: usize = 1024;
 /// 实现在 `libs/stb/stb_vorbis_impl.c`——因为 miniaudio 的
 /// `ma_decoder_get_length_in_pcm_frames` 对 Vorbis **恒返回 0**。
 extern fn sawdust_ogg_frames_u16(path: [*c]const u16) c_longlong;
-extern fn sawdust_ogg_frames_u32(path: [*c]const u32) c_longlong;
+extern fn sawdust_ogg_frames_u8(path: [*c]const u8) c_longlong;
 inline fn oggFrames(path: []const u8) c_longlong {
-    var wbuf: [wide_cap]WideChar = undefined;
-    const w = toWide(path, &wbuf) orelse return -1;
-    if (builtin.os.tag == .windows) return sawdust_ogg_frames_u16(widePtr(w));
-    return sawdust_ogg_frames_u32(@ptrCast(widePtr(w)));
+    if (builtin.os.tag == .windows) {
+        var wbuf: [wide_cap]WideChar = undefined;
+        const w = toWide(path, &wbuf) orelse return -1;
+        return sawdust_ogg_frames_u16(widePtr(w));
+    }
+    var nbuf: [narrow_cap]u8 = undefined;
+    const z = toNarrowZ(path, &nbuf) orelse return -1;
+    return sawdust_ogg_frames_u8(z);
+}
+
+/// UTF-8 → 窄字符（含 NUL）；POSIX miniaudio 的 `ma_decoder_init_file` 直接收 UTF-8，
+/// 不能用 `*_w` 宽字符入口（未 `setlocale` 时 C locale 的 `wcsrtombs` 遇中文直接失败）。
+const narrow_cap: usize = 4096;
+fn toNarrowZ(path: []const u8, buf: []u8) ?[*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0].ptr;
 }
 
 /// UTF-8 → 宽字符（含 NUL）；失败 null。

@@ -25,10 +25,25 @@ pub const device_name_cap = 256;
 /// 独占模式只有 Windows 的 WASAPI 支持（其他后端的 miniaudio 设备没有真正的独占）
 pub const exclusive_supported: bool = builtin.os.tag == .windows;
 
-/// 「缓冲帧数（每周期）」可选项：0 = 设备/后端默认；其余是常见小缓冲档（设置页按钮）。
-pub const buffer_options: []const u32 = &.{ 0, 64, 128, 256, 512, 1024 };
-/// 手改 settings.json 时的上限（0 = 默认）；超出按 0 处理
-pub const buffer_max: u32 = 4096;
+/// 「缓冲帧数（每周期）」范围：0 = 设备/后端默认；设置页滑块 32..2048（对数刻度）。
+pub const buffer_min: u32 = 32;
+/// 手改 settings.json / 滑块上限（0 = 默认）；超出按 0 处理
+pub const buffer_max: u32 = 2048;
+
+/// 每周期帧数滑块的映射：32..2048 用**对数刻度**（低端 32/40/100 也容易精确选到）。
+pub fn bufferFramesToT(frames: u32) f32 {
+    const f: f32 = @floatFromInt(std.math.clamp(frames, buffer_min, buffer_max));
+    const lo: f32 = @log2(@as(f32, @floatFromInt(buffer_min)));
+    const hi: f32 = @log2(@as(f32, @floatFromInt(buffer_max)));
+    return std.math.clamp((@log2(f) - lo) / (hi - lo), 0.0, 1.0);
+}
+
+pub fn bufferTToFrames(t: f32) u32 {
+    const lo: f32 = @log2(@as(f32, @floatFromInt(buffer_min)));
+    const hi: f32 = @log2(@as(f32, @floatFromInt(buffer_max)));
+    const f = @exp2(lo + std.math.clamp(t, 0.0, 1.0) * (hi - lo));
+    return std.math.clamp(@as(u32, @intFromFloat(@round(f))), buffer_min, buffer_max);
+}
 
 /// 监听 FIFO 预填目标（毫秒）：1..100，默认 30（越小监听延迟越低，也越易欠载/断续）
 pub const monitor_buffer_min_ms: u32 = 1;
@@ -41,10 +56,11 @@ pub fn sanitizeMonitorMs(ms: i32) u32 {
     return @intCast(ms);
 }
 
-/// 设置文件里的缓冲帧数 → 合法值：≤0 或 > `buffer_max` → 0（设备默认）
+/// 设置文件里的缓冲帧数 → 合法值：≤0 或 > `buffer_max` → 0（设备默认）；
+/// 1..31 → 夹到 `buffer_min`（避免手改出 0.02ms 的毁耳缓冲）
 pub fn sanitizeBuffer(frames: i32) u32 {
     if (frames <= 0 or frames > @as(i32, @intCast(buffer_max))) return 0;
-    return @intCast(frames);
+    return @max(@as(u32, @intCast(frames)), buffer_min);
 }
 
 pub const Selection = struct {
@@ -109,10 +125,13 @@ pub fn supportsExclusive(b: Backend) bool {
     return backendIsWasapi(b);
 }
 
-/// 每周期帧数（`periodSizeInFrames`）按后端能力显示；当前 miniaudio 的五种后端都接受该 hint。
+/// 每周期帧数（`periodSizeInFrames`）按后端能力显示：
+/// - Pulse / ALSA / WASAPI / CoreAudio：可作为设备周期 hint；
+/// - JACK：周期由 JACK 服务端 buffer size 决定，客户端改不了（不做无效控件）。
 pub fn supportsBufferFrames(b: Backend) bool {
     return switch (b) {
-        .auto, .pulse, .alsa, .jack, .coreaudio => true,
+        .auto, .pulse, .alsa, .coreaudio => true,
+        .jack => false,
     };
 }
 
@@ -166,10 +185,10 @@ pub fn requestExclusive(on: bool) void {
     saved = false;
 }
 
-/// 请求每周期帧数（0 = 设备默认；超出 `buffer_max` 按 0 处理）。
+/// 请求每周期帧数（0 = 设备默认；超出 `buffer_max` 按 0 处理；过小夹到 `buffer_min`）。
 pub fn requestBufferFrames(frames: u32) void {
     var next = shown().*;
-    next.buffer_frames = if (frames > buffer_max) 0 else frames;
+    next.buffer_frames = if (frames == 0 or frames > buffer_max) 0 else @max(frames, buffer_min);
     pending = next;
     saved = false;
 }
@@ -225,7 +244,9 @@ test "音频偏好：设置值 ↔ 后端、设备名称、独占与缓冲帧数
     fromSettings(0, "", false, 99999);
     try testing.expectEqual(@as(u32, 0), current.buffer_frames); // 超上限 → 0
     try testing.expectEqual(@as(u32, 0), sanitizeBuffer(0));
-    try testing.expectEqual(@as(u32, 4096), sanitizeBuffer(4096));
+    try testing.expectEqual(@as(u32, 32), sanitizeBuffer(16));
+    try testing.expectEqual(@as(u32, 2048), sanitizeBuffer(2048));
+    try testing.expectEqual(@as(u32, 0), sanitizeBuffer(4096)); // 新上限外 → 默认
     try testing.expectEqual(@as(u32, 30), monitor_buffer_default_ms);
     try testing.expectEqual(@as(u32, 1), sanitizeMonitorMs(1));
     try testing.expectEqual(@as(u32, 100), sanitizeMonitorMs(100));
@@ -251,6 +272,7 @@ test "音频偏好：设置值 ↔ 后端、设备名称、独占与缓冲帧数
     try testing.expectEqual(builtin.os.tag == .windows, backendIsWasapi(.auto));
     try testing.expectEqual(builtin.os.tag == .windows, supportsExclusive(.auto));
     try testing.expect(supportsBufferFrames(.auto));
+    try testing.expect(!supportsBufferFrames(.jack));
     try testing.expectEqualStrings("PulseAudio", displayLabel(.pulse));
     try testing.expect(!supportsExclusive(.pulse));
     // 换后端：设备名清空，独占强制关闭（即使旧选择开着）
@@ -263,5 +285,13 @@ test "音频偏好：设置值 ↔ 后端、设备名称、独占与缓冲帧数
     try testing.expect(maBackend(.auto) == null);
     try testing.expectEqual(@as(c_uint, 9), maBackend(.jack).?);
     try testing.expect(options.len >= 1);
-    try testing.expect(buffer_options.len >= 2 and buffer_options[0] == 0);
+    try testing.expect(buffer_min == 32 and buffer_max == 2048);
+    // 对数滑块：端点精确，中段可回到同一帧数（32/40/100/128 等自由值）
+    try testing.expectEqual(@as(u32, 32), bufferTToFrames(0.0));
+    try testing.expectEqual(@as(u32, 2048), bufferTToFrames(1.0));
+    try testing.expectEqual(@as(f32, 0.0), bufferFramesToT(32));
+    try testing.expectEqual(@as(f32, 1.0), bufferFramesToT(2048));
+    for ([_]u32{ 40, 100, 128, 256, 1000 }) |f| {
+        try testing.expectEqual(f, bufferTToFrames(bufferFramesToT(f)));
+    }
 }

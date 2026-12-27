@@ -199,18 +199,24 @@ MIDI 录制、ASIO、WDM-KS（后两者是**后端**话题，见 §10 Step 3）�
   dry `CaptureRing`（及监听开时的 `MonitorFifo`）；与 playback sink 完全解耦。
 - **`MonitorFifo`**（`src/monitor_fifo.zig`）：跨线程 SPSC 监听缓冲；capture 回调写、render 回调读。
   启动先预填 `target_frames`（设置页「监听缓冲」**1–100 ms**，默认 30ms，按当前采样率换算；高水位 = 2×目标），
+  **水位的 target 自动不小于设备实际周期帧数**（取请求周期、输出实际周期、采集实际周期的最大值）：
+  采集/播放按整周期整块回调，若高水位 `2×target` 小于周期，读侧每块会被裁成不足一整块→primed 复位→
+  有规律的断续/爆音；因此监听缓冲请求低于周期时运行时会自动抬到周期（设置页显示提示）。
   读不足计 underrun 并重新预填；`available > high_frames` 丢最旧帧把延迟锁住；`discard()` 在监听关/无路由时清旧数据。
   设置页点“应用”热调水位（`Engine.setMonitorTargetMs` → `MonitorFifo.setWatermarks`），消费侧下一次 read 自动裁旧重预填；
   调小能降延迟但太小时容易欠载/爆音。录音干声不经过它。
 - **监听缓冲设置**：`settings.json` 的 `monitor_buffer_ms`（1..100，默认 30；越界/非法回 30）；
-  UI 在「延迟与缓冲」段用滑块（与 UI 缩放同风格），不重启，只影响实时监听。
+  UI 在「延迟与缓冲」段用滑块（与 UI 缩放同风格），不重启，只影响实时监听；若请求值小于
+  每周期帧数，滑块下方会显示“实际自动抬到周期”的提示（`Engine.monitorPeriodFrames()`）。
 - **独占模式**（Windows WASAPI；`audio_pref.exclusive_supported`）：`config.playback.shareMode = exclusive`，
   只作用于**输出**（capture-only 流保持共享）；独占失败由 `startDeviceOn` 用共享重开并把原因存在
   `Engine.exclusiveFallback()`（设置页警示行/切换 toast 显示「独占不可用（原因）→ 已回退共享」）。
   ⚠ 独占播放与共享采集不再共用 duplex——这样播放回调不会因为采集周期/抖动而欠载爆音；
   若输入恰好是同一物理输出设备，独占输出下再开共享采集可能被驱动拒绝（按采集打开失败处理）。
-- **每周期帧数**：`audio_pref.buffer_options = {0(默认), 64, 128, 256, 512, 1024}`（手改 settings.json 上限 4096），
-  作为 `ma_device_config.periodSizeInFrames` 传入。共享模式下周期受引擎混音周期限制，**实际值**以 `DeviceInfo` 为准。
+- **每周期帧数**：`audio_pref.buffer_min/max = 32/2048`（设置页对数滑块 32–2048 + 「默认」回 0；
+  手改 settings.json 小于 32 夹到 32、大于 2048 回 0），作为 `ma_device_config.periodSizeInFrames`
+  同时传给 playback sink 与 capture 流（采集流在周期变化时自动重建）；JACK 周期由服务端决定，滑块禁用。
+  共享模式下周期受引擎/PipeWire 混音周期限制，**实际值**以 `DeviceInfo` 为准。
 - **实际延迟显示**：`Engine.outputInfo()` = `{ sample_rate, period_frames(= internalPeriodSizeInFrames),
   periods(= internalPeriods), exclusive(= playback.shareMode == exclusive) }`；缓冲 = `period_frames × periods` 帧，
   毫秒 = `audio_sink.bufferLatencyMs(frames, sr)`。请求周期与设备实际不相等时设置页给一行说明。

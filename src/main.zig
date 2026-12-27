@@ -1188,8 +1188,11 @@ pub fn main(init: std.process.Init) !u8 {
             // 内置文件选择器（模态，绘于最上层）——先画它，再统一 present
             if (picker) |*pk| {
                 // 恢复本帧输入给选择器（背景在 drawApp 期间看到的是“空输入”）
-                ui.mouse_x = modal_input.mouse_x;
-                ui.mouse_y = modal_input.mouse_y;
+                // ⚠ 必须和帧首一样做物理→逻辑坐标换算：`ui_input.mouse_*` 是物理像素，
+                // 而选择器用 renderer.logicalWidth/Height + 逻辑坐标；漏换算在 UI 缩放
+                // 1.1 等非 100% 下会把 hover/点击落到偏下（甚至偏右）的条目。
+                ui.mouse_x = i2l(modal_input.mouse_x, scale);
+                ui.mouse_y = i2l(modal_input.mouse_y, scale);
                 ui.mouse_down = modal_input.mouse_down;
                 ui.mouse_pressed = modal_input.mouse_pressed;
                 ui.mouse_released = modal_input.mouse_released;
@@ -3313,6 +3316,8 @@ fn drawToolbar(ui: *Ui, app: *App, w: i32) void {
                 app.settings_win.open = true;
                 // 打开设置页时重新枚举播放设备：运行中新插/拔的设备立刻反映到列表
                 app.engine.refreshPlaybackDevices();
+                // 同时重新探测各音频后端可用性（JACK/Pulse 服务可能运行中变化）
+                app.engine.refreshBackendAvailability();
                 app.bringToFront(&app.settings_win.z);
             } else if (i == 0) {
                 app.file_menu_open = !app.file_menu_open;
@@ -4796,7 +4801,14 @@ fn startPluginScan(app: *App, io: std.Io) void {
     for (cfg.files.items) |p| {
         if (p.len > 0) roots.append(app.allocator, p) catch {};
     }
+    // 清掉上一轮残留（含容量），避免重复扫描越占越多（空目录分支也要能安全收尾）
+    clearScanQueue(app);
     if (roots.items.len == 0) {
+        pm.scan_next = 0;
+        pm.scan_crashes = 0;
+        pm.scan_discard = false;
+        pm.scan_out_len = 0;
+        finishPluginScan(app, io, 0); // 仍收尾：剔除旧缓存里已消失的条目
         app.setToast("没有可扫描的文件夹/文件——请先添加");
         return;
     }
@@ -4804,7 +4816,6 @@ fn startPluginScan(app: *App, io: std.Io) void {
     // **先发现候选**（纯目录遍历，不加载任何插件），再**逐个模块**起 worker。
     // 为什么一个模块一个进程：坏插件（实测 AIDA-X 在 getFactoryInfo 里崩）会把 worker 打死；
     // 一进程扫全部时，它后面的插件全扫不到、前面的结果也会被覆盖 → 用户看到"插件全没了"。
-    clearScanQueue(app); // 清掉上一轮残留（含容量），避免重复扫描越占越多
     {
         var cands: std.ArrayListUnmanaged(vst_scan_mod.Candidate) = .empty;
         defer vst_scan_mod.freeCandidates(app.allocator, &cands);
@@ -4817,8 +4828,15 @@ fn startPluginScan(app: *App, io: std.Io) void {
         }
     }
     if (pm.scan_mods.items.len == 0) {
-        // 没扫到 .vst3 不算错：音色库可能已经开扫了（结果列表照样会出 [音色库] 行）
-        if (app.sf2_scan == null) app.setToast("没有扫到 .vst3 模块，也没有扫到 .sf2 音色库");
+        // 没扫到 .vst3 不算错：音色库可能已经开扫了（结果列表照样会出 [音色库] 行）。
+        // 但**仍要走一遍扫描收尾**：与旧缓存合并后调用 `dropMissingFiles`，剔除磁盘上
+        // 已不存在的旧条目（典型：data 目录从 Windows 拷到 Linux，旧缓存里的 C:\ 路径
+        // 永远扫不到也永远不消失）。空结果时走 `finishPluginScan` 同样会保存缓存并刷新预设分类。
+        pm.scan_next = 0;
+        pm.scan_crashes = 0;
+        pm.scan_discard = false;
+        pm.scan_out_len = 0;
+        finishPluginScan(app, io, 0);
         return;
     }
     pm.scan_next = 0;
@@ -6706,11 +6724,10 @@ test "main: 大字号字体 = 普通字号的 4×（逻辑度量一致，不串 
     try std.testing.expectApproxEqAbs(f.measure("120") * 4.0, fb.measure("120"), 6.0);
     // 字号翻倍后仍然能装进敲击测速的按钮（300 宽窗口 − 24 边 → 276）
     try std.testing.expect(fb.measure("999") < 276.0);
-    // **菜单勾选槽**：BPM 菜单里“节拍器”被勾上时标签前缀两空格，
-    // 要足够宽装下自绘对勾（10px）→ 否则勾会压到文字上。
-    // **菜单勾选槽**：BPM 菜单里“节拍器”被勾上时标签前缀**三个空格**，
-    // 要足够宽装下自绘对勾（10px）→ 否则勾会压到文字上（实测本字体空格 3.59 px/字）。
-    try std.testing.expect(f.measure("   ") >= 10.0);
+    // **菜单勾选槽**：BPM 菜单里“节拍器”被勾上时标签前缀**三个空格**。
+    // 文字起点 = 菜单 x + 8，对勾占 x+5..x+15 → 三个空格只需至少 ~7px 的宽度；
+    // 不依赖特定系统字体（Windows 微软雅黑 ≈10.8px，Linux Noto CJK 更窄但仍安全）。
+    try std.testing.expect(f.measure("   ") >= 7.0);
     try std.testing.expect(f.measure("节拍器") + 16.0 + 12.0 < 140.0); // 菜单宽 140 里装得下（勾选槽 + 文字）
 }
 

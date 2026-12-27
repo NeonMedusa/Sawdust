@@ -559,12 +559,9 @@ const PathParts = struct {
     n: usize = 0,
 };
 
-fn pathCompEql(a: []const u8, b: []const u8) bool {
+fn pathCompEql(a: []const u8, b: []const u8, case_insensitive: bool) bool {
     if (a.len != b.len) return false;
-    // Windows 文件系统大小写不敏感；其它平台只对 Windows 盘符（"C:"）忽略大小写——
-    // 存档里的历史路径可能来自 Windows，再拷到 macOS/Linux，盘符本身仍应匹配。
-    const drive = a.len == 2 and a[1] == ':';
-    if (builtin.os.tag == .windows or drive) {
+    if (case_insensitive) {
         for (a, b) |x, y| if (std.ascii.toUpper(x) != std.ascii.toUpper(y)) return false;
         return true;
     }
@@ -779,9 +776,12 @@ pub fn relPathForSave(base_in: []const u8, abs_in: []const u8, buf: []u8) []cons
     const abs = normSlashes(abs_in, &ab);
     const rb = splitPathParts(base) orelse return "";
     const ra = splitPathParts(abs) orelse return "";
-    if (!pathCompEql(rb.root, ra.root)) return "";
+    // 大小写规则按**路径语法**而不是宿主 OS：Windows 盘符路径任意平台上都忽略大小写，
+    // POSIX 根 `/` 保持大小写敏感（跨平台读旧工程/算锚点时不再因 OS 不同得出两种结果）。
+    const case_insensitive = rb.root.len == 2 or ra.root.len == 2;
+    if (!pathCompEql(rb.root, ra.root, case_insensitive)) return "";
     var k: usize = 0;
-    while (k < rb.n and k < ra.n and pathCompEql(rb.comps[k], ra.comps[k])) k += 1;
+    while (k < rb.n and k < ra.n and pathCompEql(rb.comps[k], ra.comps[k], case_insensitive)) k += 1;
     // 拼：`../` × (rb.n - k) + ra.comps[k..]
     var n: usize = 0;
     var i: usize = k;
@@ -7224,11 +7224,27 @@ pub const App = struct {
         const rule = w.rule;
         var best: ?*const MediaRelocate.Cand = null;
         var best_hit: u8 = 0;
+        var best_score: i64 = std.math.minInt(i64);
+        var best_name = false;
         for (w.files.items) |*c| {
             const h = mediaCandHitBits(rule, r, c);
-            if (best == null or @popCount(h) > @popCount(best_hit)) {
+            const hits: u8 = @intCast(@popCount(h));
+            const sc = mediaCandScore(r, c);
+            const name_hit = (h & MediaRelocate.cueBit(.name)) != 0;
+            // 确定性平局裁决：命中数 → 同目录前缀分 → 同名优先 → 路径字典序。
+            // 不能依赖 readdir 顺序（不同文件系统/系统下目录枚举顺序不同，诊断文案会漂）。
+            const better = if (best) |bi| blk: {
+                const best_hits: u8 = @intCast(@popCount(best_hit));
+                if (hits != best_hits) break :blk hits > best_hits;
+                if (sc != best_score) break :blk sc > best_score;
+                if (name_hit != best_name) break :blk name_hit;
+                break :blk std.mem.lessThan(u8, c.path, bi.path);
+            } else true;
+            if (better) {
                 best = c;
                 best_hit = h;
+                best_score = sc;
+                best_name = name_hit;
             }
         }
         var b: [512]u8 = undefined;
@@ -23599,6 +23615,9 @@ test "app: 相对兜底路径——同盘才算、`..` 不限层数、跨盘/非
     try std.testing.expectEqualStrings("audio/kick.wav", relPathForSave("D:/proj", "D:\\proj/audio/kick.wav", &buf));
     // Windows 盘符大小写不敏感
     try std.testing.expectEqualStrings("audio/kick.wav", relPathForSave("d:\\proj", "D:\\proj\\audio\\kick.wav", &buf));
+    // POSIX 根路径在任意平台上都按大小写敏感处理（与宿主 OS 无关）
+    try std.testing.expectEqualStrings("audio/kick.wav", relPathForSave("/proj", "/proj/audio/kick.wav", &buf));
+    try std.testing.expectEqualStrings("../sub/kick.wav", relPathForSave("/proj/Sub", "/proj/sub/kick.wav", &buf));
 }
 
 test "app: 媒体重定位——相对兜底必须指纹校验（不偷换同名不同内容的文件）" {
@@ -24196,7 +24215,9 @@ test "app: 媒体重定位——五条线索 AND 勾选：勾/取消即时重算
     try std.testing.expectEqual(@as(usize, 1), row.cand_n);
 
     // ⑧ 只差一条时，诊断告诉用户该取消勾哪一条：
-    //    「名称 + 后缀 + 指纹」找不到 → 最接近 sz（同名同后缀，只差指纹）
+    //    当前规则「名称 + 后缀 + 尺寸 + 指纹」找不到 → 最接近 sz（同名同后缀同尺寸，只差指纹）。
+    //    renamed 也命中 3 条（指纹/尺寸/后缀），与 sz 平局；诊断必须确定性优先同名，
+    //    结果不能依赖 readdir 顺序。
     app.setMediaRule(.fp, true);
     try std.testing.expectEqual(@as(?[]u8, null), row.cand);
     try std.testing.expect(std.mem.indexOf(u8, row.miss.?, "最接近") != null);

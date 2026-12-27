@@ -9,8 +9,11 @@
 
 `audio_pref.zig` 保存后端（设置页下拉：Windows 仅 `自动（WASAPI）`；Linux 为
 自动 / PulseAudio / ALSA / JACK）、播放设备名称、是否请求 WASAPI 独占（`audio_exclusive`）
-与每周期帧数（`audio_buffer_frames`，0 = 设备/后端默认，上限 4096）。
+与每周期帧数（`audio_buffer_frames`，0 = 设备/后端默认；设置页对数滑块 32–2048 帧）。
 切换后端会清空已选设备并强制关闭独占（不同后端设备名不通用）。
+设置页打开时会用临时 `ma_context_init` 探测各显式后端可用性：不可用项置灰禁用，
+“自动”会显示 `自动（当前：实际后端名）`（来自 `Engine.activeBackendName()` / `ctx.backend`）；
+若启动时手选后端失败回退自动，设置页底部显示回退提示。
 名称而非 `ma_device_id` 是持久化键：后者是后端私有二进制联合体，驱动更新、重插设备
 和重启后都不保证稳定。
 
@@ -28,7 +31,7 @@
 导出进行中不切（设备已被独占停用），`pending` 保留到导出结束。
 
 **后端切换仍需重启**：换后端 = 重建 `ma_context`，影响面比设备大得多，暂不做热切换。
-设备列表在**打开设置页时重新枚举**（运行中新插的设备能立刻看到）。
+设备列表与后端可用性在**打开设置页时重新枚举/探测**（运行中新插的设备、后启动的 Pulse/JACK 服务能立刻看到）。
 
 ### 低延迟（播放/采集拆流 / 独占 / 缓冲帧数 / 监听 FIFO）
 
@@ -42,15 +45,18 @@
   重开并把原因记在 `Engine.exclusiveFallback()`；设置页警示行 + 切换 toast 显示「独占不可用（原因）→ 已回退共享」。
 - **监听缓冲**（`src/monitor_fifo.zig`，`MonitorFifo`）：每条采集流一个 FIFO；capture 回调写（仅监听开时）、
   播放 render 回调读；预填目标默认 ~30ms（设置页「监听缓冲」可按 1–100 **毫秒**调节，
-  按引擎采样率换算为帧；高水位 = 2×目标，容量固定 ~250ms）。调小可降低监听延迟，
-  但太小可能欠载/断续/爆音；只影响实时监听，不影响录音干声与导出。运行时调水位由
+  按引擎采样率换算为帧；高水位 = 2×目标，容量 ~250ms 且至少 2×周期）。调小可降低监听延迟，
+  但太小可能欠载/断续/爆音；**水位 target 自动 ≥ 设备周期帧数**（否则整块回调会导致有规律断续），
+  设置页会提示实际自动抬高的值；只影响实时监听，不影响录音干声与导出。运行时调水位由
   `MonitorFifo.setWatermarks()` 原子发布，消费侧下一次 `read` 自动裁旧重预填；监听关/无路由时 `discard()` 清旧数据。
-- **每周期帧数**：`periodSizeInFrames`（预设 默认 / 64 / 128 / 256 / 512 / 1024；按
-  `audio_pref.supportsBufferFrames` 能力显示）。
+- **每周期帧数**：`periodSizeInFrames`（设置页**对数滑块 32–2048 帧** + 「默认」按钮回 0；
+  低端 32/40/100 也能精确选到；按 `audio_pref.supportsBufferFrames` 能力显示）。
+  Pulse/ALSA 会作为设备周期 hint；**JACK 周期由服务端决定，滑块禁用并显示当前服务端周期**
+  （miniaudio JACK 后端忽略客户端 period 请求，且只支持默认设备）。
+  该周期同时传给 playback sink 与 capture-only 流（采集流在周期设置变化时自动重建）。
   共享模式下客户端周期受引擎混音周期限制——设置页「实际（共享/独占）：N 帧/周期 × K 周期 =
   … ≈ X ms @ sr」直接读 `Engine.outputInfo()`（sink `info()`：`internalPeriodSizeInFrames` /
-  `internalPeriods` / `playback.shareMode`）；请求值与实际不同会给一行说明，WASAPI 共享模式
-  另提示实际周期可能被系统混音器对齐。
+  `internalPeriods` / `playback.shareMode`）；请求值与实际不同会给一行说明。
 
 ### 导出
 
