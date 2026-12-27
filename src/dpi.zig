@@ -24,6 +24,8 @@ const std = @import("std");
 pub const Source = enum {
     /// 用户固定值（auto = false，不检测）
     settings,
+    /// macOS `NSWindow.backingScaleFactor`（Retina = 2；权威值）
+    macos_backing,
     /// Windows `GetDpiForWindow`（per-monitor DPI）
     windows_dpi,
     /// XSETTINGS `Gdk/WindowScalingFactor`
@@ -42,6 +44,7 @@ pub const Source = enum {
     pub fn label(self: Source) []const u8 {
         return switch (self) {
             .settings => "设置",
+            .macos_backing => "macOS Retina 缩放",
             .windows_dpi => "Windows 系统 DPI",
             .xs_scaling, .xs_dpi => "XSETTINGS",
             .xft_dpi => "Xft.dpi",
@@ -62,6 +65,8 @@ const phys_max_scale: f32 = 2.0;
 
 /// 各后端的原始输入（X11 填 XSETTINGS/Xft/mm；Windows 只填 `windows_dpi`）。
 pub const Raw = struct {
+    /// macOS：`NSWindow.backingScaleFactor`（0 = 无；Retina = 2）
+    macos_backing: f32 = 0,
     /// Windows：`GetDpiForWindow`（0 = 无）
     windows_dpi: f32 = 0,
     /// XSETTINGS `Gdk/WindowScalingFactor`（0 = 无；1 = 100%）
@@ -129,7 +134,11 @@ pub fn fillEnv(raw: *Raw) void {
 /// 阶梯：**命中即返回**（绝不相乘）
 pub fn fromRaw(raw: Raw) Result {
     const r = Result{};
-    // 1. Windows 系统 DPI（per-monitor；用户把窗口拖到另一块屏时会变）
+    // 1. macOS Retina：backingScaleFactor 是权威值（逻辑点 → 物理像素）
+    if (raw.macos_backing >= 1.0) {
+        return r.set(raw.macos_backing, .macos_backing, "macOS 缩放 = {d:.0}x", .{raw.macos_backing});
+    }
+    // 2. Windows 系统 DPI（per-monitor；用户把窗口拖到另一块屏时会变）
     if (raw.windows_dpi >= 48.0) {
         return r.set(raw.windows_dpi / 96.0, .windows_dpi, "Windows 系统 DPI = {d:.0}", .{raw.windows_dpi});
     }

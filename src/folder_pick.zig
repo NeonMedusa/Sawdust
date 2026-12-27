@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const win_cc = @import("win_abi.zig").win_cc;
 
 pub const supported = builtin.os.tag == .windows;
 
@@ -132,10 +133,10 @@ const com = if (builtin.os.tag == .windows) struct {
     const options: u32 = 0x0000_0020 | 0x0000_0040 | 0x0000_0800 | 0x0000_0008;
     const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
 
-    extern "ole32" fn CoCreateInstance(*const Guid, ?*anyopaque, u32, *const Guid, *?*anyopaque) callconv(.winapi) i32;
-    extern "ole32" fn CoTaskMemFree(?*anyopaque) callconv(.winapi) void;
-    extern "ole32" fn CoInitializeEx(?*anyopaque, u32) callconv(.winapi) i32;
-    extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+    extern "ole32" fn CoCreateInstance(*const Guid, ?*anyopaque, u32, *const Guid, *?*anyopaque) callconv(win_cc) i32;
+    extern "ole32" fn CoTaskMemFree(?*anyopaque) callconv(win_cc) void;
+    extern "ole32" fn CoInitializeEx(?*anyopaque, u32) callconv(win_cc) i32;
+    extern "ole32" fn CoUninitialize() callconv(win_cc) void;
 
     // COM vtable = 函数指针数组，按接口声明顺序取下标。
     // **顺序不能错**（继承链：IUnknown → IModalWindow → IFileDialog → IFileOpenDialog）
@@ -146,12 +147,12 @@ const com = if (builtin.os.tag == .windows) struct {
     const vt_get_result = 20; // IFileDialog::GetResult(IShellItem**)
     const si_get_display_name = 5; // IShellItem::GetDisplayName(SIGDN, PWSTR*)
 
-    const ReleaseFn = *const fn (*anyopaque) callconv(.winapi) u32;
-    const ShowFn = *const fn (*anyopaque, ?*anyopaque) callconv(.winapi) i32;
-    const SetOptionsFn = *const fn (*anyopaque, u32) callconv(.winapi) i32;
-    const SetTitleFn = *const fn (*anyopaque, [*:0]const u16) callconv(.winapi) i32;
-    const GetResultFn = *const fn (*anyopaque, *?*anyopaque) callconv(.winapi) i32;
-    const GetDisplayNameFn = *const fn (*anyopaque, u32, *?[*:0]u16) callconv(.winapi) i32;
+    const ReleaseFn = *const fn (*anyopaque) callconv(win_cc) u32;
+    const ShowFn = *const fn (*anyopaque, ?*anyopaque) callconv(win_cc) i32;
+    const SetOptionsFn = *const fn (*anyopaque, u32) callconv(win_cc) i32;
+    const SetTitleFn = *const fn (*anyopaque, [*:0]const u16) callconv(win_cc) i32;
+    const GetResultFn = *const fn (*anyopaque, *?*anyopaque) callconv(win_cc) i32;
+    const GetDisplayNameFn = *const fn (*anyopaque, u32, *?[*:0]u16) callconv(win_cc) i32;
 
     /// 取 `obj` 的 vtable 第 `slot` 项并转成具体签名
     inline fn vt(obj: *anyopaque, slot: usize, comptime Fn: type) Fn {

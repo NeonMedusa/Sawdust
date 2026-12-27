@@ -16,6 +16,8 @@ pub const Backend = enum(u8) {
     pulse = 1,
     alsa = 2,
     jack = 3,
+    /// macOS 的 CoreAudio（偏好持久化用 4，避免与已发布设置的 jack=3 冲突）
+    coreaudio = 4,
 };
 
 pub const device_name_cap = 256;
@@ -82,6 +84,7 @@ pub fn label(b: Backend) []const u8 {
         .pulse => "PulseAudio",
         .alsa => "ALSA",
         .jack => "JACK",
+        .coreaudio => "CoreAudio",
     };
 }
 
@@ -92,6 +95,7 @@ pub fn displayLabel(b: Backend) []const u8 {
         .pulse => "PulseAudio",
         .alsa => "ALSA",
         .jack => "JACK",
+        .coreaudio => "CoreAudio",
     };
 }
 
@@ -105,23 +109,27 @@ pub fn supportsExclusive(b: Backend) bool {
     return backendIsWasapi(b);
 }
 
-/// 每周期帧数（`periodSizeInFrames`）按后端能力显示；当前 miniaudio 的四种后端都接受该 hint。
+/// 每周期帧数（`periodSizeInFrames`）按后端能力显示；当前 miniaudio 的五种后端都接受该 hint。
 pub fn supportsBufferFrames(b: Backend) bool {
     return switch (b) {
-        .auto, .pulse, .alsa, .jack => true,
+        .auto, .pulse, .alsa, .jack, .coreaudio => true,
     };
 }
 
-/// 可选后端（Windows 只有 WASAPI：miniaudio 的 wasapi 是默认且唯一推荐，其余是历史兜底）。
+/// 可选后端（Windows 只有 WASAPI：miniaudio 的 wasapi 是默认且唯一推荐；
+/// macOS 只有 CoreAudio；Linux 可显式选 pulse/alsa/jack）。
 pub const options: []const Backend = if (exclusive_supported)
     &.{.auto}
+else if (builtin.os.tag == .macos)
+    &.{ .auto, .coreaudio }
 else
     &.{ .auto, .pulse, .alsa, .jack };
 
-/// miniaudio 的 `ma_backend` 编号（pulseaudio=7 / alsa=8 / jack=9）；`.auto` 返回 null。
+/// miniaudio 的 `ma_backend` 编号（coreaudio=3 / pulseaudio=7 / alsa=8 / jack=9）；`.auto` 返回 null。
 pub fn maBackend(b: Backend) ?c_uint {
     return switch (b) {
         .auto => null,
+        .coreaudio => 3,
         .pulse => 7,
         .alsa => 8,
         .jack => 9,
@@ -186,6 +194,7 @@ pub fn backendFromInt(n: i32) Backend {
         1 => .pulse,
         2 => .alsa,
         3 => .jack,
+        4 => .coreaudio,
         else => .auto,
     };
 }

@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const win_cc = @import("win_abi.zig").win_cc;
 const host = @import("vst_host.zig");
 const vst_scan = @import("vst_scan.zig");
 const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
@@ -25,15 +26,15 @@ const MSG = extern struct {
     pt: POINT,
     lPrivate: u32 = 0,
 };
-extern "user32" fn PeekMessageW(*MSG, ?*anyopaque, u32, u32, u32) callconv(.winapi) i32;
-extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) i32;
-extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) isize;
-extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+extern "user32" fn PeekMessageW(*MSG, ?*anyopaque, u32, u32, u32) callconv(win_cc) i32;
+extern "user32" fn TranslateMessage(*const MSG) callconv(win_cc) i32;
+extern "user32" fn DispatchMessageW(*const MSG) callconv(win_cc) isize;
+extern "kernel32" fn Sleep(u32) callconv(win_cc) void;
 
 // 控制台接驳（GUI 子系统 exe 的 CLI 模式）
-extern "kernel32" fn AttachConsole(dwProcessId: u32) callconv(.winapi) i32;
-extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn SetStdHandle(nStdHandle: u32, hHandle: ?*anyopaque) callconv(.winapi) i32;
+extern "kernel32" fn AttachConsole(dwProcessId: u32) callconv(win_cc) i32;
+extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(win_cc) ?*anyopaque;
+extern "kernel32" fn SetStdHandle(nStdHandle: u32, hHandle: ?*anyopaque) callconv(win_cc) i32;
 extern "kernel32" fn CreateFileW(
     lpFileName: [*:0]const u16,
     dwDesiredAccess: u32,
@@ -42,7 +43,7 @@ extern "kernel32" fn CreateFileW(
     dwCreationDisposition: u32,
     dwFlagsAndAttributes: u32,
     hTemplateFile: ?*anyopaque,
-) callconv(.winapi) ?*anyopaque;
+) callconv(win_cc) ?*anyopaque;
 
 /// 接上**父控制台**（`ATTACH_PARENT_PROCESS`）——GUI 子系统的 exe 从终端启动时，
 /// 标准句柄可能为 NULL（`std.debug.print` 无处可去）。策略：
@@ -179,6 +180,18 @@ pub fn cliMain(init: std.process.Init) !u8 {
     }
     // 默认扫描目录（按平台）
     const defaults_linux = [_][]const u8{ "/usr/lib/vst3", "/usr/local/lib/vst3" };
+    // macOS：`~` 不会被 std.fs 自动展开，运行时拼 HOME（取不到则只留系统级目录）
+    var macos_home_buf: [1024]u8 = undefined;
+    var defaults_macos: [2][]const u8 = .{ "/Library/Audio/Plug-Ins/VST3", "" };
+    var defaults_macos_n: usize = 1;
+    if (std.c.getenv("HOME")) |hv| {
+        const home = std.mem.span(hv);
+        const p = std.fmt.bufPrint(&macos_home_buf, "{s}/Library/Audio/Plug-Ins/VST3", .{home}) catch "";
+        if (p.len > 0) {
+            defaults_macos[defaults_macos_n] = p;
+            defaults_macos_n += 1;
+        }
+    }
     const defaults_win = [_][]const u8{
         "C:\\Program Files\\Common Files\\VST3",
         "C:\\Program Files (x86)\\Common Files\\VST3",
@@ -187,6 +200,8 @@ pub fn cliMain(init: std.process.Init) !u8 {
         dirs[0..nd]
     else if (comptime builtin.os.tag == .linux)
         &defaults_linux
+    else if (comptime builtin.os.tag == .macos)
+        defaults_macos[0..defaults_macos_n]
     else
         &defaults_win;
 
@@ -345,7 +360,7 @@ fn editorSmoke(alloc: std.mem.Allocator, path: []const u8, secs: u32) void {
     // 诊断用：SAWDUST_EDITOR_WRAP=1 时先建一个"包装父窗口"，把编辑器嵌进去
     // （复现主程序里的"嵌进宿主窗口"场景；null = 顶层窗口）
     var wrap: ?*anyopaque = null;
-    if (comptime builtin.os.tag != .windows) {
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .macos) {
         if (std.c.getenv("SAWDUST_EDITOR_WRAP") != null) {
             wrap = @import("vst_editor_x11.zig").create(null, "Sawdust - 包装窗口", 1000, 800);
             if (wrap) |w| @import("vst_editor_x11.zig").show(w);
