@@ -24,9 +24,16 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const win_cc = @import("win_abi.zig").win_cc;
 const vst3 = @import("zig_vst3");
-/// X11 编辑器后端（仅非 Windows 编译；Windows 用本文件里的 Win32 实现）
-const editor_x11 = if (builtin.os.tag == .windows) struct {} else @import("vst_editor_x11.zig");
+/// 编辑器后端：Windows 用本文件里的 Win32 实现；Linux 用 X11；macOS 首版用空实现占位
+/// （插件加载/参数/状态/音频可用，原生插件 UI 待 NSView 后端补齐）。
+const editor_x11 = if (builtin.os.tag == .windows)
+    struct {}
+else if (builtin.os.tag == .macos)
+    @import("vst_editor_macos.zig")
+else
+    @import("vst_editor_x11.zig");
 
 /// 编辑器编辑环形队列长度（每条 16B；UI 每帧排空，容量按“极端扫动一帧上百条”留裕量）
 const edit_ring_len = 256;
@@ -342,8 +349,8 @@ const MemStream = struct {
 
 /// 注：用 **LoadLibraryW**（ANSI 版按系统代码页解释路径——含中文等非 ANSI
 /// 字符的路径会解析失败；实测“GuitarD - 副本.vst3”加载失败而 ASCII 名可用）。
-extern "kernel32" fn LoadLibraryW([*:0]const u16) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn SetErrorMode(u32) callconv(.winapi) u32;
+extern "kernel32" fn LoadLibraryW([*:0]const u16) callconv(win_cc) ?*anyopaque;
+extern "kernel32" fn SetErrorMode(u32) callconv(win_cc) u32;
 
 /// 抑制 loader 硬错误弹框（**实测教训**：`LoadLibraryA` 一个损坏/0 字节镜像时，
 /// Windows 会弹**模态**“损坏的映像”框并卡住进程——扫描目录里的垃圾 dll 时
@@ -352,8 +359,8 @@ extern "kernel32" fn SetErrorMode(u32) callconv(.winapi) u32;
 const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
 var error_mode_set: bool = if (builtin.os.tag == .windows) false else true;
-extern "kernel32" fn FreeLibrary(*anyopaque) callconv(.winapi) i32;
-extern "kernel32" fn GetProcAddress(*anyopaque, [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+extern "kernel32" fn FreeLibrary(*anyopaque) callconv(win_cc) i32;
+extern "kernel32" fn GetProcAddress(*anyopaque, [*:0]const u8) callconv(win_cc) ?*const anyopaque;
 
 // ── 参数变更基础设施（阶段 4；音频线程零分配）──
 
@@ -1509,6 +1516,8 @@ pub const Plugin = struct {
 
         const platform_type = if (comptime builtin.os.tag == .windows)
             iplugview.PlatformType.kPlatformTypeHWND
+        else if (comptime builtin.os.tag == .macos)
+            iplugview.PlatformType.kPlatformTypeNSView
         else
             iplugview.PlatformType.kPlatformTypeX11EmbedWindowID;
         if (view.vtable.isPlatformTypeSupported(view, platform_type) != btypes.kResultOk) {
@@ -2429,7 +2438,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WNDCLASSEXW = extern struct {
     cbSize: u32 = 0,
     style: u32 = 0,
-    lpfnWndProc: ?*const fn (?*anyopaque, u32, usize, isize) callconv(.winapi) isize = null,
+    lpfnWndProc: ?*const fn (?*anyopaque, u32, usize, isize) callconv(win_cc) isize = null,
     cbClsExtra: i32 = 0,
     cbWndExtra: i32 = 0,
     hInstance: ?*anyopaque = null,
@@ -2442,21 +2451,21 @@ const WNDCLASSEXW = extern struct {
 };
 const RECT = extern struct { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 };
 
-extern "kernel32" fn GetModuleHandleW(?[*:0]const u16) callconv(.winapi) ?*anyopaque;
-extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(.winapi) u16;
-extern "user32" fn CreateWindowExW(u32, [*:0]const u16, ?[*:0]const u16, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn DestroyWindow(*anyopaque) callconv(.winapi) i32;
-extern "user32" fn DefWindowProcW(*anyopaque, u32, usize, isize) callconv(.winapi) isize;
-extern "user32" fn SetWindowLongPtrW(*anyopaque, i32, isize) callconv(.winapi) isize;
-extern "user32" fn GetWindowLongPtrW(*anyopaque, i32) callconv(.winapi) isize;
-extern "user32" fn SetWindowPos(?*anyopaque, ?*anyopaque, i32, i32, i32, i32, u32) callconv(.winapi) i32;
-extern "user32" fn SetWindowRgn(?*anyopaque, ?*anyopaque, i32) callconv(.winapi) i32;
-extern "user32" fn EnableWindow(?*anyopaque, i32) callconv(.winapi) i32;
-extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(.winapi) ?*anyopaque;
-extern "gdi32" fn CombineRgn(?*anyopaque, ?*anyopaque, ?*anyopaque, i32) callconv(.winapi) i32;
-extern "gdi32" fn DeleteObject(?*anyopaque) callconv(.winapi) i32;
-extern "user32" fn SetFocus(*anyopaque) callconv(.winapi) ?*anyopaque;
-extern "user32" fn ShowWindow(?*anyopaque, i32) callconv(.winapi) i32;
+extern "kernel32" fn GetModuleHandleW(?[*:0]const u16) callconv(win_cc) ?*anyopaque;
+extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(win_cc) u16;
+extern "user32" fn CreateWindowExW(u32, [*:0]const u16, ?[*:0]const u16, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn DestroyWindow(*anyopaque) callconv(win_cc) i32;
+extern "user32" fn DefWindowProcW(*anyopaque, u32, usize, isize) callconv(win_cc) isize;
+extern "user32" fn SetWindowLongPtrW(*anyopaque, i32, isize) callconv(win_cc) isize;
+extern "user32" fn GetWindowLongPtrW(*anyopaque, i32) callconv(win_cc) isize;
+extern "user32" fn SetWindowPos(?*anyopaque, ?*anyopaque, i32, i32, i32, i32, u32) callconv(win_cc) i32;
+extern "user32" fn SetWindowRgn(?*anyopaque, ?*anyopaque, i32) callconv(win_cc) i32;
+extern "user32" fn EnableWindow(?*anyopaque, i32) callconv(win_cc) i32;
+extern "gdi32" fn CreateRectRgn(i32, i32, i32, i32) callconv(win_cc) ?*anyopaque;
+extern "gdi32" fn CombineRgn(?*anyopaque, ?*anyopaque, ?*anyopaque, i32) callconv(win_cc) i32;
+extern "gdi32" fn DeleteObject(?*anyopaque) callconv(win_cc) i32;
+extern "user32" fn SetFocus(*anyopaque) callconv(win_cc) ?*anyopaque;
+extern "user32" fn ShowWindow(?*anyopaque, i32) callconv(win_cc) i32;
 /// `ShowWindow`：激活并显示
 const SW_SHOW: i32 = 5;
 
@@ -2532,7 +2541,7 @@ fn ensureEditorClass() bool {
     return true;
 }
 
-fn editorWndProc(hwnd: ?*anyopaque, msg: u32, wparam: usize, lparam: isize) callconv(.winapi) isize {
+fn editorWndProc(hwnd: ?*anyopaque, msg: u32, wparam: usize, lparam: isize) callconv(win_cc) isize {
     const raw = GetWindowLongPtrW(@ptrCast(hwnd), GWLP_USERDATA);
     const pl: ?*Plugin = if (raw != 0) @ptrFromInt(@as(usize, @bitCast(raw))) else null;
     switch (msg) {

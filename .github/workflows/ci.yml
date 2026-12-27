@@ -1,0 +1,110 @@
+# Sawdust CI —— PR 与 main 分支的门槛检查。
+#
+# 覆盖三平台（Windows / Linux / macOS）。macOS 使用 Intel(x86_64) 运行器
+# `macos-15-intel`，并显式以 `-Dtarget=x86_64-macos.12.0` 构建/测试，
+# 明确锁定「macOS 12 + x86_64」这一最低支持环境（arm64 切片在发版时由
+# `macos/package.sh` 交叉编译并 lipo 合并为 universal，见 release.yml）。
+#
+# 运行器说明：GitHub 的 macos-12 / macos-13（Intel）运行器已先后退役，
+# 目前唯一在役的 x86_64 运行器是 macos-15-intel（可用至 2027 年秋）。
+# 产物的最低部署版本由 `-Dtarget=x86_64-macos.12.0` 锁定为 macOS 12.0。
+#
+# policy 作业仅在 PR 上跑（提交信息 / 测试登记，base sha 取自 PR）。
+# 格式检查只跑一次（Linux 作业），与 contributing.md 约定一致。
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  policy:
+    name: 策略检查（提交信息 / 测试登记）
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出（含 submodule，取全历史）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: "提交信息格式（type(scope): 简述）"
+        run: bash .github/scripts/check-commit-msg.sh "${{ github.event.pull_request.base.sha }}"
+
+      - name: 新增测试文件登记检查
+        run: bash .github/scripts/check-test-registration.sh "${{ github.event.pull_request.base.sha }}"
+
+      - name: UI 改动提醒（手动验证）
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          if git diff --name-only "$base..HEAD" -- 'src/view_*.zig' 'src/ui.zig' 'src/main.zig' | grep -q .; then
+            echo "::notice::检测到 UI 代码改动（view_*/ui/main），zig build test 不覆盖绘制路径，请本地构建后手动验证。"
+          fi
+
+  build-test:
+    name: 构建与测试（${{ matrix.platform }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+            build-flags: ""
+            run-fmt: true
+          - platform: windows
+            os: windows-latest
+            build-flags: ""
+            run-fmt: false
+          - platform: macos-x86_64
+            os: macos-15-intel
+            build-flags: "-Dtarget=x86_64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            run-fmt: false
+          - platform: macos-arm64
+            os: macos-15
+            build-flags: "-Dtarget=aarch64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            run-fmt: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: 检出（含 submodule）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 安装 Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: 安装 Linux 依赖（X11 开发头文件）
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev
+
+      - name: 格式检查（zig fmt，仅 Linux 跑一次）
+        if: matrix.run-fmt
+        run: zig fmt --check src build.zig
+
+      - name: 构建（Debug）
+        run: zig build ${{ matrix.build-flags }}
+
+      - name: 单元测试（Debug）
+        run: zig build test ${{ matrix.build-flags }} --summary all
+
+      - name: 构建（ReleaseFast）
+        run: zig build ${{ matrix.build-flags }} -Doptimize=ReleaseFast
+
+      - name: 单元测试（ReleaseFast）
+        run: zig build test ${{ matrix.build-flags }} -Doptimize=ReleaseFast --summary all

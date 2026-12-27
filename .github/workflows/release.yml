@@ -1,0 +1,220 @@
+# Sawdust Release —— push v* tag 时构建三平台产物并发布到 GitHub Release。
+#
+# 流程：校验版本号一致 → 三平台 ReleaseFast 测试 + 构建 → macOS 两架构合并打包
+#       → 汇总 SHA256 → 建 Release。
+# 产物：
+#   Windows: Sawdust.exe                    （x64，ReleaseFast）
+#   Linux:   Sawdust-Linux-amd64            （-Dcpu=baseline，动态链接 X11）
+#   macOS:   Sawdust-macOS-universal.zip    （universal x86_64+arm64，最低 macOS 12.0）
+#
+# macOS 两个架构各自在原生运行器上编译并测试（非交叉编译）：
+#   x86_64 → macos-15-intel（Intel），-Dtarget=x86_64-macos.12.0
+#   arm64  → macos-15（Apple Silicon），  -Dtarget=aarch64-macos.12.0
+# 再由 package-macos 用 package.sh 把两个切片 lipo 合并、组装 .app、ad-hoc 签名并 zip。
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  version-check:
+    name: 版本号一致性（tag / app.zig / build.zig.zon）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出（含 submodule）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 校验版本号
+        run: bash .github/scripts/check-version.sh "$GITHUB_REF_NAME"
+
+  build:
+    name: 构建产物（${{ matrix.platform }}）
+    needs: version-check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+            test-flags: ""
+            artifact-name: dist-windows
+            artifact-path: zig-out/bin/Sawdust.exe
+          - platform: linux
+            os: ubuntu-latest
+            test-flags: "-Dcpu=baseline"
+            artifact-name: dist-linux
+            artifact-path: Sawdust-Linux-amd64
+          - platform: macos-x86_64
+            os: macos-15-intel
+            test-flags: "-Dtarget=x86_64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            artifact-name: macos-slice-x86_64
+            artifact-path: Sawdust-x86_64
+          - platform: macos-arm64
+            os: macos-15
+            test-flags: "-Dtarget=aarch64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            artifact-name: macos-slice-arm64
+            artifact-path: Sawdust-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: 检出（含 submodule）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 安装 Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: 安装 Linux 依赖（X11 开发头文件）
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxcursor-dev
+
+      - name: 单元测试（ReleaseFast，发版前必做）
+        run: zig build test ${{ matrix.test-flags }} -Doptimize=ReleaseFast --summary all
+
+      # ── Windows ──
+      - name: 构建（Windows，ReleaseFast）
+        if: matrix.platform == 'windows'
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: 校验版本串（Windows）
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          if (-not (Select-String -Path 'zig-out/bin/Sawdust.exe' -Pattern ("V" + $ver) -SimpleMatch -Quiet)) {
+            Write-Error "二进制内未找到版本串 V$ver"; exit 1
+          }
+          Write-Host "版本串 V$ver 已确认"
+
+      # ── Linux ──
+      - name: 构建（Linux，ReleaseFast / cpu=baseline）
+        if: matrix.platform == 'linux'
+        run: zig build -Dcpu=baseline -Doptimize=ReleaseFast
+
+      - name: 校验动态依赖（仅系统库）
+        if: matrix.platform == 'linux'
+        run: |
+          ldd zig-out/bin/Sawdust
+          if ldd zig-out/bin/Sawdust | grep -q "not found"; then
+            echo "::error::存在未解析的动态库依赖"; exit 1
+          fi
+
+      - name: 校验版本串（Linux）
+        if: matrix.platform == 'linux'
+        run: grep -aF "V${GITHUB_REF_NAME#v}" zig-out/bin/Sawdust
+
+      - name: 重命名产物（Linux）
+        if: matrix.platform == 'linux'
+        run: cp zig-out/bin/Sawdust Sawdust-Linux-amd64
+
+      # ── macOS（两个架构各自 native 编译，产物为单架构切片，供 package-macos 合并）──
+      - name: 构建（macOS，ReleaseFast）
+        if: matrix.platform == 'macos-x86_64' || matrix.platform == 'macos-arm64'
+        run: zig build ${{ matrix.test-flags }} -Doptimize=ReleaseFast
+
+      - name: 重命名切片（macOS）
+        if: matrix.platform == 'macos-x86_64'
+        run: cp zig-out/bin/Sawdust Sawdust-x86_64
+
+      - name: 重命名切片（macOS）
+        if: matrix.platform == 'macos-arm64'
+        run: cp zig-out/bin/Sawdust Sawdust-arm64
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact-name }}
+          path: ${{ matrix.artifact-path }}
+          if-no-files-found: error
+
+  package-macos:
+    name: 打包 macOS .app（universal）
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: 检出（需要 Info.plist 与 package.sh）
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 下载 x86_64 切片
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-slice-x86_64
+          path: dist/x86_64
+
+      - name: 下载 arm64 切片
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-slice-arm64
+          path: dist/arm64
+
+      - name: lipo 合并 + 组装 .app + 签名
+        env:
+          SAWDUST_X86_64: dist/x86_64/Sawdust-x86_64
+          SAWDUST_ARM64: dist/arm64/Sawdust-arm64
+        run: ./macos/package.sh
+
+      - name: 校验版本串与最低版本（macOS）
+        run: |
+          grep -aF "V${GITHUB_REF_NAME#v}" zig-out/Sawdust.app/Contents/MacOS/sawdust
+          vtool -show-build zig-out/Sawdust.app/Contents/MacOS/sawdust
+
+      - name: 压缩为 zip（macOS）
+        run: ditto -c -k --keepParent zig-out/Sawdust.app Sawdust-macOS-universal.zip
+
+      - name: 上传最终产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: Sawdust-macOS-universal.zip
+          if-no-files-found: error
+
+  release:
+    name: 汇总校验和并创建 GitHub Release
+    needs: package-macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 下载最终产物（仅三平台成品，跳过中间切片）
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "dist-*"
+          merge-multiple: true
+
+      - name: 生成 SHA256SUMS.txt 与各产物 .sha256
+        run: |
+          cd dist
+          ls -la
+          for f in *; do
+            [ -f "$f" ] || continue
+            sha256sum "$f" > "$f.sha256"
+          done
+          cat *.sha256 > SHA256SUMS.txt
+          echo "---- SHA256SUMS.txt ----"
+          cat SHA256SUMS.txt
+
+      - name: 发布到 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

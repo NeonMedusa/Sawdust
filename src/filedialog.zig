@@ -27,10 +27,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const win_cc = @import("win_abi.zig").win_cc;
 const port_io = @import("port_io.zig");
 
 const is_windows = builtin.os.tag == .windows;
 const is_linux = builtin.os.tag == .linux;
+const is_macos = builtin.os.tag == .macos;
+const macos_dialog = if (is_macos) @import("macos_dialog.zig") else struct {};
 
 /// **Linux 外部对话框提供者（kdialog → zenity）：已停用，仅保留代码。**
 ///
@@ -40,9 +43,9 @@ const is_linux = builtin.os.tag == .linux;
 pub const linux_external_enabled = false;
 
 /// 本平台是否"有可用的文件选择能力"（含内置自绘选择器）。
-/// 注意：Windows 是系统对话框；Linux 是内置自绘；两者都算 supports。
+/// Windows 系统对话框 / Linux 内置自绘 / macOS 原生 NSOpenPanel/NSSavePanel。
 pub fn supported() bool {
-    return is_windows or is_linux;
+    return is_windows or is_linux or is_macos;
 }
 
 /// Linux 实现：**外部 zenity**（GTK 对话框）——比自己写 XDG portal 便宜得多。
@@ -361,9 +364,9 @@ const win = if (is_windows) struct {
         FlagsEx: u32 = 0,
     };
 
-    extern "comdlg32" fn GetOpenFileNameW(*OPENFILENAMEW) callconv(.winapi) i32;
-    extern "comdlg32" fn GetSaveFileNameW(*OPENFILENAMEW) callconv(.winapi) i32;
-    extern "user32" fn MessageBoxW(?*anyopaque, ?[*:0]const u16, ?[*:0]const u16, u32) callconv(.winapi) i32;
+    extern "comdlg32" fn GetOpenFileNameW(*OPENFILENAMEW) callconv(win_cc) i32;
+    extern "comdlg32" fn GetSaveFileNameW(*OPENFILENAMEW) callconv(win_cc) i32;
+    extern "user32" fn MessageBoxW(?*anyopaque, ?[*:0]const u16, ?[*:0]const u16, u32) callconv(win_cc) i32;
 
     // 标志位
     const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
@@ -485,6 +488,7 @@ pub const ConfirmResult = enum { save, discard, cancel };
 /// "打开"对话框：返回选择的路径（null = 取消或不支持）
 pub fn open(allocator: std.mem.Allocator, owner: ?*anyopaque, title: []const u8, filter: []const u8) !?[]u8 {
     if (is_windows) return win.open(allocator, owner, title, filter);
+    if (is_macos) return macos_dialog.open(allocator, title, filter);
     if (is_linux and linux_external_enabled) return linux.open(allocator, title, filter);
     return null;
 }
@@ -492,7 +496,14 @@ pub fn open(allocator: std.mem.Allocator, owner: ?*anyopaque, title: []const u8,
 /// "保存"对话框：`default_name` 为建议文件名（null = 取消或不支持）
 pub fn save(allocator: std.mem.Allocator, owner: ?*anyopaque, title: []const u8, default_name: []const u8, filter: []const u8) !?[]u8 {
     if (is_windows) return win.save(allocator, owner, title, default_name, filter);
+    if (is_macos) return macos_dialog.save(allocator, title, default_name, filter);
     if (is_linux and linux_external_enabled) return linux.save(allocator, title, default_name, filter);
+    return null;
+}
+
+/// 选目录（macOS 原生 NSOpenPanel；Windows 仍走异步 folder_pick，Linux 走自绘）
+pub fn openFolder(allocator: std.mem.Allocator, title: []const u8) !?[]u8 {
+    if (is_macos) return macos_dialog.openFolder(allocator, title);
     return null;
 }
 
@@ -601,7 +612,7 @@ test "filedialog: UTF-8 → UTF-16（含中文与 NUL 结尾）" {
 }
 
 test "filedialog: 平台能力标志自洽" {
-    const expect_supported = builtin.os.tag == .windows;
+    const expect_supported = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos;
     try std.testing.expectEqual(expect_supported, supported());
 }
 

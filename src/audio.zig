@@ -43,7 +43,12 @@ const ivstevents = @import("zig_vst3").pluginterfaces.vst.ivstevents;
 // （Linux 的 ma_device/ma_context 内嵌 pulse/alsa/jack 状态 → sizeof 比 Windows 大 464 字节），
 // 所以用同一份绑定会在跨平台时**越界写**。两份都由 `zig translate-c` 生成并入库。
 const builtin = @import("builtin");
-const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @import("c/miniaudio_linux.zig");
+const ma = if (builtin.os.tag == .windows)
+    @import("c/miniaudio_win.zig")
+else if (builtin.os.tag == .macos)
+    @import("c/miniaudio_macos.zig")
+else
+    @import("c/miniaudio_linux.zig");
 const audio_pref = @import("audio_pref.zig");
 const audio_sink = @import("audio_sink.zig");
 const monitor_fifo_mod = @import("monitor_fifo.zig");
@@ -8910,7 +8915,9 @@ test "audio: 停止态把步位置发布到 play_step（否则起播第一帧游
     try p.initCapacity(a, 1, 1, 1);
     defer p.deinit(a);
     var engine = Engine{ .allocator = a, .params = &p };
-    try engine.init(&p, a);
+    // 不调 engine.init：它会真的打开音频设备（CI/无声卡机器上 ALSA 打不开 → 测试失败且泄漏）。
+    // 按项目约定，音频单测只建容量数组后直接走 renderBlock/renderSegment。
+    try engine.setCapacity(1, 1, 1);
     defer engine.deinit();
 
     // 模拟“上一段播放停在 3840 步，然后停止、游标归 0”
@@ -9109,7 +9116,9 @@ test "audio: 音频片段播放——块边界无阶跃（正弦素材；1kHz �
     defer p.deinit(a);
 
     var engine = Engine{ .allocator = a, .params = &p };
-    try engine.init(&p, a);
+    // 不调 engine.init：它会真的打开音频设备（CI/无声卡机器上 ALSA 打不开 → 测试失败且泄漏）。
+    // 按项目约定，音频单测只建容量数组后直接走 renderBlock/renderSegment。
+    try engine.setCapacity(1, 1, 1);
     defer engine.deinit();
     p.channel_count.store(1, .monotonic);
     p.channel_gain[0].store(1.0, .monotonic);

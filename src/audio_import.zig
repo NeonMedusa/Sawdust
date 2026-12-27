@@ -18,7 +18,12 @@ const std = @import("std");
 // （Linux 的 ma_device/ma_context 内嵌 pulse/alsa/jack 状态 → sizeof 比 Windows 大 464 字节），
 // 所以用同一份绑定会在跨平台时**越界写**。两份都由 `zig translate-c` 生成并入库。
 const builtin = @import("builtin");
-const ma = if (builtin.os.tag == .windows) @import("c/miniaudio_win.zig") else @import("c/miniaudio_linux.zig");
+const ma = if (builtin.os.tag == .windows)
+    @import("c/miniaudio_win.zig")
+else if (builtin.os.tag == .macos)
+    @import("c/miniaudio_macos.zig")
+else
+    @import("c/miniaudio_linux.zig");
 const audio = @import("audio.zig");
 const port_io = @import("port_io.zig");
 
@@ -233,11 +238,9 @@ pub const Manager = struct {
     // ── 阶段 A：读文件头（UI 线程；毫秒级）──
     /// 打开解码器只取格式与时长；失败/非音频/超长 → null
     pub fn probeFile(path: []const u8, eng_sr: u32) ?Header {
-        var wbuf: [wide_cap]WideChar = undefined;
-        const w = toWide(path, &wbuf) orelse return null;
         const cfg = ma.ma_decoder_config_init(ma.ma_format_f32, 0, 0);
         var dec: ma.ma_decoder = undefined;
-        if (ma.ma_decoder_init_file_w(widePtr(w), &cfg, &dec) != ma.MA_SUCCESS) return null;
+        if (initDecoderFile(path, &cfg, &dec) != ma.MA_SUCCESS) return null;
         defer _ = ma.ma_decoder_uninit(&dec);
 
         var native_sr: ma.ma_uint32 = eng_sr;
@@ -252,7 +255,7 @@ pub const Manager = struct {
             // **Vorbis 恒返回 0**（stb_vorbis 在 push 模式下没法给总长，miniaudio 文档明写）
             // → 用 stb_vorbis 自己读**末页**拿帧数（瞬时，不解码）。
             // 其它“拿不到长度”的来源（如流式 mp3）这里也会失败 → 保持旧行为（拒载）。
-            const n = oggFrames(w);
+            const n = oggFrames(path);
             if (n <= 0) return null;
             total = @intCast(n);
         }
@@ -748,7 +751,8 @@ pub const Manager = struct {
 
 /// 宽字符路径缓冲：**Windows = UTF-16（u16）**，**Linux/macOS = UTF-32（u32）**
 /// （C 的 `wchar_t` 宽度不同：Windows 2 字节，Unix 4 字节）。
-/// 中文路径必须走宽字符 API（同 VST3 加载的坑）。
+/// 用于 Windows 打开解码器（`ma_decoder_init_file_w`）与 Vorbis 取时长；
+/// POSIX 打开解码器直接传 UTF-8（见 `initDecoderFile`），避免 `wcsrtombs` 依赖 locale。
 const WideChar = if (builtin.os.tag == .windows) u16 else u32;
 const wide_cap: usize = 1024;
 
@@ -757,7 +761,9 @@ const wide_cap: usize = 1024;
 /// `ma_decoder_get_length_in_pcm_frames` 对 Vorbis **恒返回 0**。
 extern fn sawdust_ogg_frames_u16(path: [*c]const u16) c_longlong;
 extern fn sawdust_ogg_frames_u32(path: [*c]const u32) c_longlong;
-inline fn oggFrames(w: []WideChar) c_longlong {
+inline fn oggFrames(path: []const u8) c_longlong {
+    var wbuf: [wide_cap]WideChar = undefined;
+    const w = toWide(path, &wbuf) orelse return -1;
     if (builtin.os.tag == .windows) return sawdust_ogg_frames_u16(widePtr(w));
     return sawdust_ogg_frames_u32(@ptrCast(widePtr(w)));
 }
@@ -788,12 +794,29 @@ inline fn widePtr(w: []WideChar) [*c]const if (builtin.os.tag == .windows) u16 e
     return @ptrCast(w.ptr);
 }
 
+/// 打开解码器文件（平台无关入口）：
+/// - Windows：UTF-8 → UTF-16，走 `ma_decoder_init_file_w`（`_wfopen`，原生支持中文路径）；
+/// - POSIX（macOS/Linux）：直接把 UTF-8 字节路径传给 `ma_decoder_init_file`。
+///   **不能在 POSIX 上走 `_w`**：miniaudio 在那里用 `wcsrtombs` 把 wchar_t 转回多字节，
+///   而 `wcsrtombs` 受进程 locale 影响 —— 默认 C locale 下中文路径返回 EILSEQ 导致打不开
+///   （macOS 上录音/导入含中文名的音频会失败）。POSIX 的 `fopen` 本就接收 UTF-8 字节。
+fn initDecoderFile(path: []const u8, cfg: *const ma.ma_decoder_config, dec: *ma.ma_decoder) ma.ma_result {
+    if (builtin.os.tag == .windows) {
+        var wbuf: [wide_cap]WideChar = undefined;
+        const w = toWide(path, &wbuf) orelse return ma.MA_ERROR;
+        return ma.ma_decoder_init_file_w(widePtr(w), cfg, dec);
+    }
+    var cbuf: [wide_cap * 4 + 1]u8 = undefined;
+    if (path.len + 1 > cbuf.len) return ma.MA_ERROR;
+    @memcpy(cbuf[0..path.len], path);
+    cbuf[path.len] = 0;
+    return ma.ma_decoder_init_file(@ptrCast(&cbuf), cfg, dec);
+}
+
 /// 按存储计划打开解码器
 fn openDecoder(path: []const u8, plan: Plan, dec: *ma.ma_decoder) bool {
-    var wbuf: [wide_cap]WideChar = undefined;
-    const w = toWide(path, &wbuf) orelse return false;
     const cfg = ma.ma_decoder_config_init(plan.maFormat(), plan.maChannels(), 0);
-    return ma.ma_decoder_init_file_w(widePtr(w), &cfg, dec) == ma.MA_SUCCESS;
+    return initDecoderFile(path, &cfg, dec) == ma.MA_SUCCESS;
 }
 
 /// 同步解码结果（**只给无 io 兜底 + 测试夹具**；UI 路径走异步 worker 的 `Job`）
@@ -1101,6 +1124,61 @@ test "audio_import: Ogg Vorbis 能探测到时长（回归：miniaudio 对 Vorbi
     };
     defer dec.deinit(alloc);
     try std.testing.expect(dec.frame_count > 7900);
+    try std.testing.expect(dec.peaks.len > 0);
+}
+
+test "audio_import: 中文路径 WAV 能探测并解码（回归：POSIX 上 ma_decoder_init_file_w 的 wcsrtombs 依赖 locale）" {
+    // 事故：V37 录音落盘文件名为中文（未命名工程_…_通道#N.wav），macOS 上 loadAudioAsset
+    // 读回失败 → 4 个录音测试挂在 `st.asset >= 0`。
+    // 根因：miniaudio 在 POSIX 上用 `wcsrtombs` 把 wchar_t 路径转多字节，而 `wcsrtombs`
+    // 受进程 locale 影响——默认 C locale 下中文返回 EILSEQ，导致 `_w` 系列打不开文件。
+    // 修法：POSIX 直接把 UTF-8 字节路径传给 `ma_decoder_init_file`（`fopen` 收 UTF-8）；
+    // Windows 仍走 `_wfopen`（`ma_decoder_init_file_w`）。
+    // 这守的是“中文/非 ASCII 路径在任意 locale 下都能打开”这条不变量。
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    std.Io.Dir.cwd().createDirPath(io, "tmp") catch {};
+    const path = "tmp/中文路径_未命名工程_通道#1.wav";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    // 最小合法 PCM WAV：48 kHz 单声道 16-bit，0.1 秒（4800 帧）
+    const frames: u32 = 4800;
+    const data_bytes: u32 = frames * 2;
+    var wav: std.ArrayListUnmanaged(u8) = .empty;
+    defer wav.deinit(alloc);
+    try wav.appendSlice(alloc, "RIFF");
+    try wav.appendSlice(alloc, std.mem.asBytes(&(@as(u32, 36) + data_bytes)));
+    try wav.appendSlice(alloc, "WAVEfmt ");
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u32, 16)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u16, 1))); // PCM
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u16, 1))); // 单声道
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u32, 48000)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u32, 48000 * 2)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u16, 2)));
+    try wav.appendSlice(alloc, std.mem.asBytes(&@as(u16, 16)));
+    try wav.appendSlice(alloc, "data");
+    try wav.appendSlice(alloc, std.mem.asBytes(&data_bytes));
+    var i: u32 = 0;
+    while (i < frames) : (i += 1) {
+        const s: i16 = @intFromFloat(@sin(@as(f64, @floatFromInt(i)) * 0.05) * 8000.0);
+        try wav.appendSlice(alloc, std.mem.asBytes(&s));
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = wav.items });
+
+    const hdr = Manager.probeFile(path, 48000) orelse {
+        testdataHint("中文路径 WAV 探测失败（本测试守的是“POSIX 不依赖 locale 打开文件”）", &.{
+            "POSIX 打开解码器是否仍走 `_w`（`wcsrtombs` 受 locale 影响）？应走 `ma_decoder_init_file`",
+            "Windows：`_wfopen`（`ma_decoder_init_file_w`）路径是否被误改？",
+        });
+        return error.ProbeFailed;
+    };
+    try std.testing.expectEqual(@as(u32, 48000), hdr.native_sr);
+    try std.testing.expectEqual(@as(u8, 1), hdr.plan.channels);
+    try std.testing.expectEqual(@as(u64, frames), hdr.total_frames);
+
+    var dec = decodeAll(alloc, path, 48000) orelse return error.DecodeFailed;
+    defer dec.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, frames), dec.frame_count);
     try std.testing.expect(dec.peaks.len > 0);
 }
 

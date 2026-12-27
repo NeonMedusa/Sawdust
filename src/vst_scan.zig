@@ -21,15 +21,20 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("vst_host.zig");
 
-/// 本平台的可加载模块扩展名（VST3 规范：Linux 是 `.so`，Windows 是 `.vst3`/`.dll`）。
+/// 本平台的可加载模块扩展名（VST3 规范：Linux `.so`、Windows `.vst3`/`.dll`、
+/// macOS 的 VST3 bundle 是目录，模块在 `Contents/MacOS/` 下通常无扩展名）。
 const module_exts: []const []const u8 = if (builtin.os.tag == .linux)
     &.{ ".so", ".vst3" }
+else if (builtin.os.tag == .macos)
+    &.{".vst3"}
 else
     &.{ ".vst3", ".dll" };
 
 /// bundle 内放本平台模块的子目录（按优先级；`""` = 包根，兼容扁平包）。
 const bundle_subs: []const []const u8 = if (builtin.os.tag == .linux)
     &.{ "Contents/x86_64-linux", "" }
+else if (builtin.os.tag == .macos)
+    &.{ "Contents/MacOS", "" }
 else
     &.{ "Contents/x86_64-win", "Contents/x86-win", "" };
 
@@ -41,6 +46,7 @@ fn acceptModuleFile(dir_path: []const u8, name: []const u8) bool {
         if (!std.mem.endsWith(u8, name, ".so")) return false;
         return std.mem.endsWith(u8, dir_path, ".vst3");
     }
+    if (builtin.os.tag == .macos) return false; // 只认 .vst3 目录包，不认裸 dylib
     return std.mem.endsWith(u8, name, ".dll");
 }
 
@@ -503,9 +509,11 @@ fn makeTestTree(io: std.Io, root: []const u8) !void {
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/A.vst3/{s}/A{s}", .{ root, arch, ext }), .data = "" }) catch return error.IoFailure;
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/F.vst3/F{s}", .{ root, ext }), .data = "" }) catch return error.IoFailure;
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/B.vst3", .{root}), .data = "" }) catch return error.IoFailure;
-    // 嵌套目录里的"普通模块文件"：Windows 用 .dll（合法候选）；Linux 的裸 .so 不在 .vst3 包里
-    // → 按设计**不算**插件（防止把 /usr/lib 下的库当插件），所以这里也用 .vst3 保证计数一致。
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/sub/C{s}", .{ root, if (builtin.os.tag == .linux) ".vst3" else ".dll" }), .data = "" }) catch return error.IoFailure;
+    // 嵌套目录里的"普通模块文件"：用本平台识别的扩展名，保证四个候选计数一致。
+    // Linux 裸 .so 不在 .vst3 包里会被拒（防误把 /usr/lib 库当插件），故这里用 .vst3；
+    // macOS 只认 .vst3 目录包，裸文件也必须是 .vst3；Windows 用 .dll。
+    const loose_ext: []const u8 = if (builtin.os.tag == .windows) ".dll" else ".vst3";
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/sub/C{s}", .{ root, loose_ext }), .data = "" }) catch return error.IoFailure;
 }
 
 test "vst_scan: runScan 端到端——fake 模块全部加载失败但 JSONL 结构完整" {

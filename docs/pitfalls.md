@@ -1301,6 +1301,16 @@ const names = if (total == 1) first.? else
   否则后续 `wait/kill` 会二次作用；fd 自己关。
 - **`std.Thread.sleep` 在 0.17 不存在** → `std.Io.sleep(io, .fromNanoseconds(n), .awake)`。
 - **取自身 exe 路径**：`std.process.executablePath(io, buf)`（= `/proc/self/exe`）。
+- **macOS/POSIX 别用 miniaudio 的 `_w` 宽字符文件 API 打开音频**：miniaudio 在 POSIX 上用
+  `wcsrtombs` 把 `wchar_t` 转多字节，而 `wcsrtombs` 依赖进程 locale——macOS 默认 C locale 下
+  中文/非 ASCII 路径返回 EILSEQ，`ma_decoder_init_file_w` 直接打不开（V37 录音落盘中文文件名
+  导致 4 个录音测试挂在 `st.asset >= 0`）。→ POSIX 把 UTF-8 字节直接传给
+  `ma_decoder_init_file`（`fopen` 收 UTF-8）；只有 Windows 用 `_wfopen`
+  （`ma_decoder_init_file_w` + UTF-16）。回归测试：
+  `audio_import: 中文路径 WAV 能探测并解码…`。
+- **显式 `-Dtarget=...-macos.*` 必须同时传 `-Dmacos-sdk=$(xcrun --show-sdk-path)`**：
+  否则 Zig 不自动定位 SDK，链接报 `unable to find system framework "Foundation"`。
+  不传 `-Dtarget` 的本机构建才自动用本机 SDK（CI 的 macOS 作业已带该参数）。
 
 ### XDND 拖放
 

@@ -79,6 +79,22 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // macOS 系统库：Cocoa 窗口后端（`src/window_macos.zig`）。
+    // objc 运行时 + AppKit（NSWindow/NSEvent/NSPasteboard）+ CoreGraphics（CGImage 上屏）。
+    // miniaudio 的 CoreAudio 后端是系统内置，无需额外链接。
+    if (target.result.os.tag == .macos) {
+        // 交叉编译（如 x86_64 主机产 aarch64 / universal）时 Zig 不会自动定位 SDK；
+        // 传 `-Dmacos-sdk=<sdk 路径>` 显式补上 framework 与系统库搜索路径（本机构建可省略）。
+        if (b.option([]const u8, "macos-sdk", "macOS SDK root for cross-compiling")) |sdk| {
+            exe.root_module.addFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+            exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+        }
+        exe.root_module.linkSystemLibrary("objc", .{});
+        exe.root_module.linkFramework("Foundation", .{});
+        exe.root_module.linkFramework("AppKit", .{});
+        exe.root_module.linkFramework("CoreGraphics", .{});
+    }
+
     b.installArtifact(exe);
     // VST3 绑定：**直接建模块**（不跑 submodule 的 build.zig）——
     // 1) 构建全程不碰网络；2) submodule 的 build.zig 仍在用 0.16 构建 API（0.17 里
