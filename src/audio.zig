@@ -8915,7 +8915,9 @@ test "audio: 停止态把步位置发布到 play_step（否则起播第一帧游
     try p.initCapacity(a, 1, 1, 1);
     defer p.deinit(a);
     var engine = Engine{ .allocator = a, .params = &p };
-    try engine.init(&p, a);
+    // 不调 engine.init：它会真的打开音频设备（CI/无声卡机器上 ALSA 打不开 → 测试失败且泄漏）。
+    // 按项目约定，音频单测只建容量数组后直接走 renderBlock/renderSegment。
+    try engine.setCapacity(1, 1, 1);
     defer engine.deinit();
 
     // 模拟“上一段播放停在 3840 步，然后停止、游标归 0”
@@ -9114,7 +9116,9 @@ test "audio: 音频片段播放——块边界无阶跃（正弦素材；1kHz �
     defer p.deinit(a);
 
     var engine = Engine{ .allocator = a, .params = &p };
-    try engine.init(&p, a);
+    // 不调 engine.init：它会真的打开音频设备（CI/无声卡机器上 ALSA 打不开 → 测试失败且泄漏）。
+    // 按项目约定，音频单测只建容量数组后直接走 renderBlock/renderSegment。
+    try engine.setCapacity(1, 1, 1);
     defer engine.deinit();
     p.channel_count.store(1, .monotonic);
     p.channel_gain[0].store(1.0, .monotonic);
