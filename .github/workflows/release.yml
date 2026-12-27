@@ -3,9 +3,10 @@
 # 流程：校验版本号一致 → 三平台 ReleaseFast 测试 + 构建 → macOS 两架构合并打包
 #       → 汇总 SHA256 → 建 Release。
 # 产物：
-#   Windows: Sawdust.exe                    （x64，ReleaseFast）
-#   Linux:   Sawdust-Linux-amd64            （-Dcpu=baseline，动态链接 X11）
-#   macOS:   Sawdust-macOS-universal.zip    （universal x86_64+arm64，最低 macOS 12.0）
+#   Windows: Sawdust.exe                    （x64，ReleaseFast，baseline）
+#   Linux:   Sawdust-Linux-amd64            （ReleaseFast，baseline，动态链接 X11）
+#   macOS:   Sawdust-macOS-universal.zip    （universal x86_64+arm64，ReleaseFast，baseline，最低 macOS 12.0）
+# 四平台构建/测试统一显式传 `-Dcpu=baseline`（与 build.zig 的 default_target 默认值一致）。
 #
 # macOS 两个架构各自在原生运行器上编译并测试（非交叉编译）：
 #   x86_64 → macos-15-intel（Intel），-Dtarget=x86_64-macos.12.0
@@ -48,7 +49,7 @@ jobs:
         include:
           - platform: windows
             os: windows-latest
-            test-flags: ""
+            test-flags: "-Dcpu=baseline"
             artifact-name: dist-windows
             artifact-path: zig-out/bin/Sawdust.exe
           - platform: linux
@@ -58,12 +59,12 @@ jobs:
             artifact-path: Sawdust-Linux-amd64
           - platform: macos-x86_64
             os: macos-15-intel
-            test-flags: "-Dtarget=x86_64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            test-flags: "-Dcpu=baseline -Dtarget=x86_64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
             artifact-name: macos-slice-x86_64
             artifact-path: Sawdust-x86_64
           - platform: macos-arm64
             os: macos-15
-            test-flags: "-Dtarget=aarch64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            test-flags: "-Dcpu=baseline -Dtarget=aarch64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
             artifact-name: macos-slice-arm64
             artifact-path: Sawdust-arm64
     runs-on: ${{ matrix.os }}
@@ -89,7 +90,7 @@ jobs:
       # ── Windows ──
       - name: 构建（Windows，ReleaseFast）
         if: matrix.platform == 'windows'
-        run: zig build -Doptimize=ReleaseFast
+        run: zig build -Dcpu=baseline -Doptimize=ReleaseFast
 
       - name: 校验版本串（Windows）
         if: matrix.platform == 'windows'
@@ -102,7 +103,7 @@ jobs:
           Write-Host "版本串 V$ver 已确认"
 
       # ── Linux ──
-      - name: 构建（Linux，ReleaseFast / cpu=baseline）
+      - name: 构建（Linux，ReleaseFast）
         if: matrix.platform == 'linux'
         run: zig build -Dcpu=baseline -Doptimize=ReleaseFast
 

@@ -11,6 +11,7 @@
 #
 # policy 作业仅在 PR 上跑（提交信息 / 测试登记，base sha 取自 PR）。
 # 格式检查只跑一次（Linux 作业），与 contributing.md 约定一致。
+# 四平台构建/测试统一显式传 `-Dcpu=baseline`（与 build.zig 的 default_target 默认值一致）。
 
 name: CI
 
@@ -62,19 +63,19 @@ jobs:
         include:
           - platform: linux
             os: ubuntu-latest
-            build-flags: ""
+            build-flags: "-Dcpu=baseline"
             run-fmt: true
           - platform: windows
             os: windows-latest
-            build-flags: ""
+            build-flags: "-Dcpu=baseline"
             run-fmt: false
           - platform: macos-x86_64
             os: macos-15-intel
-            build-flags: "-Dtarget=x86_64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            build-flags: "-Dcpu=baseline -Dtarget=x86_64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
             run-fmt: false
           - platform: macos-arm64
             os: macos-15
-            build-flags: "-Dtarget=aarch64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
+            build-flags: "-Dcpu=baseline -Dtarget=aarch64-macos.12.0 -Dmacos-sdk=$(xcrun --show-sdk-path)"
             run-fmt: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
