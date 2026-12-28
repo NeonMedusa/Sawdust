@@ -4,12 +4,12 @@
 //! Ctrl / Alt / Shift 换成 command  / option  / shift （见 `keyLabel`）。
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Ui = @import("ui.zig").Ui;
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const util = @import("view_util.zig");
 const window_mod = @import("window.zig");
+const builtin = @import("builtin");
 
 const title_h: i32 = 22;
 const min_w: i32 = 360;
@@ -62,12 +62,15 @@ const rows = [_]Row{
 
 /// 关于页的**第三方库**表：名称 / 许可 / 版权（版权行 = 许可要求随分发携带的那段）。
 /// 本程序自己的许可放在顶部“开源协议”行里（不占表）。
-const AboutItem = struct { name: []const u8, license: []const u8, copyright: []const u8, url: [:0]const u8 };
+// android_only：只在安卓包里随 APK 分发的组件（桌面构建不存在这些声明，不列）。
+const AboutItem = struct { name: []const u8, license: []const u8, copyright: []const u8, url: [:0]const u8, android_only: bool = false };
 const about_items = [_]AboutItem{
     .{ .name = "miniaudio", .license = "Public Domain/MIT", .copyright = "Copyright (c) 2026 David Reid", .url = miniaudio_open },
     .{ .name = "stb", .license = "Public Domain/MIT", .copyright = "Copyright (c) 2017 Sean Barrett", .url = stb_open },
     .{ .name = "zig-vst3", .license = "MIT", .copyright = "Copyright (c) 2026 Josh Burgess", .url = zig_vst3_open },
     .{ .name = "vst3sdk", .license = "MIT", .copyright = "Copyright (c) 2026 Steinberg Media Technologies GmbH", .url = vst3sdk_open },
+    // 安卓端涉及的声明（只在安卓端列；许可原文在仓库 LICENSES/）
+    .{ .name = "Android NDK", .license = "Apache-2.0", .copyright = "Copyright (C) 2005-2024 The Android Open Source Project", .url = "https://developer.android.com/ndk", .android_only = true },
 };
 
 /// 顶部那几行的标签（与组件表共用同一列宽 → 上下对齐）
@@ -194,6 +197,7 @@ const AboutCols = struct { name: i32, lic: i32, copy: i32 };
 fn aboutCols(ui: *Ui) AboutCols {
     var c = AboutCols{ .name = 0, .lic = 0, .copy = 0 };
     for (&about_items) |it| {
+        if (it.android_only and comptime !builtin.abi.isAndroid()) continue;
         c.name = @max(c.name, @as(i32, @intFromFloat(ui.font.measure(it.name))));
         c.lic = @max(c.lic, @as(i32, @intFromFloat(ui.font.measure(it.license))));
         c.copy = @max(c.copy, @as(i32, @intFromFloat(ui.font.measure(it.copyright))));
@@ -251,6 +255,7 @@ fn drawAbout(ui: *Ui, x: i32, yy_in: i32, ww: i32) i32 {
     ui.label("第三方库：", x + 20, yy, ui.theme.text);
     yy += row_h;
     for (&about_items) |it| {
+        if (it.android_only and comptime !builtin.abi.isAndroid()) continue;
         // **整行悬停变强调色**（三段一起），点击开对应仓库
         const hovered = util.hitUI(ui, x + 16, yy - 2, ww - 32, row_h);
         const col = if (hovered) ui.theme.accent else ui.theme.text_dim;
